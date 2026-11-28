@@ -12,5 +12,6 @@ pub mod error;
 pub mod jobs;
 pub mod rcon;
 pub mod status;
+pub mod steam;
 
 pub use error::{Error, Result};

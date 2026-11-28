@@ -6,11 +6,14 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths};
 use serverbox_core::docker::DockerClient;
-use serverbox_core::{Error, Result, addons, catalog, rcon};
+use serverbox_core::{Error, Result, addons, catalog, rcon, status, steam};
 
 #[derive(Parser)]
 #[command(name = "serverbox-cli", about = "L4D2 ServerBox core utility")]
 struct Cli {
+    /// Server profile id (default: default)
+    #[arg(long, global = true, default_value = "default")]
+    profile: String,
     #[command(subcommand)]
     command: Commands,
 }
@@ -33,7 +36,9 @@ enum Commands {
     Restart,
     /// Remove the server container.
     Remove,
-    /// Sync addons from a local L4D2 installation.
+    /// Show created/running state, players and resource usage.
+    Status,
+    /// Sync all addons from a local L4D2 installation.
     Addons {
         #[arg(long)]
         steam: PathBuf,
@@ -64,6 +69,20 @@ enum Commands {
         #[arg(long)]
         enabled: bool,
     },
+    /// Copy only the named addons from the game to the server.
+    AddonCopy {
+        #[arg(long, num_args = 1..)]
+        names: Vec<String>,
+    },
+    /// Delete named addons (or all) from the server.
+    AddonDelete {
+        #[arg(long, num_args = 0..)]
+        names: Vec<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resolve Workshop item titles via Steam Web API (needs internet).
+    AddonTitles,
     /// List config files in the host cfg mount.
     CfgList,
     /// Print a config file.
@@ -78,8 +97,22 @@ enum Commands {
         #[arg(long)]
         from: PathBuf,
     },
-    /// Show the current server profile.
+    /// Show the selected server profile.
     Profile,
+    /// List all server profiles.
+    ServerList,
+    /// Create a new server profile.
+    ServerCreate,
+    /// Delete a server profile.
+    ServerDelete {
+        #[arg(long)]
+        id: String,
+    },
+    /// Change the game port of the selected server.
+    ServerSetPort {
+        #[arg(long)]
+        port: u16,
+    },
     /// Send a RCON command to the server.
     Rcon {
         #[arg(long)]
@@ -97,11 +130,11 @@ fn docker_client() -> Result<DockerClient> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_env_filter("info").init();
+    tracing_subscriber::fmt().with_env_filter("warn").init();
     let cli = Cli::parse();
     let paths = AppPaths::discover()?;
     let config = paths.load_config()?;
-    let profile = paths.load_profile("default")?;
+    let mut profile = paths.load_profile(&cli.profile)?;
     let game_root = config.local_game_path.as_deref();
 
     match cli.command {
@@ -145,6 +178,33 @@ async fn main() -> Result<()> {
         Commands::Remove => {
             docker_client()?.remove(&profile.container_name).await?;
             println!("removed {}", profile.container_name);
+        }
+        Commands::Status => {
+            let docker = docker_client()?;
+            let created = docker.exists(&profile.container_name).await;
+            let state = if created {
+                docker.state(&profile.container_name).await?
+            } else {
+                "not created".to_string()
+            };
+            let resources = if created {
+                docker.resource_stats(&profile.container_name).await?
+            } else {
+                Default::default()
+            };
+            let address = format!("127.0.0.1:{}", profile.port).parse().unwrap();
+            let query = status::query(address).await;
+            println!("created: {created}, state: {state}");
+            println!(
+                "map: {}, players: {:?}/{:?}",
+                query.map.as_deref().unwrap_or("n/a"),
+                query.players,
+                query.max_players
+            );
+            println!(
+                "cpu: {:?}%, ram: {:?} MB",
+                resources.cpu_percent, resources.memory_mb
+            );
         }
         Commands::Addons { steam, restart } => {
             let docker = docker_client()?;
@@ -208,6 +268,37 @@ async fn main() -> Result<()> {
             addons::set_addon_enabled(&paths.addons_dir(&profile.id), &name, enabled)?;
             println!("{name} -> {enabled}");
         }
+        Commands::AddonCopy { names } => {
+            let Some(root) = game_root else {
+                return Err(Error::InvalidInput(
+                    "local game path is not configured".into(),
+                ));
+            };
+            let count =
+                addons::copy_selected_to_server(root, &paths.addons_dir(&profile.id), &names)?;
+            println!("copied {count} addons");
+        }
+        Commands::AddonDelete { names, all } => {
+            let count = addons::remove_addons(&paths.addons_dir(&profile.id), &names, all)?;
+            println!("deleted {count} addons");
+        }
+        Commands::AddonTitles => {
+            let ids: Vec<u64> = addons::server_addons(&paths.addons_dir(&profile.id))?
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .path
+                        .strip_prefix("workshop/")?
+                        .trim_end_matches(".vpk")
+                        .parse::<u64>()
+                        .ok()
+                })
+                .collect();
+            let titles = steam::published_titles(&ids).await?;
+            for (id, title) in titles {
+                println!("{id}: {title}");
+            }
+        }
         Commands::CfgList => {
             for name in paths.cfg_files(&profile.id)? {
                 println!("{name}");
@@ -230,6 +321,24 @@ async fn main() -> Result<()> {
                 "{}",
                 toml::to_string_pretty(&profile).map_err(|e| Error::Config(e.to_string()))?
             );
+        }
+        Commands::ServerList => {
+            for profile in paths.profiles()? {
+                println!("{} — {} :{}", profile.id, profile.hostname, profile.port);
+            }
+        }
+        Commands::ServerCreate => {
+            let created = paths.create_profile()?;
+            println!("created {} (port {})", created.id, created.port);
+        }
+        Commands::ServerDelete { id } => {
+            paths.delete_profile(&id)?;
+            println!("deleted profile {id}");
+        }
+        Commands::ServerSetPort { port } => {
+            profile.port = port;
+            paths.save_profile(&profile)?;
+            println!("{} port = {port}", profile.id);
         }
         Commands::Rcon { command } => {
             let response =

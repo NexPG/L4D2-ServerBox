@@ -23,6 +23,9 @@ pub enum Error {
     #[error("rcon error: {0}")]
     Rcon(String),
 
+    #[error("steam api error: {0}")]
+    Steam(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 

@@ -24,6 +24,7 @@ pub struct ContainerBrief {
     pub image: String,
     pub state: String,
     pub status: String,
+    pub profile: String,
 }
 
 impl std::fmt::Display for ContainerBrief {
@@ -83,8 +84,18 @@ impl DockerClient {
                     .map(|state| format!("{state:?}").to_lowercase())
                     .unwrap_or_else(|| "unknown".to_string()),
                 status: c.status.unwrap_or_default(),
+                profile: c
+                    .labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(LABEL_PROFILE))
+                    .cloned()
+                    .unwrap_or_default(),
             })
             .collect())
+    }
+
+    pub async fn exists(&self, name: &str) -> bool {
+        self.inner.inspect_container(name, None).await.is_ok()
     }
 
     pub async fn image_exists(&self, image: &str) -> bool {

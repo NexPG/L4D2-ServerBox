@@ -192,6 +192,42 @@ impl AppPaths {
         Ok(())
     }
 
+    /// Remove a profile definition (its data directory is kept on disk).
+    pub fn delete_profile(&self, id: &str) -> Result<()> {
+        let path = self.profiles_dir().join(format!("{id}.toml"));
+        if path.exists() {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// Create a new profile with a unique id and a free game port.
+    pub fn create_profile(&self) -> Result<ServerProfile> {
+        let existing = self.profiles()?;
+        let mut index = existing.len() + 1;
+        let mut id = format!("server{index}");
+        while self.profiles_dir().join(format!("{id}.toml")).exists() {
+            index += 1;
+            id = format!("server{index}");
+        }
+        let port = existing
+            .iter()
+            .map(|profile| profile.port)
+            .max()
+            .unwrap_or(27014)
+            .saturating_add(1)
+            .max(27015);
+        let profile = ServerProfile {
+            id: id.clone(),
+            container_name: format!("l4d2-serverbox-{id}"),
+            hostname: format!("L4D2 ServerBox {index}"),
+            port,
+            ..ServerProfile::default()
+        };
+        self.save_profile(&profile)?;
+        Ok(profile)
+    }
+
     pub fn profiles(&self) -> Result<Vec<ServerProfile>> {
         let mut result = Vec::new();
         for entry in fs::read_dir(self.profiles_dir())? {
@@ -227,9 +263,14 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sv_consistency 1\n\
          sv_steamgroup 0\n\
          sv_hibernate_when_empty 0\n\
+         sv_allowdownload 1\n\
+         sv_allowupload 1\n\
+         sv_downloadurl \"\"\n\
+         sv_timeout 65\n\
          mp_gamemode \"{}\"\n\
          z_difficulty \"{}\"\n\
-         sv_maxplayers {}\n",
+         sv_maxplayers {}\n\
+         // Tickrate is a launch option (-tickrate N), not a server.cfg convar.\n",
         profile.game_mode, profile.difficulty, profile.max_players
     )
 }

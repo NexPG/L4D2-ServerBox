@@ -16,6 +16,8 @@ tracing.workspace = true
 bollard.workspace = true
 futures-util.workspace = true
 a2s = "0.6.1"
+reqwest = { version = "0.12", features = ["json"] }
+serde_json = "1"
 rcon-tokio.workspace = true
 dirs.workspace = true
 

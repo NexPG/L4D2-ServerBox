@@ -77,20 +77,22 @@ pub fn official_maps() -> &'static [&'static str] {
 }
 
 fn campaign_title(id: &str) -> String {
-    let known = match id {
-        "c1" => "No Mercy",
-        "c2" => "Crash Course",
-        "c3" => "Death Toll",
-        "c4" => "Dead Air",
-        "c5" => "Blood Harvest",
-        "c6" => "The Sacrifice",
-        "c10" => "Hard Rain",
-        _ => "",
-    };
-    if known.is_empty() {
-        format!("Campaign {}", id.trim_start_matches('c'))
-    } else {
-        format!("{} ({})", known, id)
+    // L4D2 campaigns first (c1-c7), then the L4D1 campaigns shipped with it.
+    match id {
+        "c1" => "Dead Center".to_string(),
+        "c2" => "Dark Carnival".to_string(),
+        "c3" => "Swamp Fever".to_string(),
+        "c4" => "Hard Rain".to_string(),
+        "c5" => "The Parish".to_string(),
+        "c6" => "The Passing".to_string(),
+        "c7" => "The Sacrifice".to_string(),
+        "c8" => "No Mercy".to_string(),
+        "c9" => "Crash Course".to_string(),
+        "c10" => "Death Toll".to_string(),
+        "c11" => "Dead Air".to_string(),
+        "c12" => "Blood Harvest".to_string(),
+        "c13" => "Cold Stream".to_string(),
+        _ => format!("Campaign {}", id.trim_start_matches('c')),
     }
 }
 
@@ -117,6 +119,13 @@ fn chapter_label(map: &str) -> String {
         }
     }
     let name = words.trim().to_string();
+    let name = {
+        let mut chars = name.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+            None => String::new(),
+        }
+    };
     let number = map
         .split('_')
         .next()
@@ -175,6 +184,11 @@ pub fn modes() -> &'static [&'static str] {
 /// L4D2 difficulty values for `z_difficulty`.
 pub fn difficulties() -> &'static [&'static str] {
     &["easy", "normal", "hard", "impossible"]
+}
+
+/// Versus and Scavenge have no difficulty setting.
+pub fn difficulty_allowed(mode: &str) -> bool {
+    !matches!(mode.to_ascii_lowercase().as_str(), "versus" | "scavenge")
 }
 
 /// Custom maps installed in the local game (`left4dead2/maps/*.bsp`).

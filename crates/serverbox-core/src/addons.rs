@@ -478,6 +478,69 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     Ok(name.to_string())
 }
 
+/// Copy only the named addons from the local game to the server.
+pub fn copy_selected_to_server(
+    game_root: &Path,
+    server_addons: &Path,
+    names: &[String],
+) -> Result<usize> {
+    let source = normalize_game_root(game_root).join("addons");
+    fs::create_dir_all(server_addons)?;
+    let mut installed = self::server_addons(server_addons)?;
+    let mut copied = 0;
+    for name in names {
+        let source_file = safe_target(&source, name)?;
+        let target_file = safe_target(server_addons, name)?;
+        if !source_file.is_file() {
+            continue;
+        }
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source_file, target_file)?;
+        if !installed.iter().any(|entry| entry.path == *name) {
+            installed.push(AddonEntry {
+                path: name.clone(),
+                enabled: true,
+            });
+        }
+        copied += 1;
+    }
+    fs::write(
+        server_addons.join("addonlist.txt"),
+        serialize_addonlist(&installed),
+    )?;
+    Ok(copied)
+}
+
+/// Delete selected (or all) addons from the server mount.
+pub fn remove_addons(server_addons: &Path, names: &[String], all: bool) -> Result<usize> {
+    let current = self::server_addons(server_addons)?;
+    let remove: Vec<AddonEntry> = if all {
+        current.clone()
+    } else {
+        current
+            .into_iter()
+            .filter(|entry| names.contains(&entry.path))
+            .collect()
+    };
+    for entry in &remove {
+        let path = safe_target(server_addons, &entry.path)?;
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+    }
+    let remaining: Vec<AddonEntry> = self::server_addons(server_addons)?
+        .into_iter()
+        .filter(|entry| !remove.iter().any(|r| r.path == entry.path))
+        .collect();
+    fs::write(
+        server_addons.join("addonlist.txt"),
+        serialize_addonlist(&remaining),
+    )?;
+    Ok(remove.len())
+}
+
 /// Enable or disable one installed addon by editing `addonlist.txt`.
 pub fn set_addon_enabled(server_addons: &Path, relative: &str, enabled: bool) -> Result<()> {
     let mut entries = self::server_addons(server_addons)?;
