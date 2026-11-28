@@ -42,6 +42,10 @@ pub struct ServerProfile {
     pub difficulty: String,
     pub max_players: u8,
     pub tickrate: u8,
+    /// Docker memory limit in MB. srcds is 32-bit; 6 GB is a safe upper value.
+    pub memory_mb: u32,
+    /// Docker CPU limit in cores. srcds mainly uses one thread.
+    pub cpu_cores: u32,
     pub rcon_password: String,
     pub extra_args: String,
 }
@@ -58,6 +62,8 @@ impl Default for ServerProfile {
             difficulty: "normal".to_string(),
             max_players: 8,
             tickrate: 30,
+            memory_mb: 6144,
+            cpu_cores: 2,
             rcon_password: String::new(),
             extra_args: String::new(),
         }
@@ -284,6 +290,29 @@ pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<(
         write_text(&path, &default_server_cfg(profile))?;
     }
     Ok(())
+}
+
+/// Keep `rcon_password` in an existing `server.cfg` in sync with the profile.
+pub fn sync_cfg_rcon(paths: &AppPaths, id: &str, password: &str) -> Result<()> {
+    let path = paths.cfg_dir(id).join("server.cfg");
+    if !path.exists() {
+        return Ok(());
+    }
+    let text = read_text(&path)?;
+    let escaped = password.replace('"', "\\\"");
+    let mut lines: Vec<String> = text.lines().map(|line| line.to_string()).collect();
+    let mut found = false;
+    for line in lines.iter_mut() {
+        if line.trim_start().starts_with("rcon_password") {
+            *line = format!("rcon_password \"{escaped}\"");
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        lines.push(format!("rcon_password \"{escaped}\""));
+    }
+    write_text(&path, &format!("{}\n", lines.join("\n")))
 }
 
 /// Read a config file as UTF-8, tolerating a UTF-8 BOM from Windows editors.

@@ -55,6 +55,8 @@ struct ServerBoxApp {
     srx: Receiver<Snapshot>,
     ttx: Sender<HashMap<u64, String>>,
     trx: Receiver<HashMap<u64, String>>,
+    atex: Sender<(String, Vec<u8>, u32, u32)>,
+    arx: Receiver<(String, Vec<u8>, u32, u32)>,
     status: String,
     docker_ok: bool,
     zoom_applied: bool,
@@ -62,6 +64,12 @@ struct ServerBoxApp {
     texture_budget: usize,
     last_docker_check: Instant,
     confirm_delete: bool,
+    copy_toast: Option<Instant>,
+    pull_active: bool,
+    pull_current: u64,
+    pull_total: u64,
+    pull_speed: String,
+    pull_last_bytes: Option<(u64, Instant)>,
 
     ip: String,
     port_popup: bool,
@@ -114,6 +122,7 @@ impl ServerBoxApp {
         let (ptx, prx) = channel();
         let (stx, srx) = channel();
         let (ttx, trx) = channel();
+        let (atex, arx) = channel();
 
         if config.local_game_path.is_none()
             && let Some(detected) = addons::detect_game_path()
@@ -167,12 +176,20 @@ impl ServerBoxApp {
             srx,
             ttx,
             trx,
+            atex,
+            arx,
             status: String::new(),
             zoom_applied: false,
             repaint: None,
             texture_budget: 6,
             last_docker_check: Instant::now() - Duration::from_secs(10),
             confirm_delete: false,
+            copy_toast: None,
+            pull_active: false,
+            pull_current: 0,
+            pull_total: 0,
+            pull_speed: String::new(),
+            pull_last_bytes: None,
             local_addons: Vec::new(),
             server_addons: Vec::new(),
             addon_titles: HashMap::new(),
@@ -422,7 +439,9 @@ impl ServerBoxApp {
             .paths
             .save_profile(&self.profile)
             .and_then(|_| self.paths.save_config(&self.config))
-        {
+            .and_then(|_| {
+                config::sync_cfg_rcon(&self.paths, &self.profile.id, &self.profile.rcon_password)
+            }) {
             Ok(()) => self.status = "Settings saved (recreate the server to apply)".to_string(),
             Err(error) => self.status = format!("Error: {error}"),
         }
@@ -446,6 +465,25 @@ impl ServerBoxApp {
                 self.docker_ok = false;
                 self.status = format!("Docker unavailable: {body}");
             }
+            if let Some(body) = message.strip_prefix("[pull] Downloading: ")
+                && let Some((current, total)) = body.split_once('/')
+                && let (Ok(current), Ok(total)) = (current.parse::<u64>(), total.parse::<u64>())
+            {
+                let now = Instant::now();
+                if let Some((last, when)) = self.pull_last_bytes {
+                    let elapsed = when.elapsed().as_secs_f64();
+                    if elapsed > 0.0 && current > last {
+                        let mb_per_sec = (current - last) as f64 / elapsed / 1_000_000.0;
+                        self.pull_speed = format!("{mb_per_sec:.1} MB/s");
+                    }
+                }
+                self.pull_last_bytes = Some((current, now));
+                self.pull_current = current;
+                self.pull_total = total;
+                self.pull_active = true;
+            } else if message.starts_with("[pull] ") {
+                self.pull_active = false;
+            }
             if let Some(body) = message.strip_prefix("[rcon] ") {
                 self.console_lines.push(ConsoleLine {
                     command: false,
@@ -458,6 +496,23 @@ impl ServerBoxApp {
             self.sync_total = total;
             if done >= total {
                 self.syncing = false;
+            }
+        }
+        while let Ok((key, rgba, width, height)) = self.arx.try_recv() {
+            if rgba.is_empty() {
+                self.no_texture.insert(key);
+                continue;
+            }
+            if let Some(ctx) = &self.repaint {
+                let texture = ctx.load_texture(
+                    &key,
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                self.textures.insert(key, texture);
             }
         }
         while let Ok(snapshot) = self.srx.try_recv() {
@@ -479,12 +534,57 @@ impl ServerBoxApp {
         }
     }
 
+    fn preload_addon_art(&mut self) {
+        let server_dir = self.paths.addons_dir(&self.profile.id);
+        let game_root = self.game_root().map(Path::to_path_buf);
+        let mut jobs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in self.local_addons.iter().chain(self.server_addons.iter()) {
+            let key = format!("addon:{}", entry.path);
+            if self.textures.contains_key(&key) || self.no_texture.contains(&key) {
+                continue;
+            }
+            let paths = addons::addon_preview_paths(game_root.as_deref(), &server_dir, &entry.path);
+            if let Some(path) = paths.into_iter().next() {
+                jobs.push((key, path));
+            } else {
+                self.no_texture.insert(key);
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let tx = self.atex.clone();
+        let repaint = self.repaint.clone();
+        self.runtime.spawn_blocking(move || {
+            for (key, path) in jobs {
+                let data = image::open(&path)
+                    .ok()
+                    .map(|image| image.to_rgba8())
+                    .map(|image| {
+                        image::imageops::resize(
+                            &image,
+                            44,
+                            44,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    })
+                    .map(|image| image.as_raw().clone())
+                    .unwrap_or_default();
+                let _ = tx.send((key, data, 44, 44));
+            }
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn refresh_local_addons(&mut self) {
         let path = PathBuf::from(self.local_game_path.trim());
         self.local_addons = addons::local_addons(&path).unwrap_or_default();
         self.textures.clear();
         self.no_texture.clear();
         self.load_addon_titles();
+        self.preload_addon_art();
     }
 
     fn refresh_server_addons(&mut self) {
@@ -492,6 +592,7 @@ impl ServerBoxApp {
             addons::server_addons(&self.paths.addons_dir(&self.profile.id)).unwrap_or_default();
         self.last_addons_refresh = Instant::now();
         self.load_addon_titles();
+        self.preload_addon_art();
     }
 
     fn load_addon_titles(&mut self) {
@@ -642,7 +743,7 @@ impl ServerBoxApp {
     }
 
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
-        let width = ui.available_width().clamp(260.0, 620.0);
+        let width = ui.available_width().clamp(260.0, 420.0);
         let size = egui::vec2(width, width * 0.23);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
@@ -939,6 +1040,22 @@ impl ServerBoxApp {
                     self.port_popup = true;
                     self.port_edit = self.profile.port.to_string();
                 }
+                ui.add_space(6.0);
+                if ui
+                    .button("⧉")
+                    .on_hover_text("Copy IP:port to clipboard")
+                    .clicked()
+                {
+                    ui.ctx()
+                        .copy_text(format!("{}:{}", self.ip, self.profile.port));
+                    self.copy_toast = Some(Instant::now());
+                }
+                if self
+                    .copy_toast
+                    .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                {
+                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "Copied");
+                }
             });
         });
 
@@ -951,8 +1068,7 @@ impl ServerBoxApp {
                 ui.horizontal(|ui| {
                     ui.label("Hostname");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.hostname)
-                            .desired_width(f32::INFINITY),
+                        egui::TextEdit::singleline(&mut self.profile.hostname).desired_width(420.0),
                     );
                 });
                 ui.add_space(12.0);
@@ -1011,8 +1127,17 @@ impl ServerBoxApp {
                             return;
                         };
                         let image = self.image.clone();
+                        let tx = self.tx.clone();
+                        self.pull_active = true;
+                        self.pull_current = 0;
+                        self.pull_total = 0;
+                        self.pull_last_bytes = None;
                         self.dispatch("pull", async move {
-                            docker.pull_image(&image, |_| {}).await?;
+                            docker
+                                .pull_image(&image, |line| {
+                                    let _ = tx.send(format!("[pull] {line}"));
+                                })
+                                .await?;
                             Ok(format!("image ready: {image}"))
                         });
                     }
@@ -1026,6 +1151,21 @@ impl ServerBoxApp {
                         self.refresh_snapshot();
                     }
                 });
+                if self.pull_active || self.pull_total > 0 {
+                    ui.add_space(8.0);
+                    let fraction = if self.pull_total == 0 {
+                        0.0
+                    } else {
+                        self.pull_current as f32 / self.pull_total as f32
+                    };
+                    let text = format!(
+                        "{} MB / {} MB {}",
+                        self.pull_current / 1_000_000,
+                        self.pull_total / 1_000_000,
+                        self.pull_speed
+                    );
+                    ui.add(egui::ProgressBar::new(fraction).text(text));
+                }
             });
     }
 
@@ -1065,8 +1205,11 @@ impl ServerBoxApp {
                     }
                 });
                 ui.add_space(8.0);
-                if ui
-                    .button("Delete selected server profile")
+                let delete_button = ui.add(
+                    egui::Button::new("Delete selected server profile")
+                        .fill(egui::Color32::from_rgb(150, 45, 45)),
+                );
+                if delete_button
                     .on_hover_text(
                         "Removes only the saved settings; Docker container and files stay",
                     )
@@ -1087,6 +1230,14 @@ impl ServerBoxApp {
                 ui.add_space(8.0);
                 ui.label("Server image");
                 ui.text_edit_singleline(&mut self.image);
+                ui.add_space(10.0);
+                ui.label("Container resources (srcds is 32-bit and mostly single-threaded)");
+                ui.add(
+                    egui::Slider::new(&mut self.profile.memory_mb, 1024..=8192)
+                        .step_by(512.0)
+                        .text("RAM (MB)"),
+                );
+                ui.add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=4).text("CPU cores"));
                 ui.add_space(8.0);
                 ui.label("RCON password");
                 ui.add(egui::TextEdit::singleline(&mut self.profile.rcon_password).password(true));
@@ -1335,6 +1486,17 @@ impl ServerBoxApp {
     }
 
     fn config_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Launch arguments");
+        ui.add_space(6.0);
+        ui.label("Applied after container recreate");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.profile.extra_args).desired_width(f32::INFINITY),
+        );
+        if ui.button("Save launch arguments").clicked() {
+            self.save_profile();
+        }
+        ui.add_space(12.0);
+        ui.separator();
         ui.heading("Config files");
         ui.add_space(6.0);
         ui.horizontal(|ui| {

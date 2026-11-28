@@ -37,7 +37,14 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `server-create` | Create a new profile with a unique id and the next free port |
 | `server-delete --id <id>` | Delete a profile definition (its data folder is kept) |
 | `server-set-port --port <port>` | Change the port of the selected profile |
+| `server-set-rcon --password <pwd>` | Set the RCON password |
+| `server-set-args -- <args...>` | Set extra launch arguments |
+| `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (requires container recreate) |
 | `profile` | Print the selected profile as TOML |
+
+Default container resources: **6144 MB RAM, 2 CPU cores**. L4D2's `srcds` is a
+32-bit, mostly single-threaded process; around 4–6 GB RAM and 2 cores is the
+practical upper range, so more cores usually do not help.
 
 ## Maps, modes, difficulty
 

@@ -52,7 +52,7 @@ impl DockerClient {
     /// Connect through the local Docker Engine (named pipe on Windows).
     pub fn connect() -> Result<Self> {
         let inner =
-            Docker::connect_with_local_defaults()?.with_timeout(std::time::Duration::from_secs(15));
+            Docker::connect_with_local_defaults()?.with_timeout(std::time::Duration::from_secs(30));
         Ok(Self { inner })
     }
 
@@ -194,6 +194,8 @@ impl DockerClient {
             host_config: Some(HostConfig {
                 binds: Some(vec![format!("{addons}:/addons"), format!("{cfg}:/cfg")]),
                 port_bindings: Some(port_bindings),
+                memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
+                nano_cpus: Some(i64::from(profile.cpu_cores) * 1_000_000_000),
                 ..HostConfig::default()
             }),
             labels: Some(labels),

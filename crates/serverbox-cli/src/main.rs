@@ -113,6 +113,23 @@ enum Commands {
         #[arg(long)]
         port: u16,
     },
+    /// Set extra launch arguments (requires container recreate).
+    ServerSetArgs {
+        #[arg(long, trailing_var_arg = true)]
+        args: Vec<String>,
+    },
+    /// Set the RCON password of the selected server.
+    ServerSetRcon {
+        #[arg(long)]
+        password: String,
+    },
+    /// Set Docker memory/CPU limits (requires container recreate).
+    ServerSetResources {
+        #[arg(long)]
+        memory_mb: u32,
+        #[arg(long)]
+        cpu_cores: u32,
+    },
     /// Send a RCON command to the server.
     Rcon {
         #[arg(long)]
@@ -136,6 +153,7 @@ async fn main() -> Result<()> {
     let config = paths.load_config()?;
     let mut profile = paths.load_profile(&cli.profile)?;
     let game_root = config.local_game_path.as_deref();
+    config::ensure_default_cfg(&paths, &profile)?;
 
     match cli.command {
         Commands::Doctor => {
@@ -339,6 +357,26 @@ async fn main() -> Result<()> {
             profile.port = port;
             paths.save_profile(&profile)?;
             println!("{} port = {port}", profile.id);
+        }
+        Commands::ServerSetArgs { args } => {
+            profile.extra_args = args.join(" ");
+            paths.save_profile(&profile)?;
+            println!("launch args saved for {}", profile.id);
+        }
+        Commands::ServerSetRcon { password } => {
+            profile.rcon_password = password;
+            paths.save_profile(&profile)?;
+            config::sync_cfg_rcon(&paths, &profile.id, &profile.rcon_password)?;
+            println!("RCON password saved for {}", profile.id);
+        }
+        Commands::ServerSetResources {
+            memory_mb,
+            cpu_cores,
+        } => {
+            profile.memory_mb = memory_mb;
+            profile.cpu_cores = cpu_cores;
+            paths.save_profile(&profile)?;
+            println!("{}: {memory_mb} MB RAM, {cpu_cores} CPU cores", profile.id);
         }
         Commands::Rcon { command } => {
             let response =
