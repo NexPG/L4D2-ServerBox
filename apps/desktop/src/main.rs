@@ -61,7 +61,7 @@ struct ServerBoxApp {
     repaint: Option<egui::Context>,
     texture_budget: usize,
     last_docker_check: Instant,
-    show_all_addons: bool,
+    confirm_delete: bool,
 
     ip: String,
     port_popup: bool,
@@ -84,7 +84,6 @@ struct ServerBoxApp {
     sync_total: usize,
     syncing: bool,
 
-    new_name: String,
     new_hostname: String,
 
     config_files: Vec<String>,
@@ -173,7 +172,7 @@ impl ServerBoxApp {
             repaint: None,
             texture_budget: 6,
             last_docker_check: Instant::now() - Duration::from_secs(10),
-            show_all_addons: false,
+            confirm_delete: false,
             local_addons: Vec::new(),
             server_addons: Vec::new(),
             addon_titles: HashMap::new(),
@@ -182,7 +181,6 @@ impl ServerBoxApp {
             sync_done: 0,
             sync_total: 0,
             syncing: false,
-            new_name: String::new(),
             new_hostname: String::new(),
             config_files: Vec::new(),
             config_selected: String::new(),
@@ -357,10 +355,10 @@ impl ServerBoxApp {
     }
 
     fn create_container(&mut self) {
-        let base = if self.new_name.trim().is_empty() {
-            format!("server-{}", self.profiles.len() + 1)
+        let base = if self.new_hostname.trim().is_empty() {
+            format!("Server {}", self.profiles.len() + 1)
         } else {
-            self.new_name.trim().to_string()
+            self.new_hostname.trim().to_string()
         };
         let id = base
             .to_lowercase()
@@ -381,11 +379,7 @@ impl ServerBoxApp {
         let profile = ServerProfile {
             id: id.clone(),
             container_name: format!("l4d2-serverbox-{id}"),
-            hostname: if self.new_hostname.trim().is_empty() {
-                base.clone()
-            } else {
-                self.new_hostname.trim().to_string()
-            },
+            hostname: base.clone(),
             port,
             ..ServerProfile::default()
         };
@@ -393,7 +387,6 @@ impl ServerBoxApp {
             Ok(()) => {
                 self.profiles = self.paths.profiles().unwrap_or_default();
                 self.switch_server(&id);
-                self.new_name.clear();
                 self.new_hostname.clear();
             }
             Err(error) => self.status = format!("Error: {error}"),
@@ -576,6 +569,14 @@ impl ServerBoxApp {
         }
     }
 
+    fn selected_addons_toggle(&mut self, path: &str, selected: bool) {
+        if selected {
+            self.selected_addons.insert(path.to_string());
+        } else {
+            self.selected_addons.remove(path);
+        }
+    }
+
     fn install_paths(&self, paths: Vec<PathBuf>) {
         let target = self.paths.addons_dir(&self.profile.id);
         for path in paths {
@@ -641,7 +642,8 @@ impl ServerBoxApp {
     }
 
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
-        let size = egui::vec2(620.0, 140.0);
+        let width = ui.available_width().clamp(260.0, 620.0);
+        let size = egui::vec2(width, width * 0.23);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let mut candidates = addons::map_preview_paths(self.game_root(), map);
@@ -1028,16 +1030,14 @@ impl ServerBoxApp {
     }
 
     fn containers_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Containers");
-        ui.label(
-            "Every server has its own name, port, config and addons. Select one to work on it.",
-        );
+        ui.heading("Servers");
+        ui.label("Choose a server, then edit its settings below. Adding a profile does not start Docker.");
         ui.add_space(10.0);
 
         egui::Frame::group(ui.style())
             .inner_margin(14.0)
             .show(ui, |ui| {
-                ui.heading("Your servers");
+                ui.heading("Saved servers");
                 ui.add_space(6.0);
                 for profile in self.profiles.clone() {
                     let selected = profile.id == self.profile.id;
@@ -1052,25 +1052,28 @@ impl ServerBoxApp {
                     });
                 }
                 ui.add_space(10.0);
-                ui.label("Add a new server");
+                ui.label(
+                    "Add a server profile (name only — container name and port are generated)",
+                );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Short name");
-                    ui.text_edit_singleline(&mut self.new_name);
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_hostname).desired_width(260.0));
                     ui.add_space(10.0);
-                    ui.label("Display name");
-                    ui.text_edit_singleline(&mut self.new_hostname);
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Create server").clicked() {
+                    if ui.button("Add server").clicked() {
                         self.create_container();
                     }
-                    ui.add_space(10.0);
-                    if ui.button("Delete selected server").clicked() {
-                        self.delete_container();
-                    }
                 });
+                ui.add_space(8.0);
+                if ui
+                    .button("Delete selected server profile")
+                    .on_hover_text(
+                        "Removes only the saved settings; Docker container and files stay",
+                    )
+                    .clicked()
+                {
+                    self.confirm_delete = true;
+                }
             });
 
         ui.add_space(16.0);
@@ -1220,54 +1223,36 @@ impl ServerBoxApp {
                 if ui.button("Refresh game list").clicked() {
                     self.refresh_local_addons();
                 }
-                ui.add_space(6.0);
-                let limit_label = if self.show_all_addons {
-                    "Show first 120"
-                } else {
-                    "Show all"
-                };
-                if ui.button(limit_label).clicked() {
-                    self.show_all_addons = !self.show_all_addons;
-                }
             });
+            let game_entries = self.local_addons.clone();
+            let game_titles = self.addon_titles.clone();
+            let game_selected = self.selected_addons.clone();
+            let row_height = 36.0;
             egui::ScrollArea::vertical()
-                .max_height(420.0)
-                .show(&mut columns[0], |ui| {
-                    egui::Grid::new("game_addons_grid")
-                        .num_columns(4)
-                        .show(ui, |ui| {
-                            let limit = if self.show_all_addons {
-                                self.local_addons.len()
-                            } else {
-                                self.local_addons.len().min(120)
-                            };
-                            for (index, entry) in self
-                                .local_addons
-                                .clone()
-                                .into_iter()
-                                .take(limit)
-                                .enumerate()
-                            {
+                .id_salt("game_addons_scroll")
+                .auto_shrink([false, false])
+                .show_rows(
+                    &mut columns[0],
+                    row_height,
+                    game_entries.len(),
+                    |ui, rows| {
+                        for index in rows {
+                            let entry = &game_entries[index];
+                            ui.horizontal(|ui| {
+                                ui.set_height(row_height);
                                 ui.label(format!("{}.", index + 1));
-                                let mut selected = self.selected_addons.contains(&entry.path);
+                                let mut selected = game_selected.contains(&entry.path);
                                 if ui.checkbox(&mut selected, "").changed() {
-                                    if selected {
-                                        self.selected_addons.insert(entry.path.clone());
-                                    } else {
-                                        self.selected_addons.remove(&entry.path);
-                                    }
+                                    self.selected_addons_toggle(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
-                                let title = title_for(&entry.path, &self.addon_titles);
+                                let title = title_for(&entry.path, &game_titles);
                                 ui.add(egui::Label::new(title).truncate())
                                     .on_hover_text(entry.path.as_str());
-                                ui.end_row();
-                            }
-                        });
-                    if self.local_addons.is_empty() {
-                        ui.label("Game folder not found or no addons.");
-                    }
-                });
+                            });
+                        }
+                    },
+                );
 
             columns[1].heading("On the server");
             columns[1].horizontal(|ui| {
@@ -1277,34 +1262,34 @@ impl ServerBoxApp {
                     self.refresh_server_addons();
                 }
             });
+            let server_entries = self.server_addons.clone();
+            let server_titles = self.addon_titles.clone();
+            let server_selected = self.selected_addons.clone();
             egui::ScrollArea::vertical()
-                .max_height(420.0)
-                .show(&mut columns[1], |ui| {
-                    egui::Grid::new("server_addons_grid")
-                        .num_columns(4)
-                        .show(ui, |ui| {
-                            for (index, entry) in self.server_addons.clone().into_iter().enumerate()
-                            {
+                .id_salt("server_addons_scroll")
+                .auto_shrink([false, false])
+                .show_rows(
+                    &mut columns[1],
+                    row_height,
+                    server_entries.len(),
+                    |ui, rows| {
+                        for index in rows {
+                            let entry = &server_entries[index];
+                            ui.horizontal(|ui| {
+                                ui.set_height(row_height);
                                 ui.label(format!("{}.", index + 1));
-                                let mut selected = self.selected_addons.contains(&entry.path);
+                                let mut selected = server_selected.contains(&entry.path);
                                 if ui.checkbox(&mut selected, "").changed() {
-                                    if selected {
-                                        self.selected_addons.insert(entry.path.clone());
-                                    } else {
-                                        self.selected_addons.remove(&entry.path);
-                                    }
+                                    self.selected_addons_toggle(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
-                                let title = title_for(&entry.path, &self.addon_titles);
+                                let title = title_for(&entry.path, &server_titles);
                                 ui.add(egui::Label::new(title).truncate())
                                     .on_hover_text(entry.path.as_str());
-                                ui.end_row();
-                            }
-                        });
-                    if self.server_addons.is_empty() {
-                        ui.label("No addons installed yet.");
-                    }
-                });
+                            });
+                        }
+                    },
+                );
         });
 
         ui.add_space(8.0);
@@ -1580,6 +1565,26 @@ impl eframe::App for ServerBoxApp {
             }
         });
 
+        let mut confirm_open = self.confirm_delete;
+        egui::Window::new("Delete server profile?")
+            .open(&mut confirm_open)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!("Delete \"{}\"?", self.profile.hostname));
+                ui.label("The Docker container and files on disk are not removed.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete = false;
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Delete").clicked() {
+                        self.delete_container();
+                        self.confirm_delete = false;
+                    }
+                });
+            });
+        self.confirm_delete = confirm_open;
+
         let mut popup_open = self.port_popup;
         egui::Window::new("Change port")
             .open(&mut popup_open)
@@ -1607,9 +1612,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("L4D2 ServerBox")
-            .with_inner_size([1140.0, 780.0])
-            .with_position(egui::pos2(160.0, 90.0))
-            .with_resizable(false)
+            .with_inner_size([1000.0, 760.0])
+            .with_min_inner_size(egui::vec2(820.0, 600.0))
+            .with_position(egui::pos2(180.0, 80.0))
+            .with_resizable(true)
             .with_icon(window_icon().expect("bundled app icon")),
         ..Default::default()
     };
