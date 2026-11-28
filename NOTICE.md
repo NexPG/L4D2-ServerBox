@@ -18,11 +18,11 @@ is adapted in the future, its license and attribution must be recorded here.
 
 ## Runtime / build dependencies (planned)
 
-- Tauri — Apache-2.0 OR MIT
-- Rust standard libraries and crates — see `Cargo.lock` and crate metadata
-- React / Vite / TypeScript — MIT
-- Microsoft Edge WebView2 Runtime — proprietary, installed separately by the user or bootstrapped on first run
+- `eframe` / `egui` — MIT OR Apache-2.0
+- `bollard`, `tokio`, `serde`, `tracing` and other Rust crates — see `Cargo.lock` and crate metadata
 - Docker Engine / Docker Desktop — Apache-2.0 (engine) plus proprietary Desktop components; not redistributed
+- The L4D2 dedicated server (`srcds`) is Valve software downloaded at runtime; no game files are redistributed here
+- No WebView2, Node.js or browser runtime is required by the utility
 
 No game files are distributed. Left 4 Dead 2 is © Valve Corporation. Users must
 install the server game files themselves through the Docker image at runtime.

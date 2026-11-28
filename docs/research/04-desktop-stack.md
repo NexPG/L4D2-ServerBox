@@ -1,5 +1,10 @@
 # Research 04 — Desktop stack, Docker API, secrets, CI
 
+> **Decision update (2026-11-28):** after the requirement "lightweight utility,
+> normal `.exe` launched from a folder" was clarified, we chose a **pure Rust
+> GUI (`eframe`/`egui`)** instead of Tauri. The Tauri findings below are kept as
+> research history and as a fallback if a richer web UI is ever needed.
+
 ## Tauri v2 portability
 
 - A single fully self-contained `.exe` is **not** officially supported when

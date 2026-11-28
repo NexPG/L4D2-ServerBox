@@ -7,10 +7,10 @@ Status legend: `[ ]` planned · `[~]` in progress · `[x]` done
 - [x] Choose language/rules/license, create repository structure
 - [x] Add GPL-3.0 license and NOTICE
 - [x] Add `.gitignore` with local developer diary excluded
-- [~] Finish research notes in `docs/research/`
-- [ ] Confirm stack decision (Tauri v2 vs alternatives) with a spike
+- [x] Finish research notes in `docs/research/`
+- [x] Switch desktop stack to pure Rust (`eframe`/`egui`) for a lightweight exe
 - [ ] Install Rust toolchain, create Cargo workspace skeleton
-- [ ] Set up CI (fmt, clippy, tests, frontend lint, Windows artifact)
+- [ ] Set up CI (fmt, clippy, tests, Windows `.exe` artifact)
 
 ## Phase 1 — Docker backbone (CLI-first)
 
@@ -22,7 +22,7 @@ Status legend: `[ ]` planned · `[~]` in progress · `[x]` done
 
 ## Phase 2 — Desktop shell & settings
 
-- [ ] Tauri shell, portable build, system tray
+- [ ] `eframe`/`egui` window, single `.exe`, system tray (`tray-icon`)
 - [ ] Dashboard: server state, ports, quick actions
 - [ ] Settings forms and `server.cfg` editor with validation
 - [ ] Apply changes: recreate container / RCON exec

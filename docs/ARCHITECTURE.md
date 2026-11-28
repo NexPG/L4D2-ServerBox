@@ -4,14 +4,10 @@
 
 ```text
 ┌───────────────────────────────────────────────────────────────┐
-│ apps/desktop/frontend  React + TypeScript + Vite (WebView2) │
-│   dashboards · settings forms · addon list · logs · RCON     │
+│ apps/desktop   eframe/egui GUI binary (single .exe)          │
+│   dashboard · settings forms · addon list · logs · RCON      │
 └───────────────────────────┬───────────────────────────────────┘
-                            │ Tauri commands / events (IPC)
-┌───────────────────────────▼───────────────────────────────────┐
-│ apps/desktop/src-tauri    thin shell: commands, tray, windows│
-└───────────────────────────┬───────────────────────────────────┘
-                            │ Rust API
+                            │ direct Rust API calls
 ┌───────────────────────────▼───────────────────────────────────┐
 │ crates/serverbox-core                                        │
 │  profile/config · docker · addons · workshop · rcon · steam  │
@@ -24,13 +20,16 @@
 └──────────────────────────────┘   └────────────────────────────┘
 ```
 
+No webview, no Node.js, no sidecar processes: the GUI and the core are one
+native binary, so the utility stays at a few tens of MB of RAM.
+
 ## Design principles
 
 1. **Core has no UI dependency.** All logic lives in `serverbox-core` so it can
    be reused by the Tauri app, a CLI (tests/automation) and future headless modes.
 2. **Long operations are jobs.** Image pull, addon sync and Workshop download
-   run in background tasks and report progress via Tauri events. The UI never
-   blocking-waits on a command.
+   run in background Tokio tasks; the GUI polls a shared job state on each egui
+   frame and never blocking-waits on a command.
 3. **Declarative profiles.** A server profile is a TOML/JSON document describing
    the desired container: image tag/digest, env vars, ports, mounts, restart
    policy, labels. `reconcile(profile)` makes reality match the profile.

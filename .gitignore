@@ -16,16 +16,6 @@ target/
 *.d
 
 # ---------------------------------------------------------------------------
-# Node / frontend build artifacts (lockfiles are intentionally NOT ignored)
-# ---------------------------------------------------------------------------
-node_modules/
-dist/
-out/
-.vite/
-*.tsbuildinfo
-.eslintcache
-
-# ---------------------------------------------------------------------------
 # Application runtime data (profiles, configs, logs, server volumes, backups)
 # ---------------------------------------------------------------------------
 data/

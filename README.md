@@ -22,17 +22,20 @@ A **portable Windows utility** for creating, configuring and maintaining a
 
 | Layer | Technology | Reason |
 | --- | --- | --- |
-| Core logic | Rust (`serverbox-core`) | Safe, fast, single portable binary; user-preferred backend |
-| Desktop shell | Tauri v2 | Rust backend + small webview UI, portable `.exe`, system tray |
-| UI | React + TypeScript + Vite | Rich forms/lists/logs with a maintainable component model |
+| Core logic | Rust (`serverbox-core`) | One fast, safe binary; no runtime dependencies |
+| UI | Rust `eframe`/`egui` (immediate mode) | Real native `.exe`, no WebView2/Node, tiny RAM footprint |
 | Docker | Docker Engine API via `bollard` | Native container lifecycle, no shelling out to `docker` CLI |
 | Config/state | TOML + JSON on disk, secrets in Windows Credential Manager | Human-editable, portable data folder |
-| Server image | Pinned, slim image derived from a maintained upstream L4D2 image | Reproducible, no 5–10 GB rebuild in CI |
+| Server image | Pinned image derived from a maintained upstream L4D2 image | Reproducible, no 5–10 GB rebuild in CI |
+
+The utility is a **single `.exe` launched from its folder**; no installer, no
+browser engine, no Node.js. The heavy part is the game server in Docker, not the
+utility itself.
 
 ## Repository layout
 
 ```text
-apps/desktop/        Tauri app: Rust commands + React frontend
+apps/desktop/        Rust GUI binary (eframe/egui) — the portable .exe
 crates/              Reusable Rust libraries (core, cli)
 docker/server/       Dockerfile and config for the game server image
 docs/                Architecture, roadmap, research notes, guides
@@ -43,7 +46,7 @@ docs/                Architecture, roadmap, research notes, guides
 ## Requirements (target)
 
 - Windows 10/11 x64 with Docker Desktop running.
-- ~10 GB free disk space for the first server image download.
+- ~30–40 GB free disk space for the Docker image, server files and addons.
 - No installer and no administrator rights for the utility itself.
 
 ## Documentation
@@ -51,7 +54,6 @@ docs/                Architecture, roadmap, research notes, guides
 - [Architecture](docs/ARCHITECTURE.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Contributing and project rules](CONTRIBUTING.md)
-- [Security notes](docs/SECURITY.md)
 - [Research notes](docs/research/)
 
 ## License
