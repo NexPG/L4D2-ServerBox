@@ -60,6 +60,8 @@ struct ServerBoxApp {
     zoom_applied: bool,
     repaint: Option<egui::Context>,
     texture_budget: usize,
+    last_docker_check: Instant,
+    show_all_addons: bool,
 
     ip: String,
     port_popup: bool,
@@ -170,6 +172,8 @@ impl ServerBoxApp {
             zoom_applied: false,
             repaint: None,
             texture_budget: 6,
+            last_docker_check: Instant::now() - Duration::from_secs(10),
+            show_all_addons: false,
             local_addons: Vec::new(),
             server_addons: Vec::new(),
             addon_titles: HashMap::new(),
@@ -204,6 +208,7 @@ impl ServerBoxApp {
     }
 
     fn check_docker(&mut self) {
+        self.last_docker_check = Instant::now();
         match DockerClient::connect() {
             Ok(client) => match self.runtime.block_on(client.ping()) {
                 Ok(response) => {
@@ -441,6 +446,13 @@ impl ServerBoxApp {
             if message.starts_with("[sync]") || message.starts_with("[install]") {
                 refresh = true;
             }
+            if let Some(body) = message.strip_prefix("[docker] OK ") {
+                self.docker_ok = true;
+                self.status = format!("Docker connected: {body}");
+            } else if let Some(body) = message.strip_prefix("[docker] OFF ") {
+                self.docker_ok = false;
+                self.status = format!("Docker unavailable: {body}");
+            }
             if let Some(body) = message.strip_prefix("[rcon] ") {
                 self.console_lines.push(ConsoleLine {
                     command: false,
@@ -629,7 +641,7 @@ impl ServerBoxApp {
     }
 
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
-        let size = egui::vec2(300.0, 92.0);
+        let size = egui::vec2(620.0, 140.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let mut candidates = addons::map_preview_paths(self.game_root(), map);
@@ -832,6 +844,7 @@ impl ServerBoxApp {
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(ui.available_width());
         ui.heading(format!("Server: {}", self.profile.hostname));
         ui.add_space(8.0);
 
@@ -935,7 +948,10 @@ impl ServerBoxApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Hostname");
-                    ui.text_edit_singleline(&mut self.profile.hostname);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.hostname)
+                            .desired_width(f32::INFINITY),
+                    );
                 });
                 ui.add_space(12.0);
                 self.map_chapter_row(ui);
@@ -945,7 +961,9 @@ impl ServerBoxApp {
                 ui.horizontal(|ui| {
                     ui.label("Players");
                     let mut players = self.players_text().parse::<u8>().unwrap_or(8).to_string();
-                    if ui.text_edit_singleline(&mut players).changed()
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut players).desired_width(80.0))
+                        .changed()
                         && let Ok(value) = players.parse::<u8>()
                     {
                         self.profile.max_players = value;
@@ -1069,22 +1087,6 @@ impl ServerBoxApp {
                 ui.add_space(8.0);
                 ui.label("RCON password");
                 ui.add(egui::TextEdit::singleline(&mut self.profile.rcon_password).password(true));
-                ui.add_space(8.0);
-                ui.label("Local game folder (used to import addons; shared by all servers)");
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(&mut self.local_game_path);
-                    ui.add_space(8.0);
-                    if ui.button("Auto-detect").clicked() {
-                        self.detect_game();
-                    }
-                    ui.add_space(8.0);
-                    if ui.button("Browse...").clicked()
-                        && let Some(path) = rfd::FileDialog::new().pick_folder()
-                    {
-                        self.local_game_path = path.to_string_lossy().to_string();
-                        self.refresh_local_addons();
-                    }
-                });
                 ui.add_space(10.0);
                 if ui.button("Save server settings").clicked() {
                     self.save_profile();
@@ -1103,14 +1105,14 @@ impl ServerBoxApp {
                         "Docker is not running — start it to manage the container",
                     );
                 } else {
-                    ui.label(format!(
-                        "Status: {}",
+                    ui.horizontal(|ui| {
+                        ui.label("Status");
                         if self.snapshot.created {
-                            "created"
+                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "CREATED");
                         } else {
-                            "not created"
+                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
                         }
-                    ));
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -1218,6 +1220,15 @@ impl ServerBoxApp {
                 if ui.button("Refresh game list").clicked() {
                     self.refresh_local_addons();
                 }
+                ui.add_space(6.0);
+                let limit_label = if self.show_all_addons {
+                    "Show first 120"
+                } else {
+                    "Show all"
+                };
+                if ui.button(limit_label).clicked() {
+                    self.show_all_addons = !self.show_all_addons;
+                }
             });
             egui::ScrollArea::vertical()
                 .max_height(420.0)
@@ -1225,7 +1236,17 @@ impl ServerBoxApp {
                     egui::Grid::new("game_addons_grid")
                         .num_columns(4)
                         .show(ui, |ui| {
-                            for (index, entry) in self.local_addons.clone().into_iter().enumerate()
+                            let limit = if self.show_all_addons {
+                                self.local_addons.len()
+                            } else {
+                                self.local_addons.len().min(120)
+                            };
+                            for (index, entry) in self
+                                .local_addons
+                                .clone()
+                                .into_iter()
+                                .take(limit)
+                                .enumerate()
                             {
                                 ui.label(format!("{}.", index + 1));
                                 let mut selected = self.selected_addons.contains(&entry.path);
@@ -1238,7 +1259,8 @@ impl ServerBoxApp {
                                 }
                                 self.addon_icon(ui, &entry.path);
                                 let title = title_for(&entry.path, &self.addon_titles);
-                                ui.label(title).on_hover_text(entry.path.as_str());
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(entry.path.as_str());
                                 ui.end_row();
                             }
                         });
@@ -1274,7 +1296,8 @@ impl ServerBoxApp {
                                 }
                                 self.addon_icon(ui, &entry.path);
                                 let title = title_for(&entry.path, &self.addon_titles);
-                                ui.label(title).on_hover_text(entry.path.as_str());
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(entry.path.as_str());
                                 ui.end_row();
                             }
                         });
@@ -1389,39 +1412,52 @@ impl ServerBoxApp {
             self.console_input = self.console_history[self.history_index].clone();
         }
 
-        egui::Frame::group(ui.style())
-            .fill(egui::Color32::from_rgb(18, 20, 24))
-            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)))
-            .corner_radius(8.0)
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                let terminal_height = (ui.available_height() - 44.0).max(240.0);
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .max_height(terminal_height)
-                    .show(ui, |ui| {
-                        for line in &self.console_lines {
-                            let color = if line.command {
-                                egui::Color32::from_rgb(120, 220, 140)
-                            } else {
-                                egui::Color32::from_rgb(200, 210, 220)
-                            };
-                            ui.colored_label(color, line.text.as_str());
-                        }
-                    });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(120, 220, 140), ">");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.console_input)
-                            .id_source("rcon_input")
-                            .desired_width(f32::INFINITY),
-                    );
-                    if ui.button("Send").clicked() || enter {
-                        self.send_console_command();
-                    }
-                });
+        let terminal_size = egui::vec2(
+            ui.available_width(),
+            (ui.available_height() - 8.0).max(260.0),
+        );
+        let (rect, _) = ui.allocate_exact_size(terminal_size, egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 8.0, egui::Color32::from_rgb(18, 20, 24));
+        ui.painter().rect_stroke(
+            rect,
+            8.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)),
+            egui::StrokeKind::Inside,
+        );
+        let inner = rect.shrink(14.0);
+        let mut terminal = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        let output_height = (inner.height() - 34.0).max(100.0);
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .max_height(output_height)
+            .auto_shrink([false, false])
+            .show(&mut terminal, |ui| {
+                for line in &self.console_lines {
+                    let color = if line.command {
+                        egui::Color32::from_rgb(120, 220, 140)
+                    } else {
+                        egui::Color32::from_rgb(200, 210, 220)
+                    };
+                    ui.colored_label(color, line.text.as_str());
+                }
             });
+        terminal.add_space(6.0);
+        terminal.horizontal(|ui| {
+            ui.colored_label(egui::Color32::from_rgb(120, 220, 140), ">");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.console_input)
+                    .id_source("rcon_input")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui.button("Send").clicked() || enter {
+                self.send_console_command();
+            }
+        });
     }
 }
 
@@ -1497,16 +1533,35 @@ impl eframe::App for ServerBoxApp {
                 self.profile.hostname
             )));
         self.drain_messages();
+        if self.last_docker_check.elapsed() > Duration::from_secs(5) {
+            self.last_docker_check = Instant::now();
+            let tx = self.tx.clone();
+            let repaint = ui.ctx().clone();
+            self.runtime.spawn(async move {
+                let result = tokio::time::timeout(Duration::from_secs(4), async {
+                    let docker = DockerClient::connect()?;
+                    docker.ping().await
+                })
+                .await;
+                let message = match result {
+                    Ok(Ok(response)) => format!("[docker] OK {response}"),
+                    Ok(Err(error)) => format!("[docker] OFF {error}"),
+                    Err(_) => "[docker] OFF timeout".to_string(),
+                };
+                let _ = tx.send(message);
+                repaint.request_repaint();
+            });
+        }
         if self.last_snapshot.elapsed() > Duration::from_secs(2) {
             self.refresh_snapshot();
         }
 
         egui::Panel::left("tabs")
             .resizable(false)
-            .default_size(160.0)
+            .default_size(180.0)
             .show(ui, |ui| {
-                ui.selectable_value(&mut self.tab, Tab::Dashboard, "Dashboard");
-                ui.selectable_value(&mut self.tab, Tab::Containers, "Containers");
+                ui.selectable_value(&mut self.tab, Tab::Dashboard, "Overview");
+                ui.selectable_value(&mut self.tab, Tab::Containers, "Servers");
                 ui.selectable_value(&mut self.tab, Tab::Addons, "Addons");
                 ui.selectable_value(&mut self.tab, Tab::Config, "Config");
                 ui.selectable_value(&mut self.tab, Tab::Console, "Console");
@@ -1552,7 +1607,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("L4D2 ServerBox")
-            .with_inner_size([1180.0, 820.0])
+            .with_inner_size([1140.0, 780.0])
+            .with_position(egui::pos2(160.0, 90.0))
             .with_resizable(false)
             .with_icon(window_icon().expect("bundled app icon")),
         ..Default::default()
