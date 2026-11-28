@@ -284,6 +284,7 @@ where
             report.skipped.push(entry.path.clone());
         } else {
             fs::copy(&source, &target)?;
+            copy_preview(&source, server_addons, &entry.path)?;
             report.copied.push(entry.path.clone());
         }
         progress(done, total);
@@ -291,6 +292,45 @@ where
 
     fs::write(list_path, serialize_addonlist(&entries))?;
     Ok(report)
+}
+
+fn relative_for_source(source: &Path) -> String {
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let is_workshop = source
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("workshop"));
+    if is_workshop {
+        format!("workshop/{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+fn image_next_to(path: &Path) -> Option<PathBuf> {
+    for ext in ["jpg", "jpeg", "png"] {
+        let candidate = path.with_extension(ext);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn copy_preview(source_vpk: &Path, target_addons: &Path, relative: &str) -> Result<()> {
+    if let Some(image) = image_next_to(source_vpk) {
+        let extension = image.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
+        let destination = safe_target(target_addons, relative)?.with_extension(extension);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(image, destination)?;
+    }
+    Ok(())
 }
 
 fn is_image(path: &Path) -> bool {
@@ -454,20 +494,22 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     {
         return Err(Error::InvalidInput("only .vpk files are supported".into()));
     }
-    let name = source
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| Error::InvalidInput("invalid addon file name".into()))?;
+    let name = relative_for_source(source);
     fs::create_dir_all(server_addons)?;
-    fs::copy(source, server_addons.join(name))?;
+    let target = safe_target(server_addons, &name)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(source, &target)?;
+    copy_preview(source, server_addons, &name)?;
 
     let mut entries = self::server_addons(server_addons)?;
     if !entries
         .iter()
-        .any(|entry| entry.path.eq_ignore_ascii_case(name))
+        .any(|entry| entry.path.eq_ignore_ascii_case(&name))
     {
         entries.push(AddonEntry {
-            path: name.to_string(),
+            path: name.clone(),
             enabled: true,
         });
         fs::write(
@@ -475,7 +517,7 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
             serialize_addonlist(&entries),
         )?;
     }
-    Ok(name.to_string())
+    Ok(name)
 }
 
 /// Copy only the named addons from the local game to the server.
@@ -497,7 +539,8 @@ pub fn copy_selected_to_server(
         if let Some(parent) = target_file.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source_file, target_file)?;
+        fs::copy(&source_file, &target_file)?;
+        copy_preview(&source_file, server_addons, name)?;
         if !installed.iter().any(|entry| entry.path == *name) {
             installed.push(AddonEntry {
                 path: name.clone(),
