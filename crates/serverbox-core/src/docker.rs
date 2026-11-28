@@ -51,7 +51,8 @@ pub struct DockerClient {
 impl DockerClient {
     /// Connect through the local Docker Engine (named pipe on Windows).
     pub fn connect() -> Result<Self> {
-        let inner = Docker::connect_with_local_defaults()?;
+        let inner =
+            Docker::connect_with_local_defaults()?.with_timeout(std::time::Duration::from_secs(5));
         Ok(Self { inner })
     }
 
