@@ -1,12 +1,14 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use serverbox_core::addons::{self, AddonEntry};
+use serverbox_core::catalog;
 use serverbox_core::config::{AppConfig, AppPaths, ServerProfile};
 use serverbox_core::docker::{self, DockerClient};
 use serverbox_core::{Error, Result, rcon};
@@ -40,6 +42,8 @@ struct ServerBoxApp {
     port_text: String,
     players_text: String,
     tickrate_text: String,
+    map_options: Vec<String>,
+    mode_options: Vec<String>,
 
     local_game_path: String,
     server_addons: Vec<AddonEntry>,
@@ -51,7 +55,13 @@ struct ServerBoxApp {
     config_files: Vec<String>,
     config_selected: String,
     config_text: String,
-    rcon_command: String,
+
+    console_input: String,
+    console_history: Vec<String>,
+    history_index: usize,
+    console_output: String,
+
+    textures: HashMap<String, egui::TextureHandle>,
 }
 
 impl ServerBoxApp {
@@ -72,6 +82,9 @@ impl ServerBoxApp {
             let _ = paths.save_config(&config);
         }
 
+        let map_options = catalog::available_maps(config.local_game_path.as_deref());
+        let mode_options = catalog::modes().iter().map(|s| (*s).to_string()).collect();
+
         let mut app = Self {
             docker_ok: false,
             runtime,
@@ -80,6 +93,8 @@ impl ServerBoxApp {
             port_text: profile.port.to_string(),
             players_text: profile.max_players.to_string(),
             tickrate_text: profile.tickrate.to_string(),
+            map_options,
+            mode_options,
             local_game_path: config
                 .local_game_path
                 .as_ref()
@@ -104,11 +119,18 @@ impl ServerBoxApp {
             config_files: Vec::new(),
             config_selected: String::new(),
             config_text: String::new(),
-            rcon_command: String::from("status"),
+            console_input: String::new(),
+            console_history: Vec::new(),
+            history_index: 0,
+            console_output: String::from(
+                "L4D2 ServerBox RCON console. Type a command and press Enter.\n",
+            ),
+            textures: HashMap::new(),
         };
         app.check_docker();
         app.refresh_server_addons();
         app.refresh_config_files();
+        app.refresh_maps();
         Ok(app)
     }
 
@@ -174,6 +196,10 @@ impl ServerBoxApp {
             if message.starts_with("[sync]") || message.starts_with("[install]") {
                 refresh = true;
             }
+            if let Some(body) = message.strip_prefix("[rcon] ") {
+                self.console_output.push_str(body);
+                self.console_output.push('\n');
+            }
         }
         while let Ok((done, total)) = self.prx.try_recv() {
             self.sync_done = done;
@@ -184,6 +210,13 @@ impl ServerBoxApp {
         }
         if refresh {
             self.refresh_server_addons();
+        }
+    }
+
+    fn refresh_maps(&mut self) {
+        self.map_options = catalog::available_maps(config_path_game(&self.local_game_path));
+        if !self.map_options.contains(&self.profile.map) {
+            self.map_options.push(self.profile.map.clone());
         }
     }
 
@@ -239,6 +272,7 @@ impl ServerBoxApp {
         }
         self.config.image = self.image.clone();
         self.config.local_game_path = Some(PathBuf::from(self.local_game_path.trim()));
+        self.refresh_maps();
         match self
             .paths
             .save_profile(&self.profile)
@@ -253,6 +287,7 @@ impl ServerBoxApp {
         match addons::detect_game_path() {
             Some(path) => {
                 self.local_game_path = path.to_string_lossy().to_string();
+                self.refresh_maps();
                 self.status = format!("Game found: {}", path.display());
             }
             None => self.status = "L4D2 game folder was not found automatically".to_string(),
@@ -268,6 +303,139 @@ impl ServerBoxApp {
                 Ok(format!("installed {name}"))
             });
         }
+    }
+
+    fn send_console_command(&mut self) {
+        let command = self.console_input.trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        self.console_history.push(command.clone());
+        self.history_index = self.console_history.len();
+        self.console_output.push_str(&format!("> {command}\n"));
+        self.console_input.clear();
+        let password = self.profile.rcon_password.clone();
+        let port = self.profile.port;
+        self.dispatch("rcon", async move {
+            rcon::command("127.0.0.1", port, &password, &command).await
+        });
+    }
+
+    fn texture_for(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        name: &str,
+        folder: &str,
+    ) -> Option<egui::TextureHandle> {
+        let cache_key = format!("{folder}:{name}");
+        if let Some(texture) = self.textures.get(&cache_key) {
+            return Some(texture.clone());
+        }
+        let candidates = [
+            self.paths
+                .root
+                .join("assets")
+                .join(folder)
+                .join(format!("{name}.png")),
+            self.paths
+                .data_dir()
+                .join("images")
+                .join(folder)
+                .join(format!("{name}.png")),
+        ];
+        let loaded = candidates
+            .into_iter()
+            .find(|path| path.is_file())
+            .and_then(|path| load_texture(ctx, key, &path));
+        if let Some(texture) = loaded {
+            self.textures.insert(cache_key, texture.clone());
+            return Some(texture);
+        }
+        None
+    }
+
+    fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
+        let size = egui::vec2(360.0, 170.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let ctx = ui.ctx().clone();
+        if let Some(texture) = self.texture_for(&ctx, &format!("map:{map}"), map, "maps") {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            return;
+        }
+
+        let painter = ui.painter_at(rect);
+        let (r, g, b) = color_for(map);
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(r, g, b));
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.min.x, rect.max.y - 42.0),
+                egui::vec2(rect.width(), 42.0),
+            ),
+            0.0,
+            egui::Color32::from_black_alpha(90),
+        );
+        let campaign = map.split('_').next().unwrap_or(map).to_uppercase();
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{campaign}\n{map}"),
+            egui::FontId::proportional(19.0),
+            egui::Color32::WHITE,
+        );
+    }
+
+    fn addon_icon(&mut self, ui: &mut egui::Ui, name: &str) {
+        let size = egui::vec2(36.0, 36.0);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let ctx = ui.ctx().clone();
+        if let Some(texture) = self.texture_for(&ctx, &format!("addon:{name}"), name, "addons") {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            return;
+        }
+        let (r, g, b) = color_for(name);
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(r, g, b));
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "V",
+            egui::FontId::proportional(16.0),
+            egui::Color32::WHITE,
+        );
+    }
+
+    fn map_combo(&mut self, ui: &mut egui::Ui) {
+        let maps = self.map_options.clone();
+        egui::ComboBox::from_label("Map")
+            .selected_text(self.profile.map.clone())
+            .show_ui(ui, |ui| {
+                for map in maps {
+                    ui.selectable_value(&mut self.profile.map, map.clone(), map);
+                }
+            });
+        self.map_preview(ui, &self.profile.map.clone());
+    }
+
+    fn mode_combo(&mut self, ui: &mut egui::Ui) {
+        let modes = self.mode_options.clone();
+        egui::ComboBox::from_label("Mode")
+            .selected_text(self.profile.game_mode.clone())
+            .show_ui(ui, |ui| {
+                for mode in modes {
+                    ui.selectable_value(&mut self.profile.game_mode, mode.clone(), mode);
+                }
+            });
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
@@ -298,14 +466,8 @@ impl ServerBoxApp {
             ui.label("Hostname");
             ui.text_edit_singleline(&mut self.profile.hostname);
         });
-        ui.horizontal(|ui| {
-            ui.label("Map");
-            ui.text_edit_singleline(&mut self.profile.map);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Mode");
-            ui.text_edit_singleline(&mut self.profile.game_mode);
-        });
+        self.map_combo(ui);
+        self.mode_combo(ui);
         ui.horizontal(|ui| {
             ui.label("Port");
             ui.text_edit_singleline(&mut self.port_text);
@@ -412,10 +574,8 @@ impl ServerBoxApp {
         ui.text_edit_singleline(&mut self.profile.container_name);
         ui.label("Hostname");
         ui.text_edit_singleline(&mut self.profile.hostname);
-        ui.label("Map");
-        ui.text_edit_singleline(&mut self.profile.map);
-        ui.label("Mode");
-        ui.text_edit_singleline(&mut self.profile.game_mode);
+        self.map_combo(ui);
+        self.mode_combo(ui);
         ui.label("Port / players / tickrate");
         ui.horizontal(|ui| {
             ui.text_edit_singleline(&mut self.port_text);
@@ -440,6 +600,7 @@ impl ServerBoxApp {
                 && let Some(path) = rfd::FileDialog::new().pick_folder()
             {
                 self.local_game_path = path.to_string_lossy().to_string();
+                self.refresh_maps();
             }
         });
 
@@ -457,9 +618,6 @@ impl ServerBoxApp {
             .input(|input| input.raw.dropped_files.clone())
             .into_iter()
             .map(|file| file.path().to_path_buf())
-            .collect();
-        let dropped: Vec<PathBuf> = dropped
-            .into_iter()
             .filter(|path| {
                 path.extension()
                     .and_then(|e| e.to_str())
@@ -528,17 +686,20 @@ impl ServerBoxApp {
             .max_height(300.0)
             .show(ui, |ui| {
                 for entry in self.server_addons.clone() {
-                    let mut enabled = entry.enabled;
-                    if ui.checkbox(&mut enabled, entry.path.as_str()).changed() {
-                        match addons::set_addon_enabled(
-                            &self.paths.addons_dir(&self.profile.id),
-                            &entry.path,
-                            enabled,
-                        ) {
-                            Ok(()) => self.refresh_server_addons(),
-                            Err(error) => self.status = format!("Error: {error}"),
+                    ui.horizontal(|ui| {
+                        self.addon_icon(ui, &entry.path);
+                        let mut enabled = entry.enabled;
+                        if ui.checkbox(&mut enabled, entry.path.as_str()).changed() {
+                            match addons::set_addon_enabled(
+                                &self.paths.addons_dir(&self.profile.id),
+                                &entry.path,
+                                enabled,
+                            ) {
+                                Ok(()) => self.refresh_server_addons(),
+                                Err(error) => self.status = format!("Error: {error}"),
+                            }
                         }
-                    }
+                    });
                 }
                 if self.server_addons.is_empty() {
                     ui.label("No addons installed yet.");
@@ -579,22 +740,68 @@ impl ServerBoxApp {
 
     fn console_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("RCON console");
+
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        let up = ui.input(|input| input.key_pressed(egui::Key::ArrowUp));
+        let down = ui.input(|input| input.key_pressed(egui::Key::ArrowDown));
+        if up && !self.console_history.is_empty() {
+            self.history_index = self.history_index.saturating_sub(1);
+            self.console_input = self.console_history[self.history_index].clone();
+        }
+        if down && self.history_index + 1 < self.console_history.len() {
+            self.history_index += 1;
+            self.console_input = self.console_history[self.history_index].clone();
+        }
+
         ui.horizontal(|ui| {
-            ui.text_edit_singleline(&mut self.rcon_command);
-            if ui.button("Send").clicked() {
-                let command = self.rcon_command.clone();
-                let password = self.profile.rcon_password.clone();
-                let port = self.profile.port;
-                self.dispatch("rcon", async move {
-                    rcon::command("127.0.0.1", port, &password, &command).await
-                });
+            ui.label(">");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.console_input)
+                    .id_source("rcon_input")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui.button("Send").clicked() || enter {
+                self.send_console_command();
             }
         });
+        ui.label("Enter to send, Up/Down for history");
         ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.monospace(self.logs.as_str());
-        });
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.monospace(self.console_output.as_str());
+            });
     }
+}
+
+fn config_path_game(path: &str) -> Option<&Path> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Path::new(trimmed))
+    }
+}
+
+fn color_for(key: &str) -> (u8, u8, u8) {
+    let hash = key.bytes().fold(7u32, |acc, byte| {
+        acc.wrapping_mul(31).wrapping_add(byte as u32)
+    });
+    (
+        55 + (hash % 90) as u8,
+        70 + ((hash >> 4) % 80) as u8,
+        85 + ((hash >> 8) % 90) as u8,
+    )
+}
+
+fn load_texture(ctx: &egui::Context, name: &str, path: &Path) -> Option<egui::TextureHandle> {
+    let image = image::open(path).ok()?.to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    Some(ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 impl eframe::App for ServerBoxApp {

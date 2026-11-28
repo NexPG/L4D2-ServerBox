@@ -5,6 +5,7 @@
 //! RCON and background jobs. This crate has no UI dependency.
 
 pub mod addons;
+pub mod catalog;
 pub mod config;
 pub mod docker;
 pub mod error;

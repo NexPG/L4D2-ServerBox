@@ -1334,6 +1334,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "image",
  "rfd",
  "serverbox-core",
  "tokio",
@@ -2314,6 +2315,7 @@ dependencies = [
  "clap",
  "serverbox-core",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]

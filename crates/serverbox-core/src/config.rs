@@ -135,6 +135,10 @@ impl AppPaths {
 
     /// Files in the host `cfg/` mount. The container reads the same directory.
     pub fn cfg_files(&self, id: &str) -> Result<Vec<String>> {
+        let dir = self.cfg_dir(id);
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
         let mut names = Vec::new();
         for entry in fs::read_dir(self.cfg_dir(id))? {
             let entry = entry?;
