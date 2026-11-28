@@ -40,6 +40,7 @@ pub struct ServerProfile {
     pub map: String,
     pub game_mode: String,
     pub max_players: u8,
+    pub tickrate: u8,
     pub rcon_password: String,
     pub extra_args: String,
 }
@@ -54,6 +55,7 @@ impl Default for ServerProfile {
             map: "c1m1_hotel".to_string(),
             game_mode: "coop".to_string(),
             max_players: 8,
+            tickrate: 30,
             rcon_password: String::new(),
             extra_args: String::new(),
         }
@@ -131,6 +133,22 @@ impl AppPaths {
         self.server_dir(id).join("backups")
     }
 
+    /// Files in the host `cfg/` mount. The container reads the same directory.
+    pub fn cfg_files(&self, id: &str) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.cfg_dir(id))? {
+            let entry = entry?;
+            if !entry.path().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     pub fn load_config(&self) -> Result<AppConfig> {
         let path = self.config_file();
         if !path.exists() {
@@ -187,6 +205,22 @@ impl AppPaths {
         }
         Ok(result)
     }
+}
+
+/// Read a config file as UTF-8, tolerating a UTF-8 BOM from Windows editors.
+pub fn read_text(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)?;
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    String::from_utf8(bytes.to_vec()).map_err(|e| Error::Config(format!("{path:?}: {e}")))
+}
+
+/// Write a config file with LF endings and without a BOM.
+pub fn write_text(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, text.replace("\r\n", "\n"))?;
+    Ok(())
 }
 
 /// Normalize a Windows path for Docker bind mounts (`C:/dir:/addons`).

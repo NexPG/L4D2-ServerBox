@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bollard::Docker;
 use bollard::container::LogOutput;
@@ -141,10 +141,14 @@ impl DockerClient {
         port_bindings.insert("27015/udp".to_string(), Some(binding));
 
         let extra_args = if profile.extra_args.trim().is_empty() {
-            format!("+maxplayers {}", profile.max_players)
+            format!(
+                "-tickrate {} +maxplayers {}",
+                profile.tickrate, profile.max_players
+            )
         } else {
             format!(
-                "+maxplayers {} {}",
+                "-tickrate {} +maxplayers {} {}",
+                profile.tickrate,
                 profile.max_players,
                 profile.extra_args.trim()
             )
@@ -246,6 +250,27 @@ fn profile_image(profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
     let config = paths.load_config()?;
     let _ = profile;
     Ok(config.image)
+}
+
+/// Typical Docker Desktop executable locations on Windows.
+pub fn desktop_exe_path() -> Option<PathBuf> {
+    let program_files = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:/Program Files"));
+    let candidates = [
+        program_files.join("Docker/Docker/Docker Desktop.exe"),
+        PathBuf::from("C:/Program Files/Docker/Docker/Docker Desktop.exe"),
+        PathBuf::from("C:/Program Files (x86)/Docker/Docker/Docker Desktop.exe"),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// Ask Docker Desktop to start. Returns a friendly error when not installed.
+pub fn launch_desktop() -> Result<()> {
+    let path = desktop_exe_path()
+        .ok_or_else(|| Error::NotFound("Docker Desktop.exe was not found".into()))?;
+    std::process::Command::new(path).spawn()?;
+    Ok(())
 }
 
 /// Ensure a path is usable as a Docker bind source before creating a server.

@@ -23,3 +23,4 @@ clap = { version = "4", features = ["derive"] }
 dirs = "6"
 egui = "0.37"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.18"

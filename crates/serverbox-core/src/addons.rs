@@ -77,6 +77,64 @@ pub fn find_game_path(steam_root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn steam_path_from_registry() -> Option<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+
+    let key = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Software\\Valve\\Steam")
+        .ok()?;
+    let value: String = key.get_value("SteamPath").ok()?;
+    if value.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(value))
+    }
+}
+
+#[cfg(not(windows))]
+fn steam_path_from_registry() -> Option<PathBuf> {
+    None
+}
+
+/// Detect the local L4D2 game folder: registry first, then common install
+/// paths, then additional Steam libraries from `libraryfolders.vdf`.
+pub fn detect_game_path() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(path) = steam_path_from_registry() {
+        roots.push(path);
+    }
+    roots.push(PathBuf::from("C:/Program Files (x86)/Steam"));
+    roots.push(PathBuf::from("C:/Program Files/Steam"));
+
+    for root in &roots {
+        if let Some(game) = find_game_path(root) {
+            return Some(game);
+        }
+    }
+
+    for root in &roots {
+        let vdf = root.join("steamapps/libraryfolders.vdf");
+        let Ok(text) = fs::read_to_string(vdf) else {
+            continue;
+        };
+        for line in text.lines() {
+            if !line.contains("\"path\"") {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('"').collect();
+            if parts.len() > 3 {
+                let library = PathBuf::from(parts[3].replace("\\\\", "\\"));
+                if let Some(game) = find_game_path(&library) {
+                    return Some(game);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// If the user supplied the `left4dead2` folder itself, accept it as game root.
 fn normalize_game_root(path: &Path) -> PathBuf {
     if path.file_name().and_then(|n| n.to_str()) == Some("left4dead2") {
@@ -168,6 +226,19 @@ pub fn sync_to_server(
     server_addons: &Path,
     backup_dir: &Path,
 ) -> Result<SyncReport> {
+    sync_to_server_with_progress(game_root, server_addons, backup_dir, |_, _| {})
+}
+
+/// Same as [`sync_to_server`], but reports `(done, total)` after every VPK.
+pub fn sync_to_server_with_progress<F>(
+    game_root: &Path,
+    server_addons: &Path,
+    backup_dir: &Path,
+    progress: F,
+) -> Result<SyncReport>
+where
+    F: Fn(usize, usize),
+{
     let game_dir = normalize_game_root(game_root);
     let source_addons = game_dir.join("addons");
     let entries = local_addons(game_root)?;
@@ -186,11 +257,13 @@ pub fn sync_to_server(
         )?;
     }
 
+    let total = entries.len();
     let mut report = SyncReport {
-        total: entries.len(),
+        total,
         ..Default::default()
     };
-    for entry in &entries {
+    for (index, entry) in entries.iter().enumerate() {
+        let done = index + 1;
         let source = safe_target(&source_addons, &entry.path)?;
         let target = safe_target(server_addons, &entry.path)?;
         if let Some(parent) = target.parent() {
@@ -198,6 +271,7 @@ pub fn sync_to_server(
         }
         if !source.is_file() {
             tracing::warn!("missing source VPK: {}", source.display());
+            progress(done, total);
             continue;
         }
         let unchanged = fs::metadata(&source)
@@ -210,10 +284,120 @@ pub fn sync_to_server(
             fs::copy(&source, &target)?;
             report.copied.push(entry.path.clone());
         }
+        progress(done, total);
     }
 
     fs::write(list_path, serialize_addonlist(&entries))?;
     Ok(report)
+}
+
+/// Inventory of VPK files currently installed on the server.
+pub fn server_addons(server_addons: &Path) -> Result<Vec<AddonEntry>> {
+    if !server_addons.is_dir() {
+        return Ok(Vec::new());
+    }
+    let list_path = server_addons.join("addonlist.txt");
+    let listed: Vec<AddonEntry> = if list_path.exists() {
+        parse_addonlist(&crate::config::read_text(&list_path)?)
+    } else {
+        Vec::new()
+    };
+
+    let mut entries = Vec::new();
+    for folder in [None, Some("workshop")] {
+        let dir = match folder {
+            Some(sub) => server_addons.join(sub),
+            None => server_addons.to_path_buf(),
+        };
+        if !dir.is_dir() {
+            continue;
+        }
+        for item in fs::read_dir(dir)? {
+            let path = item?.path();
+            let is_vpk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("vpk"));
+            if !is_vpk {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let relative = match folder {
+                Some(sub) => format!("{sub}/{name}"),
+                None => name.to_string(),
+            };
+            let enabled = listed
+                .iter()
+                .find(|entry| entry.path.eq_ignore_ascii_case(&relative))
+                .map(|entry| entry.enabled)
+                .unwrap_or(true);
+            entries.push(AddonEntry {
+                path: relative,
+                enabled,
+            });
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// Copy a single `.vpk` into the server mount and enable it in `addonlist.txt`.
+pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
+    if !source.is_file() {
+        return Err(Error::NotFound(format!(
+            "addon file not found: {}",
+            source.display()
+        )));
+    }
+    if !source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("vpk"))
+    {
+        return Err(Error::InvalidInput("only .vpk files are supported".into()));
+    }
+    let name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Error::InvalidInput("invalid addon file name".into()))?;
+    fs::create_dir_all(server_addons)?;
+    fs::copy(source, server_addons.join(name))?;
+
+    let mut entries = self::server_addons(server_addons)?;
+    if !entries
+        .iter()
+        .any(|entry| entry.path.eq_ignore_ascii_case(name))
+    {
+        entries.push(AddonEntry {
+            path: name.to_string(),
+            enabled: true,
+        });
+        fs::write(
+            server_addons.join("addonlist.txt"),
+            serialize_addonlist(&entries),
+        )?;
+    }
+    Ok(name.to_string())
+}
+
+/// Enable or disable one installed addon by editing `addonlist.txt`.
+pub fn set_addon_enabled(server_addons: &Path, relative: &str, enabled: bool) -> Result<()> {
+    let mut entries = self::server_addons(server_addons)?;
+    if let Some(entry) = entries.iter_mut().find(|entry| entry.path == relative) {
+        entry.enabled = enabled;
+    } else {
+        entries.push(AddonEntry {
+            path: relative.to_string(),
+            enabled,
+        });
+    }
+    fs::write(
+        server_addons.join("addonlist.txt"),
+        serialize_addonlist(&entries),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -252,5 +436,32 @@ mod tests {
     fn rejects_unsafe_paths() {
         let error = safe_target(Path::new("/server/addons"), "../evil.vpk").unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn installs_and_toggles_addons() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-test-{stamp}"));
+        let source = dir.join("source");
+        let server = dir.join("server");
+        fs::create_dir_all(&source).unwrap();
+        let vpk = source.join("camp.vpk");
+        fs::write(&vpk, b"vpk").unwrap();
+
+        let name = install_addon(&vpk, &server).unwrap();
+        assert_eq!(name, "camp.vpk");
+        assert!(server.join("camp.vpk").is_file());
+        let entries = server_addons(&server).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].enabled);
+
+        set_addon_enabled(&server, "camp.vpk", false).unwrap();
+        let entries = server_addons(&server).unwrap();
+        assert!(!entries[0].enabled);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
