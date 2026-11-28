@@ -6,7 +6,20 @@ use std::path::Path;
 
 use crate::error::Result;
 
-/// Official L4D2 campaign map names (`+map <name>` values).
+#[derive(Debug, Clone)]
+pub struct Chapter {
+    pub map: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Campaign {
+    pub id: String,
+    pub title: String,
+    pub chapters: Vec<Chapter>,
+}
+
+/// Official L4D2 campaign map names (`+map <name>` values), grouped by campaign.
 pub fn official_maps() -> &'static [&'static str] {
     &[
         "c1m1_hotel",
@@ -63,9 +76,105 @@ pub fn official_maps() -> &'static [&'static str] {
     ]
 }
 
+fn campaign_title(id: &str) -> String {
+    let known = match id {
+        "c1" => "No Mercy",
+        "c2" => "Crash Course",
+        "c3" => "Death Toll",
+        "c4" => "Dead Air",
+        "c5" => "Blood Harvest",
+        "c6" => "The Sacrifice",
+        "c10" => "Hard Rain",
+        _ => "",
+    };
+    if known.is_empty() {
+        format!("Campaign {}", id.trim_start_matches('c'))
+    } else {
+        format!("{} ({})", known, id)
+    }
+}
+
+fn campaign_id(map: &str) -> &str {
+    map.split('_')
+        .next()
+        .unwrap_or(map)
+        .split('m')
+        .next()
+        .unwrap_or(map)
+}
+
+fn chapter_label(map: &str) -> String {
+    let suffix = map.split('_').nth(1).unwrap_or(map);
+    let mut words = String::new();
+    for ch in suffix.chars() {
+        if ch.is_ascii_digit() {
+            continue;
+        }
+        if ch == '_' {
+            words.push(' ');
+        } else {
+            words.push(ch);
+        }
+    }
+    let name = words.trim().to_string();
+    let number = map
+        .split('_')
+        .next()
+        .unwrap_or(map)
+        .split('m')
+        .nth(1)
+        .unwrap_or("1")
+        .to_string();
+    if name.is_empty() {
+        format!("Chapter {number}")
+    } else {
+        format!("{number}. {name}")
+    }
+}
+
+/// Campaigns with their chapters, in game order.
+pub fn campaigns() -> Vec<Campaign> {
+    let mut result: Vec<Campaign> = Vec::new();
+    for map in official_maps() {
+        let id = campaign_id(map).to_string();
+        if !result.iter().any(|campaign| campaign.id == id) {
+            result.push(Campaign {
+                title: campaign_title(&id),
+                id: id.clone(),
+                chapters: Vec::new(),
+            });
+        }
+        if let Some(campaign) = result.iter_mut().find(|campaign| campaign.id == id) {
+            campaign.chapters.push(Chapter {
+                map: (*map).to_string(),
+                label: chapter_label(map),
+            });
+        }
+    }
+    result
+}
+
+pub fn chapters_for(campaign_id: &str) -> Vec<Chapter> {
+    campaigns()
+        .into_iter()
+        .find(|campaign| campaign.id == campaign_id)
+        .map(|campaign| campaign.chapters)
+        .unwrap_or_default()
+}
+
+/// Which campaign a map belongs to (`c1` for `c1m1_hotel`).
+pub fn campaign_for_map(map: &str) -> String {
+    campaign_id(map).to_string()
+}
+
 /// Game modes accepted by `DEFAULT_MODE` / `sv_gametypes`.
 pub fn modes() -> &'static [&'static str] {
     &["coop", "versus", "survival", "realism", "scavenge"]
+}
+
+/// L4D2 difficulty values for `z_difficulty`.
+pub fn difficulties() -> &'static [&'static str] {
+    &["easy", "normal", "hard", "impossible"]
 }
 
 /// Custom maps installed in the local game (`left4dead2/maps/*.bsp`).

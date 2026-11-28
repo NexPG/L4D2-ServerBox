@@ -293,6 +293,100 @@ where
     Ok(report)
 }
 
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+}
+
+fn first_image_in(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .find(|path| is_image(path))
+}
+
+fn steam_root(game_root: &Path) -> Option<PathBuf> {
+    let game = normalize_game_root(game_root);
+    // <steam>/steamapps/common/left4dead2 -> three levels up
+    let root = game.parent()?.parent()?.parent()?;
+    if root.join("steamapps").is_dir() {
+        Some(root.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Candidate preview images for an addon: next to the VPK, or inside the
+/// matching Steam Workshop content directory.
+pub fn addon_preview_paths(
+    game_root: Option<&Path>,
+    server_addons: &Path,
+    name: &str,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let relative = Path::new(name);
+    let stem = relative
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    for ext in ["png", "jpg", "jpeg"] {
+        candidates.push(server_addons.join(relative).with_extension(ext));
+    }
+    let workshop_id = relative
+        .components()
+        .find(|c| c.as_os_str() == "workshop")
+        .and_then(|_| {
+            relative
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+        })
+        .or_else(|| Some(stem.to_string()));
+
+    if let Some(id) = workshop_id {
+        if let Some(root) = game_root.and_then(steam_root) {
+            let dir = root.join("steamapps/workshop/content/550").join(&id);
+            if let Some(image) = first_image_in(&dir) {
+                candidates.push(image);
+            }
+        }
+        candidates.push(server_addons.join("workshop").join(&id));
+    }
+    if let Some(root) = game_root {
+        let game_dir = normalize_game_root(root);
+        for ext in ["png", "jpg", "jpeg"] {
+            candidates.push(game_dir.join("addons").join(relative).with_extension(ext));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// Candidate preview images for a map, including files shipped with the game.
+pub fn map_preview_paths(game_root: Option<&Path>, map: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(root) = game_root {
+        let game_dir = normalize_game_root(root);
+        for ext in ["png", "jpg", "jpeg"] {
+            candidates.push(game_dir.join("maps").join(format!("{map}.{ext}")));
+            candidates.push(
+                game_dir
+                    .join("materials/vgui/maps")
+                    .join(format!("{map}.{ext}")),
+            );
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 /// Inventory of VPK files currently installed on the server.
 pub fn server_addons(server_addons: &Path) -> Result<Vec<AddonEntry>> {
     if !server_addons.is_dir() {

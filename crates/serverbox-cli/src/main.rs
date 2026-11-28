@@ -46,6 +46,10 @@ enum Commands {
     Maps,
     /// List selectable game modes.
     Modes,
+    /// List campaigns with their chapters.
+    Campaigns,
+    /// List selectable difficulties.
+    Difficulties,
     /// Install one .vpk into the server addons folder.
     AddonInstall {
         #[arg(long)]
@@ -168,6 +172,19 @@ async fn main() -> Result<()> {
         Commands::Modes => {
             for mode in catalog::modes() {
                 println!("{mode}");
+            }
+        }
+        Commands::Campaigns => {
+            for campaign in catalog::campaigns() {
+                println!("{} [{}]", campaign.title, campaign.id);
+                for chapter in campaign.chapters {
+                    println!("  {} — {}", chapter.map, chapter.label);
+                }
+            }
+        }
+        Commands::Difficulties => {
+            for difficulty in catalog::difficulties() {
+                println!("{difficulty}");
             }
         }
         Commands::AddonInstall { path } => {

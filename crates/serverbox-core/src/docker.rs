@@ -10,7 +10,7 @@ use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
     LogsOptionsBuilder, RemoveContainerOptionsBuilder, RestartContainerOptionsBuilder,
-    StopContainerOptionsBuilder,
+    StatsOptionsBuilder, StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -34,6 +34,12 @@ impl std::fmt::Display for ContainerBrief {
             self.name, self.state, self.image, self.status
         )
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResourceStats {
+    pub memory_mb: Option<f64>,
+    pub cpu_percent: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -142,14 +148,15 @@ impl DockerClient {
 
         let extra_args = if profile.extra_args.trim().is_empty() {
             format!(
-                "-tickrate {} +maxplayers {}",
-                profile.tickrate, profile.max_players
+                "-tickrate {} +maxplayers {} +z_difficulty {}",
+                profile.tickrate, profile.max_players, profile.difficulty
             )
         } else {
             format!(
-                "-tickrate {} +maxplayers {} {}",
+                "-tickrate {} +maxplayers {} +z_difficulty {} {}",
                 profile.tickrate,
                 profile.max_players,
+                profile.difficulty,
                 profile.extra_args.trim()
             )
         };
@@ -209,6 +216,48 @@ impl DockerClient {
         let options = RemoveContainerOptionsBuilder::default().force(true).build();
         self.inner.remove_container(name, Some(options)).await?;
         Ok(())
+    }
+
+    /// One-shot resource sample. CPU is an approximation based on the Docker
+    /// cumulative counters; it is intentionally displayed as approximate.
+    pub async fn resource_stats(&self, name: &str) -> Result<ResourceStats> {
+        let options = StatsOptionsBuilder::default()
+            .stream(false)
+            .one_shot(true)
+            .build();
+        let mut stream = self.inner.stats(name, Some(options));
+        let Some(sample) = stream.next().await else {
+            return Ok(ResourceStats::default());
+        };
+        let sample = sample?;
+        let memory_mb = sample
+            .memory_stats
+            .and_then(|stats| stats.usage)
+            .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+
+        let cpu_percent = sample.cpu_stats.and_then(|current| {
+            let total = current.cpu_usage.as_ref()?.total_usage?;
+            let previous = sample
+                .precpu_stats
+                .as_ref()?
+                .cpu_usage
+                .as_ref()?
+                .total_usage?;
+            let system_now = current.system_cpu_usage?;
+            let system_before = sample.precpu_stats.as_ref()?.system_cpu_usage?;
+            let system_delta = system_now.checked_sub(system_before)?;
+            if system_delta == 0 {
+                return None;
+            }
+            let cpu_delta = total.checked_sub(previous)?;
+            let cores = current.online_cpus.unwrap_or(1) as f64;
+            Some(((cpu_delta as f64 / system_delta as f64) * cores * 100.0) as f32)
+        });
+
+        Ok(ResourceStats {
+            memory_mb,
+            cpu_percent,
+        })
     }
 
     /// State string such as `running` or `exited`.

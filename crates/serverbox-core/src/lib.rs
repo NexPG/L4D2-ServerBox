@@ -11,5 +11,6 @@ pub mod docker;
 pub mod error;
 pub mod jobs;
 pub mod rcon;
+pub mod status;
 
 pub use error::{Error, Result};

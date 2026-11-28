@@ -39,6 +39,7 @@ pub struct ServerProfile {
     pub port: u16,
     pub map: String,
     pub game_mode: String,
+    pub difficulty: String,
     pub max_players: u8,
     pub tickrate: u8,
     pub rcon_password: String,
@@ -54,6 +55,7 @@ impl Default for ServerProfile {
             port: 27015,
             map: "c1m1_hotel".to_string(),
             game_mode: "coop".to_string(),
+            difficulty: "normal".to_string(),
             max_players: 8,
             tickrate: 30,
             rcon_password: String::new(),
@@ -209,6 +211,38 @@ impl AppPaths {
         }
         Ok(result)
     }
+}
+
+/// A sensible vanilla `server.cfg` so the Config tab is never empty.
+pub fn default_server_cfg(profile: &ServerProfile) -> String {
+    let hostname = profile.hostname.replace('"', "\\\"");
+    let password = profile.rcon_password.replace('"', "\\\"");
+    format!(
+        "// L4D2 ServerBox — default server.cfg\n\
+         hostname \"{hostname}\"\n\
+         rcon_password \"{password}\"\n\
+         sv_region 255\n\
+         sv_lan 0\n\
+         sv_allow_lobby_connect_only 0\n\
+         sv_consistency 1\n\
+         sv_steamgroup 0\n\
+         sv_hibernate_when_empty 0\n\
+         mp_gamemode \"{}\"\n\
+         z_difficulty \"{}\"\n\
+         sv_maxplayers {}\n",
+        profile.game_mode, profile.difficulty, profile.max_players
+    )
+}
+
+/// Create `cfg/server.cfg` on first run if it does not exist yet.
+pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
+    let dir = paths.cfg_dir(&profile.id);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("server.cfg");
+    if !path.exists() {
+        write_text(&path, &default_server_cfg(profile))?;
+    }
+    Ok(())
 }
 
 /// Read a config file as UTF-8, tolerating a UTF-8 BOM from Windows editors.
