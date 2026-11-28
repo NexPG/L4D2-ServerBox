@@ -1,0 +1,19 @@
+[package]
+name = "serverbox-core"
+description = "Core logic for L4D2 ServerBox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+toml.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+bollard.workspace = true
+futures-util.workspace = true
+rcon-tokio.workspace = true
+dirs.workspace = true

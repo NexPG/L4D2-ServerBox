@@ -1,0 +1,19 @@
+[package]
+name = "serverbox-cli"
+description = "Small CLI for testing and automating L4D2 ServerBox core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "serverbox-cli"
+path = "src/main.rs"
+
+[dependencies]
+serverbox-core = { path = "../serverbox-core" }
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

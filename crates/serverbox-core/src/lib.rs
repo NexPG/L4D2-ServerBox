@@ -1,0 +1,14 @@
+// Copyright (C) 2026 NexPG
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Core logic for L4D2 ServerBox: configuration, Docker lifecycle, addon sync,
+//! RCON and background jobs. This crate has no UI dependency.
+
+pub mod addons;
+pub mod config;
+pub mod docker;
+pub mod error;
+pub mod jobs;
+pub mod rcon;
+
+pub use error::{Error, Result};

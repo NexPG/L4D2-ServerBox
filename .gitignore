@@ -20,6 +20,7 @@ target/
 # ---------------------------------------------------------------------------
 data/
 runtime/
+artifacts/
 *.local.toml
 *.local.json
 .env

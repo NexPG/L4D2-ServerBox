@@ -1,0 +1,20 @@
+[package]
+name = "l4d2-serverbox"
+description = "Portable Windows GUI for managing an L4D2 server in Docker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "L4D2ServerBox"
+path = "src/main.rs"
+
+[dependencies]
+serverbox-core = { path = "../../crates/serverbox-core" }
+eframe.workspace = true
+egui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

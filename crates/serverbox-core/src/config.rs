@@ -1,0 +1,195 @@
+// Copyright (C) 2026 NexPG
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Error, Result};
+
+pub const DEFAULT_IMAGE: &str = "left4devops/l4d2:latest";
+pub const LABEL_MANAGED: &str = "serverbox.managed";
+pub const LABEL_PROFILE: &str = "serverbox.profile";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub image: String,
+    pub local_game_path: Option<PathBuf>,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            image: DEFAULT_IMAGE.to_string(),
+            local_game_path: None,
+            poll_interval_ms: 2000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerProfile {
+    pub id: String,
+    pub container_name: String,
+    pub hostname: String,
+    pub port: u16,
+    pub map: String,
+    pub game_mode: String,
+    pub max_players: u8,
+    pub rcon_password: String,
+    pub extra_args: String,
+}
+
+impl Default for ServerProfile {
+    fn default() -> Self {
+        Self {
+            id: "default".to_string(),
+            container_name: "l4d2-serverbox".to_string(),
+            hostname: "L4D2 ServerBox".to_string(),
+            port: 27015,
+            map: "c1m1_hotel".to_string(),
+            game_mode: "coop".to_string(),
+            max_players: 8,
+            rcon_password: String::new(),
+            extra_args: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    pub root: PathBuf,
+}
+
+impl AppPaths {
+    /// Portable mode: a file named `portable` next to the executable makes the
+    /// app store everything in its own folder. Otherwise use the user data dir.
+    pub fn discover() -> Result<Self> {
+        let exe_dir = std::env::current_exe()?
+            .parent()
+            .ok_or_else(|| Error::Config("cannot locate executable folder".into()))?
+            .to_path_buf();
+
+        let root = if exe_dir.join("portable").exists() {
+            exe_dir
+        } else {
+            let base = dirs::data_dir()
+                .ok_or_else(|| Error::Config("cannot locate user data directory".into()))?;
+            base.join("L4D2ServerBox")
+        };
+
+        let paths = Self { root };
+        paths.ensure_dirs()?;
+        Ok(paths)
+    }
+
+    pub fn ensure_dirs(&self) -> Result<()> {
+        for dir in [
+            self.data_dir(),
+            self.profiles_dir(),
+            self.servers_dir(),
+            self.logs_dir(),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.root.join("data")
+    }
+    pub fn profiles_dir(&self) -> PathBuf {
+        self.data_dir().join("profiles")
+    }
+    pub fn servers_dir(&self) -> PathBuf {
+        self.data_dir().join("servers")
+    }
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir().join("logs")
+    }
+    pub fn config_file(&self) -> PathBuf {
+        self.data_dir().join("app.toml")
+    }
+
+    pub fn server_dir(&self, id: &str) -> PathBuf {
+        self.servers_dir().join(id)
+    }
+    pub fn addons_dir(&self, id: &str) -> PathBuf {
+        self.server_dir(id).join("addons")
+    }
+    pub fn cfg_dir(&self, id: &str) -> PathBuf {
+        self.server_dir(id).join("cfg")
+    }
+    pub fn workshop_dir(&self, id: &str) -> PathBuf {
+        self.server_dir(id).join("workshop")
+    }
+    pub fn backups_dir(&self, id: &str) -> PathBuf {
+        self.server_dir(id).join("backups")
+    }
+
+    pub fn load_config(&self) -> Result<AppConfig> {
+        let path = self.config_file();
+        if !path.exists() {
+            return Ok(AppConfig::default());
+        }
+        let text = fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    pub fn save_config(&self, config: &AppConfig) -> Result<()> {
+        let text = toml::to_string_pretty(config).map_err(|e| Error::Config(e.to_string()))?;
+        fs::write(self.config_file(), text)?;
+        Ok(())
+    }
+
+    pub fn load_profile(&self, id: &str) -> Result<ServerProfile> {
+        let path = self.profiles_dir().join(format!("{id}.toml"));
+        if !path.exists() {
+            return Ok(ServerProfile {
+                id: id.to_string(),
+                ..ServerProfile::default()
+            });
+        }
+        let text = fs::read_to_string(path)?;
+        toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))
+    }
+
+    pub fn save_profile(&self, profile: &ServerProfile) -> Result<()> {
+        fs::create_dir_all(self.server_dir(&profile.id))?;
+        let text = toml::to_string_pretty(profile).map_err(|e| Error::Config(e.to_string()))?;
+        fs::write(
+            self.profiles_dir().join(format!("{}.toml", profile.id)),
+            text,
+        )?;
+        Ok(())
+    }
+
+    pub fn profiles(&self) -> Result<Vec<ServerProfile>> {
+        let mut result = Vec::new();
+        for entry in fs::read_dir(self.profiles_dir())? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|p| p.to_str()) != Some("toml") {
+                continue;
+            }
+            let text = fs::read_to_string(&path)?;
+            match toml::from_str::<ServerProfile>(&text) {
+                Ok(profile) => result.push(profile),
+                Err(err) => tracing::warn!("skipping invalid profile {:?}: {}", path, err),
+            }
+        }
+        if result.is_empty() {
+            result.push(ServerProfile::default());
+        }
+        Ok(result)
+    }
+}
+
+/// Normalize a Windows path for Docker bind mounts (`C:/dir:/addons`).
+pub fn docker_host_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}

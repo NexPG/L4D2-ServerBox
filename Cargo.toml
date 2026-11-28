@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/serverbox-core", "crates/serverbox-cli", "apps/desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["NexPG"]
+repository = "https://github.com/NexPG/L4D2-ServerBox"
+
+[workspace.dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+tokio = { version = "1.49", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bollard = { version = "0.21.1", default-features = false, features = ["http", "pipe"] }
+futures-util = "0.3"
+rcon-tokio = "0.1.4"
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }

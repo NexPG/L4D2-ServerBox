@@ -1,0 +1,260 @@
+// Copyright (C) 2026 NexPG
+// SPDX-License-Identifier: GPL-3.0-only
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use bollard::Docker;
+use bollard::container::LogOutput;
+use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+use bollard::query_parameters::{
+    CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RestartContainerOptionsBuilder,
+    StopContainerOptionsBuilder,
+};
+use futures_util::StreamExt;
+
+use crate::config::{AppPaths, LABEL_MANAGED, LABEL_PROFILE, ServerProfile};
+use crate::error::{Error, Result};
+
+#[derive(Debug, Clone)]
+pub struct ContainerBrief {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+}
+
+impl std::fmt::Display for ContainerBrief {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} [{}] — {} ({})",
+            self.name, self.state, self.image, self.status
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct DockerClient {
+    inner: Docker,
+}
+
+impl DockerClient {
+    /// Connect through the local Docker Engine (named pipe on Windows).
+    pub fn connect() -> Result<Self> {
+        let inner = Docker::connect_with_local_defaults()?;
+        Ok(Self { inner })
+    }
+
+    pub async fn ping(&self) -> Result<String> {
+        let response = self.inner.ping().await?;
+        Ok(format!("{response:?}"))
+    }
+
+    pub async fn list_managed(&self) -> Result<Vec<ContainerBrief>> {
+        let mut filters: HashMap<String, Vec<String>> = HashMap::new();
+        filters.insert("label".to_string(), vec![format!("{LABEL_MANAGED}=true")]);
+        let options = ListContainersOptionsBuilder::default()
+            .all(true)
+            .filters(&filters)
+            .build();
+        let containers = self.inner.list_containers(Some(options)).await?;
+        Ok(containers
+            .into_iter()
+            .map(|c| ContainerBrief {
+                id: c.id.unwrap_or_default(),
+                name: c
+                    .names
+                    .unwrap_or_default()
+                    .first()
+                    .map(|n| n.trim_start_matches('/').to_string())
+                    .unwrap_or_default(),
+                image: c.image.unwrap_or_default(),
+                state: c
+                    .state
+                    .map(|state| format!("{state:?}").to_lowercase())
+                    .unwrap_or_else(|| "unknown".to_string()),
+                status: c.status.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    pub async fn image_exists(&self, image: &str) -> bool {
+        self.inner.inspect_image(image).await.is_ok()
+    }
+
+    /// Pull an image and forward progress messages to `report`.
+    pub async fn pull_image<F>(&self, image: &str, report: F) -> Result<()>
+    where
+        F: Fn(&str),
+    {
+        let options = CreateImageOptionsBuilder::default()
+            .from_image(image)
+            .build();
+        let mut stream = self.inner.create_image(Some(options), None, None);
+        while let Some(item) = stream.next().await {
+            let info = item?;
+            if let Some(detail) = info.error_detail {
+                return Err(Error::Pull(
+                    detail
+                        .message
+                        .unwrap_or_else(|| "unknown pull error".into()),
+                ));
+            }
+            if let Some(status) = info.status {
+                match info.progress_detail {
+                    Some(progress) => report(&format!(
+                        "{status}: {}/{}",
+                        progress.current.unwrap_or(0),
+                        progress.total.unwrap_or(0)
+                    )),
+                    None => report(&status),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Create the game server container. Addons and cfg are host-owned bind
+    /// mounts so the utility can sync files without entering the container.
+    pub async fn create_server(&self, profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
+        for dir in [
+            paths.addons_dir(&profile.id),
+            paths.cfg_dir(&profile.id),
+            paths.workshop_dir(&profile.id),
+            paths.backups_dir(&profile.id),
+        ] {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+
+        let addons = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
+        let cfg = crate::config::docker_host_path(&paths.cfg_dir(&profile.id));
+        let port = profile.port.to_string();
+        let binding = vec![PortBinding {
+            host_ip: None,
+            host_port: Some(port.clone()),
+        }];
+        let mut port_bindings = HashMap::new();
+        port_bindings.insert("27015/tcp".to_string(), Some(binding.clone()));
+        port_bindings.insert("27015/udp".to_string(), Some(binding));
+
+        let extra_args = if profile.extra_args.trim().is_empty() {
+            format!("+maxplayers {}", profile.max_players)
+        } else {
+            format!(
+                "+maxplayers {} {}",
+                profile.max_players,
+                profile.extra_args.trim()
+            )
+        };
+
+        let mut labels = HashMap::new();
+        labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
+        labels.insert(LABEL_PROFILE.to_string(), profile.id.clone());
+        labels.insert("serverbox.name".to_string(), profile.hostname.clone());
+
+        let env = vec![
+            format!("HOSTNAME={}", profile.hostname),
+            format!("PORT={}", profile.port),
+            format!("DEFAULT_MAP={}", profile.map),
+            format!("DEFAULT_MODE={}", profile.game_mode),
+            format!("RCON_PASSWORD={}", profile.rcon_password),
+            format!("EXTRA_ARGS={extra_args}"),
+        ];
+
+        let body = ContainerCreateBody {
+            image: Some(profile_image(profile, paths)?),
+            env: Some(env),
+            exposed_ports: Some(vec!["27015/tcp".into(), "27015/udp".into()]),
+            host_config: Some(HostConfig {
+                binds: Some(vec![format!("{addons}:/addons"), format!("{cfg}:/cfg")]),
+                port_bindings: Some(port_bindings),
+                ..HostConfig::default()
+            }),
+            labels: Some(labels),
+            ..ContainerCreateBody::default()
+        };
+
+        let options = CreateContainerOptionsBuilder::default()
+            .name(&profile.container_name)
+            .build();
+        let response = self.inner.create_container(Some(options), body).await?;
+        Ok(response.id)
+    }
+
+    pub async fn start(&self, name: &str) -> Result<()> {
+        self.inner.start_container(name, None).await?;
+        Ok(())
+    }
+
+    pub async fn stop(&self, name: &str) -> Result<()> {
+        let options = StopContainerOptionsBuilder::default().t(30).build();
+        self.inner.stop_container(name, Some(options)).await?;
+        Ok(())
+    }
+
+    pub async fn restart(&self, name: &str) -> Result<()> {
+        let options = RestartContainerOptionsBuilder::default().t(30).build();
+        self.inner.restart_container(name, Some(options)).await?;
+        Ok(())
+    }
+
+    pub async fn remove(&self, name: &str) -> Result<()> {
+        let options = RemoveContainerOptionsBuilder::default().force(true).build();
+        self.inner.remove_container(name, Some(options)).await?;
+        Ok(())
+    }
+
+    /// State string such as `running` or `exited`.
+    pub async fn state(&self, name: &str) -> Result<String> {
+        let info = self.inner.inspect_container(name, None).await?;
+        let state = info
+            .state
+            .and_then(|s| s.status)
+            .map(|s| format!("{s:?}").to_lowercase())
+            .unwrap_or_else(|| "unknown".to_string());
+        Ok(state)
+    }
+
+    pub async fn logs(&self, name: &str, tail: usize) -> Result<String> {
+        let options = LogsOptionsBuilder::default()
+            .stdout(true)
+            .stderr(true)
+            .tail(&tail.to_string())
+            .follow(false)
+            .build();
+        let mut stream = self.inner.logs(name, Some(options));
+        let mut lines = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item? {
+                LogOutput::StdOut { message } | LogOutput::StdErr { message } => {
+                    lines.push(String::from_utf8_lossy(&message).trim_end().to_string());
+                }
+                LogOutput::Console { message } => {
+                    lines.push(String::from_utf8_lossy(&message).trim_end().to_string());
+                }
+                LogOutput::StdIn { .. } => {}
+            }
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+fn profile_image(profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
+    let config = paths.load_config()?;
+    let _ = profile;
+    Ok(config.image)
+}
+
+/// Ensure a path is usable as a Docker bind source before creating a server.
+pub fn validate_bind_source(path: &Path) -> Result<()> {
+    if !path.exists() {
+        return Err(Error::InvalidInput(format!(
+            "path does not exist: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
