@@ -714,4 +714,40 @@ mod tests {
 
         fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn sync_diff_and_sync_all_copy_missing_and_remove_extra() {
+        let dir = std::env::temp_dir().join(format!(
+            "serverbox-sync-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let game = dir.join("game");
+        let game_addons = game.join("left4dead2/addons");
+        let server = dir.join("server");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&game_addons).unwrap();
+        fs::create_dir_all(&server).unwrap();
+        fs::write(game_addons.join("camp.vpk"), b"camp").unwrap();
+        fs::write(game_addons.join("other.vpk"), b"other").unwrap();
+        fs::write(server.join("stale.vpk"), b"stale").unwrap();
+
+        let before = sync_diff(&game, &server).unwrap();
+        assert_eq!(before.missing, 2);
+        assert_eq!(before.extra, 1);
+        assert!(!before.synced());
+
+        let report = sync_all(&game, &server, &backups, |_, _| {}).unwrap();
+        assert_eq!(report.copied.len(), 2);
+        assert_eq!(report.deleted, 1);
+        assert!(server.join("camp.vpk").is_file());
+        assert!(server.join("other.vpk").is_file());
+        assert!(!server.join("stale.vpk").exists());
+
+        let after = sync_diff(&game, &server).unwrap();
+        assert!(after.synced());
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

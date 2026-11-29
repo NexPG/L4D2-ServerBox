@@ -338,3 +338,54 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
 pub fn docker_host_path(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-config-{name}-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn default_cfg_contains_expected_convars() {
+        let cfg = default_server_cfg(&ServerProfile::default());
+        assert!(cfg.contains("hostname \"L4D2 ServerBox\""));
+        assert!(cfg.contains("rcon_password"));
+        assert!(cfg.contains("sv_allow_lobby_connect_only 0"));
+        assert!(cfg.contains("z_difficulty \"normal\""));
+        assert!(cfg.contains("sv_maxplayers 8"));
+        assert!(!cfg.contains('\r'));
+    }
+
+    #[test]
+    fn read_text_strips_bom_and_write_text_uses_lf() {
+        let dir = temp_dir("text");
+        let path = dir.join("test.cfg");
+        fs::write(&path, [0xEF, 0xBB, 0xBF, b'a', b'\r', b'\n', b'b']).unwrap();
+        assert_eq!(read_text(&path).unwrap(), "a\r\nb");
+        write_text(&path, "a\r\nb").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a\nb");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_cfg_rcon_updates_existing_line() {
+        let dir = temp_dir("rcon");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        sync_cfg_rcon(&paths, &profile.id, "new-password").unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("rcon_password \"new-password\""));
+        assert!(!text.contains("rcon_password \"\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

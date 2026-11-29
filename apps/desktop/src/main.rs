@@ -98,6 +98,11 @@ struct ServerBoxApp {
     pending_close: bool,
     sync_diff: Option<addons::SyncDiff>,
     new_profile_name: String,
+    create_profile_open: bool,
+    rename_profile_open: bool,
+    delete_profile_open: bool,
+    rename_profile_text: String,
+    pending_profile_switch: Option<String>,
     last_addons_refresh: Instant,
     sync_done: usize,
     sync_total: usize,
@@ -215,6 +220,11 @@ impl ServerBoxApp {
             pending_close: false,
             sync_diff: None,
             new_profile_name: String::new(),
+            create_profile_open: false,
+            rename_profile_open: false,
+            delete_profile_open: false,
+            rename_profile_text: String::new(),
+            pending_profile_switch: None,
             last_addons_refresh: Instant::now() - Duration::from_secs(10),
             sync_done: 0,
             sync_total: 0,
@@ -393,6 +403,34 @@ impl ServerBoxApp {
         self.new_hostname = name;
         self.create_container();
         self.new_profile_name.clear();
+        self.create_profile_open = false;
+    }
+
+    fn rename_profile_ui(&mut self) {
+        let name = self.rename_profile_text.trim().to_string();
+        if name.is_empty() {
+            self.status = "Profile name cannot be empty".to_string();
+            return;
+        }
+        self.profile.hostname = name;
+        match self.paths.save_profile(&self.profile) {
+            Ok(()) => {
+                self.profiles = self.paths.profiles().unwrap_or_default();
+                self.rename_profile_open = false;
+                self.mark_saved("profile");
+                self.status = "Profile renamed".to_string();
+            }
+            Err(error) => self.status = format!("Error: {error}"),
+        }
+    }
+
+    fn delete_profile_ui(&mut self) {
+        if self.profiles.len() <= 1 {
+            self.status = "At least one profile must remain".to_string();
+            return;
+        }
+        self.delete_container();
+        self.delete_profile_open = false;
     }
 
     fn switch_server(&mut self, id: &str) {
@@ -747,7 +785,7 @@ impl ServerBoxApp {
             && saved_key == key
             && when.elapsed() < Duration::from_secs(2)
         {
-            ui.colored_label(egui::Color32::WHITE, "✓");
+            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "Saved!");
         }
     }
 
@@ -1142,12 +1180,15 @@ impl ServerBoxApp {
                 }
                 ui.add_space(6.0);
                 if ui
-                    .button("📋")
+                    .button("Copy")
                     .on_hover_text("Copy IP:port to clipboard")
                     .clicked()
                 {
-                    ui.ctx()
-                        .copy_text(format!("{}:{}", self.ip, self.profile.port));
+                    let endpoint = copy_endpoint(&self.ip, self.profile.port);
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        let _ = clipboard.set_text(endpoint.clone());
+                    }
+                    ui.ctx().copy_text(endpoint);
                     self.copy_toast = Some(Instant::now());
                 }
                 if self
@@ -1298,21 +1339,43 @@ impl ServerBoxApp {
                 ui.text_edit_singleline(&mut self.image);
                 ui.add_space(10.0);
                 ui.label("Container resources (srcds is 32-bit and mostly single-threaded)");
-                ui.add(
-                    egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
-                        .step_by(512.0)
-                        .text("RAM (MB)"),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
+                            .step_by(512.0)
+                            .text("RAM (MB)"),
+                    )
+                    .changed()
+                {
+                    self.dirty.insert("resources".to_string());
+                }
                 ui.label("4096 MB = srcds maximum (32-bit), +512 MB page cache inside container");
                 ui.label("Docker daemon and host Linux are outside the container limit and are not counted here.");
-                ui.add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"));
-                ui.add(
-                    egui::Slider::new(&mut self.profile.disk_gb, 30..=100).text("Disk (GB)"),
-                );
-                ui.label("If the container already exists, press Apply limits now; otherwise limits take effect on Create container.");
-                if self.snapshot.created && ui.button("Apply limits now").clicked() {
-                    self.apply_resources();
+                ui.label("One server uses mainly one core; 2 cores are enough, 3-4 help only with several servers.");
+                if ui
+                    .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"))
+                    .changed()
+                {
+                    self.dirty.insert("resources".to_string());
                 }
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.profile.disk_gb, 30..=100).text("Disk (GB)"),
+                    )
+                    .changed()
+                {
+                    self.dirty.insert("resources".to_string());
+                }
+                ui.label("If the container already exists, press Apply limits now; otherwise limits take effect on Create container.");
+                let apply = ui.add_enabled(
+                    self.snapshot.created && self.dirty.contains("resources"),
+                    egui::Button::new("Apply limits now"),
+                );
+                if apply.clicked() {
+                    self.apply_resources();
+                    self.mark_saved("resources");
+                }
+                self.saved_check(ui, "resources");
                 ui.add_space(8.0);
                 ui.label("RCON password");
                 ui.add(egui::TextEdit::singleline(&mut self.profile.rcon_password).password(true));
@@ -1398,22 +1461,25 @@ impl ServerBoxApp {
             self.install_paths(dropped);
         }
 
-        ui.group(|ui| {
-            ui.label("Drop .vpk here to install on this server");
-            if ui.button("Choose .vpk file...").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("VPK", &["vpk"])
-                    .pick_file()
-            {
-                self.install_paths(vec![path]);
-            }
-        });
-        ui.add_space(8.0);
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.local_game_path);
-                if ui.button("Auto-detect").clicked() {
-                    self.detect_game();
+        ui.columns(2, |columns| {
+            columns[0].group(|ui| {
+                ui.label("Local game folder");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.local_game_path);
+                    ui.add_space(6.0);
+                    if ui.button("Auto-detect").clicked() {
+                        self.detect_game();
+                    }
+                });
+            });
+            columns[1].group(|ui| {
+                ui.label("Drop .vpk here to install on this server");
+                if ui.button("Choose .vpk file...").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("VPK", &["vpk"])
+                        .pick_file()
+                {
+                    self.install_paths(vec![path]);
                 }
             });
         });
@@ -1608,21 +1674,27 @@ impl ServerBoxApp {
                     }
                 });
             if chosen_id != self.profile.id {
-                self.switch_server(&chosen_id);
+                if self.dirty.is_empty() {
+                    self.switch_server(&chosen_id);
+                } else {
+                    self.pending_profile_switch = Some(chosen_id);
+                }
             }
             ui.add_space(8.0);
-            ui.text_edit_singleline(&mut self.new_profile_name);
-            if ui.button("New profile").clicked() {
-                self.create_profile_ui();
+            if ui.button("New profile...").clicked() {
+                self.new_profile_name.clear();
+                self.create_profile_open = true;
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Profile name");
-            let name = self.profile.hostname.clone();
-            let mut edited = name.clone();
-            if ui.text_edit_singleline(&mut edited).changed() {
-                self.profile.hostname = edited;
-                self.dirty.insert("args".to_string());
+            ui.add_space(8.0);
+            if ui.button("Rename...").clicked() {
+                self.rename_profile_text = self.profile.hostname.clone();
+                self.rename_profile_open = true;
+            }
+            ui.add_space(8.0);
+            let delete =
+                ui.add_enabled(self.profiles.len() > 1, egui::Button::new("Delete profile"));
+            if delete.clicked() {
+                self.delete_profile_open = true;
             }
         });
         ui.colored_label(
@@ -1786,6 +1858,10 @@ impl ServerBoxApp {
             }
         });
     }
+}
+
+fn copy_endpoint(ip: &str, port: u16) -> String {
+    format!("{ip}:{port}")
 }
 
 fn local_ip() -> String {
@@ -1977,6 +2053,106 @@ impl eframe::App for ServerBoxApp {
             }
         }
 
+        if let Some(id) = self.pending_profile_switch.clone() {
+            let mut open = true;
+            egui::Window::new("Unsaved changes")
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Save changes before switching profile?");
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            self.save_all();
+                            self.pending_profile_switch = None;
+                            self.switch_server(&id);
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Discard").clicked() {
+                            self.dirty.clear();
+                            self.pending_profile_switch = None;
+                            self.switch_server(&id);
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Cancel").clicked() {
+                            self.pending_profile_switch = None;
+                        }
+                    });
+                });
+            if !open {
+                self.pending_profile_switch = None;
+            }
+        }
+        if self.create_profile_open {
+            let mut open = true;
+            egui::Window::new("New profile")
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Profile name");
+                    ui.text_edit_singleline(&mut self.new_profile_name);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let create = ui.add_enabled(
+                            !self.new_profile_name.trim().is_empty(),
+                            egui::Button::new("Create"),
+                        );
+                        if create.clicked() {
+                            self.create_profile_ui();
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Cancel").clicked() {
+                            self.create_profile_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.create_profile_open = false;
+            }
+        }
+        if self.rename_profile_open {
+            let mut open = true;
+            egui::Window::new("Rename profile")
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label("New name");
+                    ui.text_edit_singleline(&mut self.rename_profile_text);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let changed = self.rename_profile_text.trim() != self.profile.hostname
+                            && !self.rename_profile_text.trim().is_empty();
+                        let save = ui.add_enabled(changed, egui::Button::new("Save"));
+                        if save.clicked() {
+                            self.rename_profile_ui();
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Cancel").clicked() {
+                            self.rename_profile_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.rename_profile_open = false;
+            }
+        }
+        if self.delete_profile_open {
+            let mut open = true;
+            egui::Window::new("Delete profile?")
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("Delete profile \"{}\"?", self.profile.hostname));
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            self.delete_profile_ui();
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Cancel").clicked() {
+                            self.delete_profile_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.delete_profile_open = false;
+            }
+        }
+
         let mut confirm_open = self.confirm_delete;
         egui::Window::new("Delete server profile?")
             .open(&mut confirm_open)
@@ -2041,4 +2217,28 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(app) as Box<dyn eframe::App>)
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_endpoint_includes_ip_and_port() {
+        assert_eq!(copy_endpoint("10.81.135.230", 27015), "10.81.135.230:27015");
+    }
+
+    #[test]
+    fn workshop_title_has_no_id_suffix() {
+        let titles = HashMap::from([("1643520526".to_string(), "Whispers of Winter".to_string())]);
+        let title = title_for("workshop/1643520526.vpk", &titles);
+        assert_eq!(title, "Whispers of Winter");
+        assert!(!title.contains('['));
+    }
+
+    #[test]
+    fn unknown_addon_uses_file_name() {
+        let title = title_for("workshop/123.vpk", &HashMap::new());
+        assert_eq!(title, "workshop/123.vpk");
+    }
 }

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/serverbox-core", "crates/serverbox-cli", "apps/desktop"]
 
 [workspace.package]
-version = "0.0.2-alpha"
+version = "0.0.3-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["NexPG"]
@@ -22,5 +22,5 @@ rcon-tokio = "0.1.4"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 egui = "0.37"
-eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 rfd = "0.18"
