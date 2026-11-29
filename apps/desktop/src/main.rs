@@ -411,8 +411,9 @@ impl ServerBoxApp {
                 "remove" => docker.remove(&name).await?,
                 _ => unreachable!(),
             }
-            if matches!(action, "start" | "restart") {
-                let _ = rcon::initialize_after_start(
+            let mut init_error = String::new();
+            if matches!(action, "start" | "restart")
+                && let Err(error) = rcon::initialize_after_start(
                     "127.0.0.1",
                     port,
                     &password,
@@ -421,9 +422,11 @@ impl ServerBoxApp {
                     &steam_group,
                     motd_enabled,
                 )
-                .await;
+                .await
+            {
+                init_error = format!(" (initialization failed: {error})");
             }
-            Ok(format!("{action} completed for {name}"))
+            Ok(format!("{action} completed for {name}{init_error}"))
         });
     }
 
@@ -455,7 +458,7 @@ impl ServerBoxApp {
         self.dispatch("create", async move {
             let id = docker.create_server(&profile, &paths).await?;
             docker.start(&profile.container_name).await?;
-            let _ = rcon::initialize_after_start(
+            let init = rcon::initialize_after_start(
                 "127.0.0.1",
                 profile.port,
                 &profile.rcon_password,
@@ -465,7 +468,12 @@ impl ServerBoxApp {
                 profile.motd_enabled,
             )
             .await;
-            Ok(format!("created container {id}"))
+            match init {
+                Ok(()) => Ok(format!("created container {id}")),
+                Err(error) => Ok(format!(
+                    "created container {id} (initialization failed: {error})"
+                )),
+            }
         });
     }
 
@@ -830,7 +838,7 @@ impl ServerBoxApp {
         // Only addons installed on the server provide maps to the list.
         let addon_dirs = vec![self.paths.addons_dir(&self.profile.id)];
         self.campaigns = catalog::campaigns_for_mode(
-            catalog::campaigns_from_addons(&addon_dirs, None),
+            catalog::campaigns_from_addons(&addon_dirs, None, &self.addon_titles),
             &self.profile.game_mode,
         );
         let available = self
@@ -1122,8 +1130,25 @@ impl ServerBoxApp {
     }
 
     fn save_all(&mut self) {
+        if self.config_selected == "motd.txt" && self.dirty.contains("motd") {
+            self.config_text = self.motd_text.clone();
+        }
         self.save_profile();
         self.save_config_text();
+        if self.dirty.contains("motd") {
+            self.save_motd();
+        }
+        self.dirty.clear();
+    }
+
+    /// Revert every editable value to the last saved snapshot. Without this,
+    /// the dirty flags are recomputed on the next frame and the unsaved-changes
+    /// dialog keeps coming back after the user chose Discard.
+    fn discard_changes(&mut self) {
+        self.profile = self.saved_profile.clone();
+        self.players_edit = self.profile.max_players.to_string();
+        self.config_text = self.saved_config_text.clone();
+        self.motd_text = self.saved_motd_text.clone();
         self.dirty.clear();
     }
 
@@ -2262,13 +2287,21 @@ impl ServerBoxApp {
                             .selectable_value(&mut self.config_selected, name.clone(), name)
                             .changed()
                         {
-                            self.config_text = config::read_text(
-                                &self
-                                    .paths
-                                    .cfg_dir(&self.profile.id)
-                                    .join(&self.config_selected),
-                            )
-                            .unwrap_or_default();
+                            let path = self
+                                .paths
+                                .cfg_dir(&self.profile.id)
+                                .join(&self.config_selected);
+                            match config::read_text(&path) {
+                                Ok(text) => {
+                                    self.config_text = text.clone();
+                                    self.saved_config_text = text;
+                                }
+                                Err(error) => {
+                                    self.report_error("cannot read config file", error);
+                                    self.config_text.clear();
+                                    self.saved_config_text.clear();
+                                }
+                            }
                         }
                     }
                 });
@@ -2389,11 +2422,12 @@ impl ServerBoxApp {
                     });
             }
             columns[0].add_space(6.0);
+            let editor_width = columns[0].available_width();
             if columns[0]
-                .add(
+                .add_sized(
+                    [editor_width, 360.0],
                     egui::TextEdit::multiline(&mut self.motd_text)
                         .desired_width(f32::INFINITY)
-                        .desired_rows(24)
                         .code_editor(),
                 )
                 .changed()
@@ -2418,7 +2452,7 @@ impl ServerBoxApp {
                         .show(ui, |ui| {
                             ui.set_width(760.0);
                             egui::ScrollArea::vertical()
-                                .max_height(380.0)
+                                .max_height(360.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.add_space(4.0);
@@ -2867,7 +2901,10 @@ impl eframe::App for ServerBoxApp {
                 } else {
                     self.status.clone()
                 };
-                let color = if text.starts_with("Error") || text.contains("Game folder not found") {
+                let color = if text.starts_with("Error")
+                    || text.contains("Game folder not found")
+                    || text.contains("failed")
+                {
                     egui::Color32::from_rgb(255, 110, 110)
                 } else if text.contains("not found") || text.contains("OFFLINE") {
                     egui::Color32::from_rgb(255, 190, 90)
@@ -2924,7 +2961,7 @@ impl eframe::App for ServerBoxApp {
                         }
                         ui.add_space(8.0);
                         if ui.button("Discard").clicked() {
-                            self.dirty.clear();
+                            self.discard_changes();
                             if let Some(tab) = self.pending_tab.take() {
                                 self.tab = tab;
                             }
@@ -2952,7 +2989,8 @@ impl eframe::App for ServerBoxApp {
                         }
                         ui.add_space(8.0);
                         if ui.button("Discard and close").clicked() {
-                            self.dirty.clear();
+                            self.discard_changes();
+                            self.pending_close = false;
                             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         ui.add_space(8.0);
@@ -2980,7 +3018,7 @@ impl eframe::App for ServerBoxApp {
                         }
                         ui.add_space(8.0);
                         if ui.button("Discard").clicked() {
-                            self.dirty.clear();
+                            self.discard_changes();
                             self.pending_profile_switch = None;
                             self.switch_server(&id);
                         }

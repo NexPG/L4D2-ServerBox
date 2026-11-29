@@ -1,6 +1,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -102,12 +103,19 @@ fn campaign_title(id: &str) -> String {
 }
 
 fn campaign_id(map: &str) -> &str {
-    map.split('_')
-        .next()
-        .unwrap_or(map)
-        .split('m')
-        .next()
-        .unwrap_or(map)
+    let first = map.split('_').next().unwrap_or(map);
+    // Official maps: c1m1_hotel -> c1. Custom maps: sm02_pier -> sm02.
+    if first.starts_with('c')
+        && first[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .count()
+            > 0
+    {
+        first.split('m').next().unwrap_or(first)
+    } else {
+        first
+    }
 }
 
 fn chapter_label(map: &str) -> String {
@@ -267,42 +275,11 @@ pub fn campaigns_from_game(game_root: Option<&Path>) -> Vec<Campaign> {
 }
 
 fn mode_map_ids(mode: &str) -> Option<&'static [&'static str]> {
-    match mode.to_ascii_lowercase().as_str() {
-        "survival" => Some(&[
-            "c1m4_atrium",
-            "c2m5_concert",
-            "c3m4_plantation",
-            "c4m5_milltown_escape",
-            "c5m5_bridge",
-            "c6m3_port",
-            "c7m3_port",
-            "c8m5_rooftops",
-            "c9m2_lots",
-            "c10m5_houseboat",
-            "c11m5_runway",
-            "c12m5_cornfield",
-            "c13m4_cutthroatcreek",
-        ]),
-        "scavenge" => Some(&[
-            "c1m1_alleys",
-            "c1m2_lots",
-            "c2m1_highway",
-            "c2m2_fairgrounds",
-            "c3m1_plankcountry",
-            "c3m2_swamp",
-            "c4m1_milltown_a",
-            "c4m2_sugarmill_a",
-            "c5m1_waterfront",
-            "c5m2_park",
-            "c6m1_riverbank",
-            "c6m2_abandoned",
-            "c7m1_docks",
-            "c7m2_siamese_facility",
-            "c8m1_apartment",
-            "c8m2_subway",
-        ]),
-        _ => None,
-    }
+    // L4D2 can run almost any campaign map with survival or scavenge rules
+    // (the mode comes from `mp_gamemode`, not a fixed map list). Restricting
+    // the list hid valid chapters, so keep the full map pool for these modes.
+    let _ = mode;
+    None
 }
 
 /// Filter campaigns to maps that support the selected game mode. Coop,
@@ -351,71 +328,53 @@ pub fn available_maps(game_root: Option<&Path>) -> Vec<String> {
     maps
 }
 
-fn read_cstring(data: &[u8], offset: &mut usize) -> Option<String> {
-    let end = data[*offset..].iter().position(|byte| *byte == 0)? + *offset;
-    let value = String::from_utf8_lossy(&data[*offset..end]).to_string();
-    *offset = end + 1;
-    Some(value)
-}
-
 fn maps_in_vpk(path: &Path) -> Vec<String> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let Ok(size) = file.metadata().map(|meta| meta.len()) else {
-        return Vec::new();
-    };
-    if size < 16 {
-        return Vec::new();
-    }
     let mut header = [0u8; 12];
     if file.read_exact(&mut header).is_err() {
         return Vec::new();
     }
     let signature = u32::from_le_bytes(header[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
-    let directory_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
-    // Only v1 (single-file VPK) has a self-contained directory at the end.
-    if signature != 0x55aa1234 || version != 1 || directory_size == 0 || directory_size >= size {
+    let directory_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+    if signature != 0x55aa1234 || version != 1 || directory_size < 12 {
         return Vec::new();
     }
-    let start = size - directory_size;
-    if file.seek(SeekFrom::Start(start)).is_err() {
+    // The directory is a sequence of null-separated strings followed by binary
+    // metadata. Empty ext/path entries are omitted entirely, so parse the
+    // strings in order and remember the last `bsp` / `maps` pair.
+    let mut data = vec![0u8; directory_size];
+    if file.seek(SeekFrom::Start(12)).is_err() || file.read_exact(&mut data).is_err() {
         return Vec::new();
     }
-    let mut data = Vec::with_capacity(directory_size as usize);
-    if file.take(directory_size).read_to_end(&mut data).is_err() {
-        return Vec::new();
-    }
-    let mut offset = 0;
+    let strings: Vec<&str> = data
+        .split(|byte| *byte == 0)
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .filter(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '.')
+        })
+        .collect();
+
+    let mut extension = String::new();
+    let mut folder = String::new();
     let mut maps = Vec::new();
-    while offset + 14 <= data.len() {
-        let Some(extension) = read_cstring(&data, &mut offset) else {
-            break;
-        };
-        let Some(folder) = read_cstring(&data, &mut offset) else {
-            break;
-        };
-        let Some(name) = read_cstring(&data, &mut offset) else {
-            break;
-        };
-        if offset + 14 > data.len() {
-            break;
-        }
-        offset += 14; // crc, file size, file offset, package index
-        if extension.eq_ignore_ascii_case("bsp")
-            && folder.eq_ignore_ascii_case("maps")
-            && !name.is_empty()
-        {
-            maps.push(name);
-        }
-        if offset + 2 > data.len() {
-            break;
-        }
-        let terminator = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
-        if terminator == 0xffff {
-            break;
+    for text in strings {
+        let lower = text.to_ascii_lowercase();
+        if lower == "bsp" || lower == "nav" || lower == "txt" || lower == "nut" || lower == "vpk" {
+            extension = lower;
+        } else if lower.contains('/') || lower == "maps" {
+            folder = lower;
+        } else if extension == "bsp" && folder == "maps" {
+            let name = text.to_string();
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !maps.contains(&name)
+            {
+                maps.push(name);
+            }
         }
     }
     maps
@@ -431,7 +390,9 @@ fn vpk_files(dir: &Path) -> Vec<PathBuf> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path
+        if path.is_dir() {
+            files.extend(vpk_files(&path));
+        } else if path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("vpk"))
@@ -449,39 +410,51 @@ fn vpk_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Official campaigns plus custom campaigns found in installed addon VPKs
 /// and loose maps in the local game.
-pub fn campaigns_from_addons(addon_dirs: &[PathBuf], game_root: Option<&Path>) -> Vec<Campaign> {
+pub fn campaigns_from_addons(
+    addon_dirs: &[PathBuf],
+    game_root: Option<&Path>,
+    titles: &HashMap<String, String>,
+) -> Vec<Campaign> {
     let mut result = campaigns();
-    let mut custom: Vec<String> = Vec::new();
+    let mut custom: Vec<(String, String)> = Vec::new();
     for dir in addon_dirs {
         for vpk in vpk_files(dir) {
-            custom.extend(maps_in_vpk(&vpk));
+            let label = vpk
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("Custom Maps")
+                .replace('_', " ");
+            for map in maps_in_vpk(&vpk) {
+                custom.push((map, label.clone()));
+            }
         }
     }
     if let Some(root) = game_root
         && let Ok(maps) = local_maps(root)
     {
-        custom.extend(maps);
+        custom.extend(maps.into_iter().map(|map| (map, "Custom Maps".to_string())));
     }
-    custom.sort();
-    custom.dedup();
-    for map in custom {
+    custom.sort_by(|a, b| a.0.cmp(&b.0));
+    custom.dedup_by(|a, b| a.0 == b.0);
+    for (map, source) in custom {
         if official_maps().contains(&map.as_str()) {
             continue;
         }
         let id = campaign_id(&map).to_string();
         if !result.iter().any(|campaign| campaign.id == id) {
-            let title = id
-                .trim_start_matches('c')
-                .split('_')
-                .map(|word| {
-                    let mut chars = word.chars();
-                    chars
-                        .next()
-                        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
-                        .unwrap_or_default()
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
+            let title = titles.get(&source).cloned().unwrap_or_else(|| {
+                source
+                    .split_whitespace()
+                    .map(|word| {
+                        let mut chars = word.chars();
+                        chars
+                            .next()
+                            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
             result.push(Campaign {
                 id: id.clone(),
                 title: if title.is_empty() { map.clone() } else { title },
@@ -505,17 +478,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn survival_filters_to_survival_maps() {
+    fn survival_keeps_all_chapters() {
         let filtered = campaigns_for_mode(campaigns(), "survival");
-        assert!(!filtered.is_empty());
-        let count: usize = filtered.iter().map(|c| c.chapters.len()).sum();
-        assert!(count < 70, "survival pool should be smaller than all maps");
+        assert_eq!(filtered.len(), campaigns().len());
         assert!(
             filtered
                 .iter()
                 .flat_map(|c| c.chapters.iter())
                 .any(|chapter| chapter.map == "c1m4_atrium")
         );
+    }
+
+    #[test]
+    fn vpk_directory_finds_custom_maps() {
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("my_campaign.vpk");
+        let directory =
+            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(directory);
+        std::fs::write(&vpk, &bytes).unwrap();
+        let found = maps_in_vpk(&vpk);
+        assert_eq!(found, vec!["custom_01".to_string()]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

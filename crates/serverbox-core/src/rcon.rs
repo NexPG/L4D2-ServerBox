@@ -58,7 +58,7 @@ pub async fn bootstrap_netcon(rcon_password: &str) -> Result<()> {
 
     let mut reader = BufReader::new(stream);
     let mut buffer = Vec::new();
-    let _ = timeout(Duration::from_secs(2), reader.read_to_end(&mut buffer)).await;
+    let _ = timeout(Duration::from_millis(500), reader.read_to_end(&mut buffer)).await;
     let response = String::from_utf8_lossy(&buffer);
     if response.contains(&format!("= \"{rcon_password}\"")) {
         Ok(())
@@ -152,10 +152,10 @@ pub async fn initialize_after_start(
         } else {
             last_error = "netcon not ready".to_string();
         }
-        sleep(Duration::from_secs(5)).await;
+        sleep(Duration::from_secs(2)).await;
     }
     Err(Error::Rcon(format!(
-        "could not initialize server after 200 seconds: {last_error}"
+        "could not initialize server after 100 seconds: {last_error}"
     )))
 }
 

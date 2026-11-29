@@ -1,7 +1,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths};
@@ -19,6 +19,26 @@ struct Cli {
     game_path: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
+}
+
+fn addons_ids(dir: &Path) -> Vec<u64> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return addons_ids(&path);
+            }
+            path.file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.parse::<u64>().ok())
+                .into_iter()
+                .collect()
+        })
+        .collect()
 }
 
 #[derive(Subcommand)]
@@ -225,7 +245,7 @@ async fn main() -> Result<()> {
         }
         Commands::Start => {
             docker_client()?.start(&profile.container_name).await?;
-            let _ = rcon::initialize_after_start(
+            if let Err(error) = rcon::initialize_after_start(
                 "127.0.0.1",
                 profile.port,
                 &profile.rcon_password,
@@ -234,7 +254,10 @@ async fn main() -> Result<()> {
                 &profile.steam_group,
                 profile.motd_enabled,
             )
-            .await;
+            .await
+            {
+                eprintln!("Warning: server started but initialization failed: {error}");
+            }
             println!("started {}", profile.container_name);
         }
         Commands::Stop => {
@@ -308,7 +331,19 @@ async fn main() -> Result<()> {
         }
         Commands::Campaigns => {
             let addons = vec![paths.addons_dir(&profile.id)];
-            for campaign in catalog::campaigns_from_addons(&addons, None) {
+            let steam_titles = steam::published_titles(
+                &addons
+                    .iter()
+                    .flat_map(|dir| addons_ids(dir))
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap_or_default();
+            let titles: std::collections::HashMap<String, String> = steam_titles
+                .into_iter()
+                .map(|(id, title)| (id.to_string(), title))
+                .collect();
+            for campaign in catalog::campaigns_from_addons(&addons, None, &titles) {
                 println!("{} [{}]", campaign.title, campaign.id);
                 for chapter in campaign.chapters {
                     println!("  {} — {}", chapter.map, chapter.label);
