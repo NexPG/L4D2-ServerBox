@@ -109,6 +109,7 @@ struct ServerBoxApp {
     sync_done: usize,
     sync_total: usize,
     syncing: bool,
+    addons_restart_notice: bool,
 
     new_hostname: String,
 
@@ -234,6 +235,7 @@ impl ServerBoxApp {
             sync_done: 0,
             sync_total: 0,
             syncing: false,
+            addons_restart_notice: false,
             new_hostname: String::new(),
             config_files: Vec::new(),
             config_selected: String::new(),
@@ -778,7 +780,13 @@ impl ServerBoxApp {
     fn refresh_config_files(&mut self) {
         self.config_files = self.paths.cfg_files(&self.profile.id).unwrap_or_default();
         if !self.config_files.contains(&self.config_selected) {
-            self.config_selected = self.config_files.first().cloned().unwrap_or_default();
+            // server.cfg is the document people actually edit; motd.txt sorts
+            // first alphabetically but has its own dedicated tab.
+            self.config_selected = if self.config_files.iter().any(|name| name == "server.cfg") {
+                "server.cfg".to_string()
+            } else {
+                self.config_files.first().cloned().unwrap_or_default()
+            };
         }
         if self.config_selected.is_empty() {
             self.config_text.clear();
@@ -868,7 +876,10 @@ impl ServerBoxApp {
         }
     }
 
-    fn install_paths(&self, paths: Vec<PathBuf>) {
+    fn install_paths(&mut self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.addons_restart_notice = true;
+        }
         let target = self.paths.addons_dir(&self.profile.id);
         for path in paths {
             let target = target.clone();
@@ -1040,10 +1051,6 @@ impl ServerBoxApp {
                             }
                         });
                 });
-            help(
-                ui,
-                "Campaign (chapter set). Changing the campaign resets the chapter choice.",
-            );
             ui.add_space(8.0);
             let chapters: Vec<(usize, String, String)> = self
                 .campaigns
@@ -1072,10 +1079,6 @@ impl ServerBoxApp {
                             }
                         });
                 });
-            help(
-                ui,
-                "Starting map. Saved to the profile and loaded on server start.",
-            );
         });
         if let Some(chapter) = self
             .campaigns
@@ -1102,10 +1105,6 @@ impl ServerBoxApp {
                         }
                     }
                 });
-            help(
-                ui,
-                "Game mode (coop, versus, survival...). Some modes have no difficulty setting.",
-            );
             ui.add_space(8.0);
             let allowed = catalog::difficulty_allowed(&self.profile.game_mode);
             ui.add_enabled_ui(allowed, |ui| {
@@ -1131,10 +1130,6 @@ impl ServerBoxApp {
                         }
                     });
             });
-            help(
-                ui,
-                "Difficulty applies to coop-like modes; disabled where the mode fixes it.",
-            );
         });
     }
 
@@ -1171,10 +1166,6 @@ impl ServerBoxApp {
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label("Docker");
-                help(
-                    ui,
-                    "Docker Desktop must be running. OK means the Engine API answered ping.",
-                );
                 if self.docker_ok {
                     ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "OK");
                 } else {
@@ -1191,10 +1182,6 @@ impl ServerBoxApp {
                 }
                 ui.add_space(16.0);
                 ui.label("Server");
-                help(
-                    ui,
-                    "Container state. NOT CREATED means Docker has no container for this profile; RUNNING means srcds is up.",
-                );
                 if !self.docker_ok {
                     ui.colored_label(egui::Color32::GRAY, "UNKNOWN — start Docker to check");
                 } else if self.snapshot.created {
@@ -1223,7 +1210,6 @@ impl ServerBoxApp {
                         .as_deref()
                         .unwrap_or(&self.profile.map)
                 ));
-                help(ui, "Current map from A2S, or the configured map if A2S is unavailable.");
                 ui.add_space(12.0);
                 ui.label(format!(
                     "Players: {}/{}",
@@ -1233,7 +1219,6 @@ impl ServerBoxApp {
                         .max_players
                         .unwrap_or(self.profile.max_players)
                 ));
-                help(ui, "Player count from A2S. n/a means the server is empty/hibernating or unreachable.");
                 ui.add_space(12.0);
                 ui.label(format!(
                     "CPU: ~{}%",
@@ -1243,7 +1228,6 @@ impl ServerBoxApp {
                         .map(|v| format!("{v:.0}"))
                         .unwrap_or_else(|| "n/a".to_string())
                 ));
-                help(ui, "Approximate container CPU usage from Docker counters, sampled every 5 seconds.");
                 ui.add_space(12.0);
                 ui.label(format!(
                     "RAM: {} MB",
@@ -1253,7 +1237,6 @@ impl ServerBoxApp {
                         .map(|v| format!("{v:.0}"))
                         .unwrap_or_else(|| "n/a".to_string())
                 ));
-                help(ui, "Container memory usage including page cache, from docker stats.");
                 ui.add_space(12.0);
                 self.sparkline(ui);
             });
@@ -1263,13 +1246,8 @@ impl ServerBoxApp {
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("IP: {}", self.ip));
-                help(ui, "Local IP that Docker publishes the game port on.");
                 ui.add_space(8.0);
                 ui.label(format!("Port: {}", self.profile.port));
-                help(
-                    ui,
-                    "Game port for TCP and UDP. Changing it requires container recreate.",
-                );
                 if ui
                     .button("Change port")
                     .on_hover_text("Change the published game port")
@@ -1302,17 +1280,12 @@ impl ServerBoxApp {
 
         ui.add_space(16.0);
         ui.heading("Quick settings");
-        help(
-            ui,
-            "Frequently changed settings. Saving rewrites the active profile; restart the server to apply.",
-        );
         ui.add_space(8.0);
         egui::Frame::group(ui.style())
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Hostname");
-                    help(ui, "Server name shown in the Steam server browser.");
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.profile.hostname)
@@ -1330,7 +1303,6 @@ impl ServerBoxApp {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.label("Players");
-                    help(ui, "Maximum player slots. Must be a number greater than 0.");
                     if ui
                         .add(egui::TextEdit::singleline(&mut self.players_edit).desired_width(80.0))
                         .changed()
@@ -1352,19 +1324,11 @@ impl ServerBoxApp {
 
         ui.add_space(16.0);
         ui.heading("Actions");
-        help(
-            ui,
-            "Docker lifecycle and image management. Buttons are enabled only when the action makes sense.",
-        );
         ui.add_space(8.0);
         egui::Frame::group(ui.style())
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.label("Server lifecycle");
-                help(
-                    ui,
-                    "start works on a created, stopped container; stop and restart require a running one.",
-                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if !self.docker_ok {
@@ -1394,10 +1358,6 @@ impl ServerBoxApp {
                 });
                 ui.add_space(14.0);
                 ui.label("Image and monitoring");
-                help(
-                    ui,
-                    "Pull downloads/updates the Docker image. Refresh stats rechecks Docker, A2S and resource usage.",
-                );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let pull = ui.add_enabled(!self.pull_active, egui::Button::new("Pull image"));
@@ -1463,24 +1423,14 @@ impl ServerBoxApp {
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.heading("Server settings");
-                help(
-                    ui,
-                    "Settings of the single L4D2 server. Profiles with different configs live in Config.",
-                );
                 ui.add_space(6.0);
                 ui.label("Docker container name");
-                help(ui, "Name of the Docker container created for this server.");
                 ui.text_edit_singleline(&mut self.profile.container_name);
                 ui.add_space(8.0);
                 ui.label("Server image");
-                help(ui, "Docker image used for the server. Pin a digest in production.");
                 ui.text_edit_singleline(&mut self.image);
                 ui.add_space(10.0);
                 ui.label("Container resources");
-                help(
-                    ui,
-                    "srcds is 32-bit and mostly single-threaded. 1 core is enough for vanilla 30 tick, 2 for 100 tick with many addons; more cores do not speed up one instance.",
-                );
                 if ui
                     .add(
                         egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
@@ -1491,9 +1441,11 @@ impl ServerBoxApp {
                 {
                     self.dirty.insert("resources".to_string());
                 }
-                help(
-                    ui,
-                    "4096 MB is the practical 32-bit srcds ceiling. The extra 512 MB covers page cache inside the container. Docker daemon and host Linux are outside this limit.",
+                ui.label(
+                    egui::RichText::new(
+                        "4096 MB is the practical 32-bit srcds limit; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
+                    )
+                    .small(),
                 );
                 if ui
                     .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"))
@@ -1501,9 +1453,11 @@ impl ServerBoxApp {
                 {
                     self.dirty.insert("resources".to_string());
                 }
-                help(
-                    ui,
-                    "One core is enough for vanilla 30 tick; 2 cores help with 100 tick and many addons. More cores do not speed up a single server.",
+                ui.label(
+                    egui::RichText::new(
+                        "CPU guide: 30 tick without addons — 1 core is enough; 30 tick with many addons — 2 cores. 100 tick costs ~3x more but still runs mainly on one thread, so a high clock matters more than core count. More cores only help several servers.",
+                    )
+                    .small(),
                 );
                 if ui
                     .add(
@@ -1513,10 +1467,6 @@ impl ServerBoxApp {
                 {
                     self.dirty.insert("resources".to_string());
                 }
-                help(
-                    ui,
-                    "Size of the Docker writable layer. Game files are re-downloaded at startup, so allow enough space.",
-                );
                 let apply = ui.add_enabled(
                     self.snapshot.created && self.dirty.contains("resources"),
                     egui::Button::new("Apply limits now"),
@@ -1533,36 +1483,46 @@ impl ServerBoxApp {
                 self.saved_check(ui, "resources");
                 ui.add_space(8.0);
                 ui.label("RCON password");
-                help(
-                    ui,
-                    "Password for the RCON console. A strong password is required if the server is exposed to the internet.",
-                );
                 ui.add(egui::TextEdit::singleline(&mut self.profile.rcon_password).password(true));
                 ui.add_space(10.0);
                 ui.separator();
                 ui.heading("Internet access");
-                help(
-                    ui,
-                    "For friends to join over the internet you need: this PC reachable on UDP/TCP 27015 (port forwarding on your router and a Windows Firewall rule), plus a Steam token to appear in the browser. Docker already publishes the port. Recreate the container after changing these settings.",
+                ui.label(
+                    egui::RichText::new(
+                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Recreate the container after changing these settings.",
+                    )
+                    .small(),
                 );
                 ui.add_space(6.0);
-                ui.label("Steam token (GSLT)");
-                help(
+                ui.horizontal(|ui| {
+                    ui.label("Steam token (GSLT)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.steam_token)
+                            .password(true)
+                            .desired_width(260.0),
+                    );
+                    help(
+                        ui,
+                        "Free Game Server Login Token for App ID 550 from Steam. Required for the server browser, Steam group and internet visibility. Leave empty for LAN-only play.",
+                    );
+                });
+                external_link(
                     ui,
-                    "Game Server Login Token from steamcommunity.com/dev/managegameservers (App ID 550). Required for the Steam server browser, Steam group and internet visibility. Leave empty for LAN-only play.",
-                );
-                ui.add(egui::TextEdit::singleline(&mut self.profile.steam_token).password(true));
-                ui.hyperlink_to(
                     "Get a free Steam token",
                     "https://steamcommunity.com/dev/managegameservers",
                 );
                 ui.add_space(6.0);
-                ui.label("Steam group ID");
-                help(
-                    ui,
-                    "Numeric ID of your Steam group. Links the server to the group in the server browser. Group members can join; non-members can still join unless exclusivity is enabled in server.cfg.",
-                );
-                ui.add(egui::TextEdit::singleline(&mut self.profile.steam_group));
+                ui.horizontal(|ui| {
+                    ui.label("Steam group ID");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.steam_group)
+                            .desired_width(260.0),
+                    );
+                    help(
+                        ui,
+                        "Numeric ID of your Steam group. Links the server to the group in the browser. Non-members can still join unless exclusivity is enabled in server.cfg.",
+                    );
+                });
                 ui.add_space(10.0);
                 let save = ui.add_enabled(
                     self.dirty.contains("servers"),
@@ -1580,10 +1540,6 @@ impl ServerBoxApp {
             .inner_margin(14.0)
             .show(ui, |ui| {
                 ui.heading("Docker container of this server");
-                help(
-                    ui,
-                    "Create makes the container and starts it. Remove deletes the container but keeps all files on disk.",
-                );
                 ui.add_space(6.0);
                 if !self.docker_ok {
                     ui.colored_label(
@@ -1593,7 +1549,6 @@ impl ServerBoxApp {
                 } else {
                     ui.horizontal(|ui| {
                         ui.label("Status");
-                        help(ui, "Whether Docker has a container for this profile.");
                         if self.snapshot.created {
                             ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "CREATED");
                         } else {
@@ -1650,10 +1605,6 @@ impl ServerBoxApp {
                     ui.colored_label(egui::Color32::GRAY, "Sync status unknown");
                 }
             }
-            help(
-                ui,
-                "Compares addons on the server with the local game. Missing = in game, extra = only on server.",
-            );
             ui.add_space(12.0);
             if ui.button("Refresh status").clicked() {
                 self.refresh_server_addons();
@@ -1677,6 +1628,7 @@ impl ServerBoxApp {
                     })?;
                     Ok(report.to_string())
                 });
+                self.addons_restart_notice = true;
             }
         });
 
@@ -1707,10 +1659,6 @@ impl ServerBoxApp {
         ui.columns(2, |columns| {
             columns[0].group(|ui| {
                 ui.label("Local game folder");
-                help(
-                    ui,
-                    "Your installed Left 4 Dead 2 folder. Auto-detect finds the Steam library; addons are read from left4dead2/addons/workshop.",
-                );
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 100.0).max(120.0);
                     ui.add(
@@ -1724,10 +1672,6 @@ impl ServerBoxApp {
             });
             columns[1].group(|ui| {
                 ui.label("Drop .vpk here to install on this server");
-                help(
-                    ui,
-                    "Drag .vpk files onto this window or pick them manually to install them on the server.",
-                );
                 if ui.button("Choose .vpk file...").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("VPK", &["vpk"])
@@ -1746,10 +1690,6 @@ impl ServerBoxApp {
         let selected_server_vec: Vec<String> = self.selected_server.iter().cloned().collect();
         ui.columns(2, |columns| {
             columns[0].heading("In the game");
-            help(
-                &mut columns[0],
-                "Addons installed in your local game. Select the ones to copy to the server.",
-            );
             columns[0].horizontal(|ui| {
                 ui.label(format!("{} addons", self.local_addons.len()));
                 ui.add_space(8.0);
@@ -1809,17 +1749,16 @@ impl ServerBoxApp {
                     &server_dir_for_actions,
                     &selected_game_vec,
                 ) {
-                    Ok(count) => self.status = format!("Copied {count} addons"),
+                    Ok(count) => {
+                        self.status = format!("Copied {count} addons");
+                        self.addons_restart_notice = true;
+                    }
                     Err(error) => self.status = format!("Error: {error}"),
                 }
                 self.refresh_server_addons();
             }
 
             columns[1].heading("On the server");
-            help(
-                &mut columns[1],
-                "Addons currently installed on the server. Select the ones to delete.",
-            );
             columns[1].horizontal(|ui| {
                 ui.label(format!("{} addons", self.server_addons.len()));
                 ui.add_space(8.0);
@@ -1874,7 +1813,32 @@ impl ServerBoxApp {
             );
             if delete.clicked() {
                 match addons::remove_addons(&server_dir_for_actions, &selected_server_vec, false) {
-                    Ok(count) => self.status = format!("Deleted {count} addons"),
+                    Ok(count) => {
+                        self.status = format!("Deleted {count} addons");
+                        if count > 0 {
+                            self.addons_restart_notice = true;
+                        }
+                    }
+                    Err(error) => self.status = format!("Error: {error}"),
+                }
+                self.selected_server.clear();
+                self.refresh_server_addons();
+            }
+
+            columns[1].add_space(8.0);
+            let server_all = self.paths.addons_dir(&self.profile.id);
+            let delete_all = columns[1].add_enabled(
+                !self.server_addons.is_empty(),
+                egui::Button::new("Delete all from server"),
+            );
+            if delete_all.clicked() {
+                match addons::remove_addons(&server_all, &[], true) {
+                    Ok(count) => {
+                        self.status = format!("Deleted {count} addons");
+                        if count > 0 {
+                            self.addons_restart_notice = true;
+                        }
+                    }
                     Err(error) => self.status = format!("Error: {error}"),
                 }
                 self.selected_server.clear();
@@ -1882,22 +1846,13 @@ impl ServerBoxApp {
             }
         });
 
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            let server = self.paths.addons_dir(&self.profile.id);
-            let delete_all = ui.add_enabled(
-                !self.server_addons.is_empty(),
-                egui::Button::new("Delete all from server"),
+        if self.addons_restart_notice {
+            ui.add_space(8.0);
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 190, 90),
+                "Restart the server to apply addon changes (or change the map).",
             );
-            if delete_all.clicked() {
-                match addons::remove_addons(&server, &[], true) {
-                    Ok(count) => self.status = format!("Deleted {count} addons"),
-                    Err(error) => self.status = format!("Error: {error}"),
-                }
-                self.selected_server.clear();
-                self.refresh_server_addons();
-            }
-        });
+        }
         if self.sync_total > 0 {
             ui.add(
                 egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32)
@@ -1908,10 +1863,6 @@ impl ServerBoxApp {
 
     fn config_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Profile");
-        help(
-            ui,
-            "A profile is a named set of launch arguments and configs for the single server. Switch profiles from the list.",
-        );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let profiles: Vec<(String, String)> = self
@@ -1939,10 +1890,6 @@ impl ServerBoxApp {
                     self.pending_profile_switch = Some(chosen_id);
                 }
             }
-            help(
-                ui,
-                "The active profile controls container name, port and config directory.",
-            );
             ui.add_space(8.0);
             if ui.button("New profile...").clicked() {
                 self.new_profile_name.clear();
@@ -1960,27 +1907,28 @@ impl ServerBoxApp {
                 self.delete_profile_open = true;
             }
         });
-        help(
-            ui,
-            "Config file changes apply on server restart. Launch arguments, Steam token/group and port require removing and recreating the container.",
+        ui.label(
+            egui::RichText::new(
+                "Config changes apply on server restart. Launch arguments, Steam token/group and port require recreating the container.",
+            )
+            .small(),
         );
         ui.add_space(12.0);
         ui.separator();
         ui.heading("Launch arguments");
-        help(
-            ui,
-            "Extra srcds command-line arguments (e.g. -tickrate 100). Require container recreate to apply.",
-        );
         ui.add_space(6.0);
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut self.profile.extra_args)
-                    .desired_width(f32::INFINITY),
-            )
-            .changed()
-        {
-            self.dirty.insert("args".to_string());
-        }
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.profile.extra_args).desired_width(420.0))
+                .changed()
+            {
+                self.dirty.insert("args".to_string());
+            }
+            help(
+                ui,
+                "Extra srcds arguments (e.g. -tickrate 100). Requires container recreate.",
+            );
+        });
         let save = ui.add_enabled(
             self.dirty.contains("args"),
             egui::Button::new("Save launch arguments"),
@@ -1993,10 +1941,6 @@ impl ServerBoxApp {
         ui.add_space(12.0);
         ui.separator();
         ui.heading("Config files");
-        help(
-            ui,
-            "Files in the profile's cfg/ directory, mounted into the container. Changes apply after restart.",
-        );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let names = self.config_files.clone();
@@ -2018,15 +1962,6 @@ impl ServerBoxApp {
                         }
                     }
                 });
-            ui.add_space(8.0);
-            if ui.button("Open").clicked() {
-                let path = self
-                    .paths
-                    .cfg_dir(&self.profile.id)
-                    .join(&self.config_selected);
-                self.config_text =
-                    config::read_text(&path).unwrap_or_else(|error| format!("// {error}"));
-            }
             ui.add_space(8.0);
             let save = ui.add_enabled(self.dirty.contains("config"), egui::Button::new("Save"));
             if save.clicked() {
@@ -2053,22 +1988,15 @@ impl ServerBoxApp {
 
     fn motd_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("News of the day (MOTD)");
-        help(
-            ui,
-            "Message shown when a player connects. Stored in cfg/motd.txt and applied after server restart.",
-        );
-        ui.add_space(8.0);
-        help(
-            ui,
-            "Supports <h1>-<h3>, <p>, <b>, <i>, <br>, <font color> and <a href> tags. Saved to cfg/motd.txt.",
+        ui.label(
+            egui::RichText::new(
+                "Shown when a player connects. HTML: h1-h3, p, b, i, br, font color, links. Saved to cfg/motd.txt.",
+            )
+            .small(),
         );
         ui.add_space(8.0);
         ui.columns(2, |columns| {
             columns[0].heading("Editor");
-            help(
-                &mut columns[0],
-                "Type or paste HTML here. Save is enabled when there are unsaved changes.",
-            );
             if columns[0]
                 .add(
                     egui::TextEdit::multiline(&mut self.motd_text)
@@ -2089,10 +2017,6 @@ impl ServerBoxApp {
             self.saved_check(&mut columns[0], "motd");
 
             columns[1].heading("Preview");
-            help(
-                &mut columns[1],
-                "Approximate appearance of the message when a player connects. L4D2 uses its own HTML renderer, so details may differ.",
-            );
             egui::Frame::group(columns[1].style())
                 .fill(egui::Color32::from_rgb(24, 28, 32))
                 .inner_margin(14.0)
@@ -2120,7 +2044,11 @@ impl ServerBoxApp {
         ui.label("License: GPL-3.0-only");
         ui.horizontal(|ui| {
             ui.label("Repository:");
-            ui.hyperlink_to("NexPG/L4D2-ServerBox on GitHub", serverbox_core::REPOSITORY);
+            external_link(
+                ui,
+                "NexPG/L4D2-ServerBox on GitHub",
+                serverbox_core::REPOSITORY,
+            );
         });
         ui.add_space(10.0);
         ui.label("Copyright (C) 2026 NexPG");
@@ -2131,10 +2059,6 @@ impl ServerBoxApp {
 
     fn console_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("RCON console");
-        help(
-            ui,
-            "Send server commands over RCON. ↑/↓ browse history, Enter sends. The password is taken from Server settings.",
-        );
         ui.add_space(6.0);
         let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
         let up = ui.input(|input| input.key_pressed(egui::Key::ArrowUp));
@@ -2354,6 +2278,27 @@ fn help(ui: &mut egui::Ui, text: &str) {
             .small(),
     )
     .on_hover_text(text);
+}
+
+/// Clickable link that really opens the default browser on Windows.
+/// `egui::hyperlink_to` alone is not wired up in this minimal eframe build.
+fn external_link(ui: &mut egui::Ui, label: &str, url: &str) {
+    let response = ui.add(
+        egui::Label::new(
+            egui::RichText::new(label)
+                .color(egui::Color32::from_rgb(90, 180, 255))
+                .underline(),
+        )
+        .sense(egui::Sense::click()),
+    );
+    if response.clicked() {
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn();
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(url);
 }
 
 fn local_ip() -> String {
