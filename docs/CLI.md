@@ -39,12 +39,15 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `server-set-port --port <port>` | Change the port of the selected profile |
 | `server-set-rcon --password <pwd>` | Set the RCON password |
 | `server-set-args -- <args...>` | Set extra launch arguments |
-| `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (requires container recreate) |
+| `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (first apply requires container recreate) |
+| `apply-resources` | Apply current limits to a running container |
 | `profile` | Print the selected profile as TOML |
 
-Default container resources: **6144 MB RAM, 2 CPU cores**. L4D2's `srcds` is a
-32-bit, mostly single-threaded process; around 4–6 GB RAM and 2 cores is the
-practical upper range, so more cores usually do not help.
+Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**.
+`srcds` is a 32-bit process with a practical ceiling around 4096 MB RSS; the
+extra 512 MB covers page cache/kernel accounting inside the container. Docker
+daemon and host Linux run outside the container limit and are not counted.
+The game is mostly single-threaded, so more than 2 cores usually does not help.
 
 ## Maps, modes, difficulty
 

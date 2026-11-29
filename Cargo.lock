@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "l4d2-serverbox"
-version = "0.1.0"
+version = "0.0.2-alpha"
 dependencies = [
  "eframe",
  "egui",
@@ -2693,7 +2693,7 @@ dependencies = [
 
 [[package]]
 name = "serverbox-cli"
-version = "0.1.0"
+version = "0.0.2-alpha"
 dependencies = [
  "clap",
  "serverbox-core",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "serverbox-core"
-version = "0.1.0"
+version = "0.0.2-alpha"
 dependencies = [
  "a2s",
  "bollard",

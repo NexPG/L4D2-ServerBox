@@ -20,6 +20,7 @@ pub struct AddonEntry {
 pub struct SyncReport {
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
+    pub deleted: usize,
     pub total: usize,
 }
 
@@ -27,10 +28,11 @@ impl std::fmt::Display for SyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "synced {} addons ({} copied, {} unchanged)",
+            "synced {} addons ({} copied, {} unchanged, {} removed)",
             self.total,
             self.copied.len(),
-            self.skipped.len()
+            self.skipped.len(),
+            self.deleted
         )
     }
 }
@@ -425,6 +427,52 @@ pub fn map_preview_paths(game_root: Option<&Path>, map: &str) -> Vec<PathBuf> {
         .into_iter()
         .filter(|path| path.is_file())
         .collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncDiff {
+    pub missing: usize,
+    pub extra: usize,
+}
+
+impl SyncDiff {
+    pub fn synced(&self) -> bool {
+        self.missing == 0 && self.extra == 0
+    }
+}
+
+/// Compare game and server addon sets by relative path.
+pub fn sync_diff(game_root: &Path, server_addons: &Path) -> Result<SyncDiff> {
+    let game = local_addons(game_root)?;
+    let server = self::server_addons(server_addons)?;
+    let missing = game
+        .iter()
+        .filter(|entry| !server.iter().any(|other| other.path == entry.path))
+        .count();
+    let extra = server
+        .iter()
+        .filter(|entry| !game.iter().any(|other| other.path == entry.path))
+        .count();
+    Ok(SyncDiff { missing, extra })
+}
+
+/// Full two-way sync: copy all game addons, then delete server-only ones.
+pub fn sync_all(
+    game_root: &Path,
+    server_addons: &Path,
+    backup_dir: &Path,
+    progress: impl Fn(usize, usize),
+) -> Result<SyncReport> {
+    let mut report = sync_to_server_with_progress(game_root, server_addons, backup_dir, progress)?;
+    let game = local_addons(game_root)?;
+    let server = self::server_addons(server_addons)?;
+    let extras: Vec<String> = server
+        .iter()
+        .filter(|entry| !game.iter().any(|other| other.path == entry.path))
+        .map(|entry| entry.path.clone())
+        .collect();
+    report.deleted = remove_addons(server_addons, &extras, false)?;
+    Ok(report)
 }
 
 /// Inventory of VPK files currently installed on the server.

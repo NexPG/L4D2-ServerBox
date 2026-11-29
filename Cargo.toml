@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/serverbox-core", "crates/serverbox-cli", "apps/desktop"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.2-alpha"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["NexPG"]

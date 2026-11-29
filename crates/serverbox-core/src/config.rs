@@ -42,10 +42,12 @@ pub struct ServerProfile {
     pub difficulty: String,
     pub max_players: u8,
     pub tickrate: u8,
-    /// Docker memory limit in MB. srcds is 32-bit; 6 GB is a safe upper value.
+    /// Docker memory limit in MB. srcds is a 32-bit process: 4096 MB is its practical ceiling.
     pub memory_mb: u32,
     /// Docker CPU limit in cores. srcds mainly uses one thread.
     pub cpu_cores: u32,
+    /// Docker writable-layer size in GB.
+    pub disk_gb: u32,
     pub rcon_password: String,
     pub extra_args: String,
 }
@@ -62,8 +64,9 @@ impl Default for ServerProfile {
             difficulty: "normal".to_string(),
             max_players: 8,
             tickrate: 30,
-            memory_mb: 6144,
+            memory_mb: 4608,
             cpu_cores: 2,
+            disk_gb: 30,
             rcon_password: String::new(),
             extra_args: String::new(),
         }

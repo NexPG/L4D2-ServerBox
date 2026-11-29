@@ -160,12 +160,12 @@ impl DockerClient {
 
         let extra_args = if profile.extra_args.trim().is_empty() {
             format!(
-                "-tickrate {} +maxplayers {} +z_difficulty {}",
+                "-tickrate {} +maxplayers {} +z_difficulty {} +sv_hibernate_when_empty 0",
                 profile.tickrate, profile.max_players, profile.difficulty
             )
         } else {
             format!(
-                "-tickrate {} +maxplayers {} +z_difficulty {} {}",
+                "-tickrate {} +maxplayers {} +z_difficulty {} +sv_hibernate_when_empty 0 {}",
                 profile.tickrate,
                 profile.max_players,
                 profile.difficulty,
@@ -196,6 +196,10 @@ impl DockerClient {
                 port_bindings: Some(port_bindings),
                 memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
                 nano_cpus: Some(i64::from(profile.cpu_cores) * 1_000_000_000),
+                storage_opt: Some(HashMap::from([(
+                    "size".to_string(),
+                    format!("{}G", profile.disk_gb),
+                )])),
                 ..HostConfig::default()
             }),
             labels: Some(labels),
@@ -272,6 +276,19 @@ impl DockerClient {
             memory_mb,
             cpu_percent,
         })
+    }
+
+    /// Apply new memory/CPU limits to a running container without recreating it.
+    pub async fn update_resources(&self, name: &str, memory_mb: u32, cpu_cores: u32) -> Result<()> {
+        use bollard::models::ContainerUpdateBody;
+
+        let body = ContainerUpdateBody {
+            memory: Some(i64::from(memory_mb) * 1024 * 1024),
+            nano_cpus: Some(i64::from(cpu_cores) * 1_000_000_000),
+            ..ContainerUpdateBody::default()
+        };
+        self.inner.update_container(name, body).await?;
+        Ok(())
     }
 
     /// State string such as `running` or `exited`.

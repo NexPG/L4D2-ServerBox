@@ -123,7 +123,9 @@ enum Commands {
         #[arg(long)]
         password: String,
     },
-    /// Set Docker memory/CPU limits (requires container recreate).
+    /// Apply current memory/CPU limits to a running container.
+    ApplyResources,
+    /// Set Docker memory/CPU limits (requires container recreate for first apply).
     ServerSetResources {
         #[arg(long)]
         memory_mb: u32,
@@ -368,6 +370,20 @@ async fn main() -> Result<()> {
             paths.save_profile(&profile)?;
             config::sync_cfg_rcon(&paths, &profile.id, &profile.rcon_password)?;
             println!("RCON password saved for {}", profile.id);
+        }
+        Commands::ApplyResources => {
+            let docker = docker_client()?;
+            docker
+                .update_resources(
+                    &profile.container_name,
+                    profile.memory_mb,
+                    profile.cpu_cores,
+                )
+                .await?;
+            println!(
+                "applied {} MB / {} cores",
+                profile.memory_mb, profile.cpu_cores
+            );
         }
         Commands::ServerSetResources {
             memory_mb,
