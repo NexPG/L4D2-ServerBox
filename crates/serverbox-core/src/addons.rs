@@ -568,20 +568,30 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     Ok(name)
 }
 
-/// Copy only the named addons from the local game to the server.
-pub fn copy_selected_to_server(
+/// Copy only the named addons from the local game to the server, reporting
+/// progress after every file so the GUI can show `done/total`.
+pub fn copy_selected_to_server_with_progress(
     game_root: &Path,
     server_addons: &Path,
     names: &[String],
+    mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let source = normalize_game_root(game_root).join("addons");
     fs::create_dir_all(server_addons)?;
     let mut installed = self::server_addons(server_addons)?;
+    let total = names.len();
     let mut copied = 0;
-    for name in names {
-        let source_file = safe_target(&source, name)?;
+    for (index, name) in names.iter().enumerate() {
+        let source_file = match safe_target(&source, name) {
+            Ok(path) => path,
+            Err(error) => {
+                progress(index + 1, total);
+                return Err(error);
+            }
+        };
         let target_file = safe_target(server_addons, name)?;
         if !source_file.is_file() {
+            progress(index + 1, total);
             continue;
         }
         if let Some(parent) = target_file.parent() {
@@ -596,12 +606,22 @@ pub fn copy_selected_to_server(
             });
         }
         copied += 1;
+        progress(index + 1, total);
     }
     fs::write(
         server_addons.join("addonlist.txt"),
         serialize_addonlist(&installed),
     )?;
     Ok(copied)
+}
+
+/// Copy only the named addons from the local game to the server.
+pub fn copy_selected_to_server(
+    game_root: &Path,
+    server_addons: &Path,
+    names: &[String],
+) -> Result<usize> {
+    copy_selected_to_server_with_progress(game_root, server_addons, names, |_, _| {})
 }
 
 /// Delete selected (or all) addons from the server mount.

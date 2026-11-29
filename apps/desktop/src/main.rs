@@ -714,12 +714,17 @@ impl ServerBoxApp {
                 });
             }
         }
+        let mut progress_changed = false;
         while let Ok((done, total)) = self.prx.try_recv() {
             self.sync_done = done;
             self.sync_total = total;
+            progress_changed = true;
             if done >= total {
                 self.syncing = false;
             }
+        }
+        if progress_changed && let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
         }
         while let Ok((key, rgba, width, height)) = self.arx.try_recv() {
             self.art_loaded += 1;
@@ -2124,18 +2129,24 @@ impl ServerBoxApp {
                     egui::Button::new("Copy selected to server"),
                 );
                 if copy.clicked() {
-                    match addons::copy_selected_to_server(
-                        &game_root_for_actions,
-                        &server_dir_for_actions,
-                        &selected_game_vec,
-                    ) {
-                        Ok(count) => {
-                            self.status = format!("Copied {count} addons");
-                            self.addons_restart_notice = true;
-                        }
-                        Err(error) => self.status = format!("Error: {error}"),
-                    }
-                    self.refresh_server_addons();
+                    self.syncing = true;
+                    self.sync_done = 0;
+                    self.sync_total = selected_game_vec.len();
+                    let game = game_root_for_actions.clone();
+                    let server = server_dir_for_actions.clone();
+                    let ptx = self.ptx.clone();
+                    self.dispatch("copy", async move {
+                        let count = addons::copy_selected_to_server_with_progress(
+                            &game,
+                            &server,
+                            &selected_game_vec,
+                            |done, total| {
+                                let _ = ptx.send((done, total));
+                            },
+                        )?;
+                        Ok(format!("Copied {count} addons"))
+                    });
+                    self.addons_restart_notice = true;
                 }
             });
 
@@ -2241,8 +2252,9 @@ impl ServerBoxApp {
         }
         if self.sync_total > 0 {
             ui.add(
-                egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32)
-                    .text(format!("{}/{}", self.sync_done, self.sync_total)),
+                egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
+                    format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
+                ),
             );
         }
     }

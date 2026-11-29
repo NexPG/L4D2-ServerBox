@@ -387,8 +387,12 @@ async fn main() -> Result<()> {
                     "local game path is not configured".into(),
                 ));
             };
-            let count =
-                addons::copy_selected_to_server(root, &paths.addons_dir(&profile.id), &names)?;
+            let count = addons::copy_selected_to_server_with_progress(
+                root,
+                &paths.addons_dir(&profile.id),
+                &names,
+                |done, total| println!("{done}/{total}"),
+            )?;
             println!("copied {count} addons");
         }
         Commands::AddonDelete { names, all } => {
