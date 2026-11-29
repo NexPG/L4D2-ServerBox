@@ -171,6 +171,7 @@ impl ServerBoxApp {
             }
         }
         config::ensure_default_cfg(&paths, &profile)?;
+        config::ensure_managed_cfg_lines(&paths, &profile)?;
         config::ensure_default_motd(&paths, &profile)?;
         let profile = match config::apply_cfg_to_profile(&paths, &profile) {
             Ok(profile) => profile,
@@ -548,6 +549,9 @@ impl ServerBoxApp {
         if let Err(error) = config::ensure_default_cfg(&self.paths, &profile) {
             self.report_error("cannot create default server.cfg", error);
         }
+        if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &profile) {
+            self.report_error("cannot restore server.cfg settings", error);
+        }
         let profile = match config::apply_cfg_to_profile(&self.paths, &profile) {
             Ok(profile) => profile,
             Err(error) => {
@@ -672,7 +676,10 @@ impl ServerBoxApp {
                 }
             }
             self.status = message.clone();
-            if message.starts_with("[sync]") || message.starts_with("[install]") {
+            if message.starts_with("[sync]")
+                || message.starts_with("[install]")
+                || message.starts_with("[copy]")
+            {
                 refresh = true;
             }
             if let Some(body) = message.strip_prefix("[docker] OK ") {
@@ -721,6 +728,8 @@ impl ServerBoxApp {
             progress_changed = true;
             if done >= total {
                 self.syncing = false;
+                self.sync_total = 0;
+                self.sync_done = 0;
             }
         }
         if progress_changed && let Some(ctx) = &self.repaint {
@@ -994,6 +1003,9 @@ impl ServerBoxApp {
     }
 
     fn refresh_config_files(&mut self) {
+        if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &self.profile) {
+            self.report_error("cannot restore server.cfg settings", error);
+        }
         match self.paths.cfg_files(&self.profile.id) {
             Ok(files) => self.config_files = files,
             Err(error) => self.report_error("cannot list config files", error),
@@ -1500,14 +1512,79 @@ impl ServerBoxApp {
         });
     }
 
-    fn sparkline(&self, ui: &mut egui::Ui) {
+    fn cpu_graph(&self, ui: &mut egui::Ui) {
         let size = egui::vec2(120.0, 28.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
+        let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter_at(outer);
+        let rect = outer.shrink2(egui::vec2(26.0, 12.0));
+        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 28));
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)),
+            egui::StrokeKind::Inside,
+        );
+
+        let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
+        let max_value = self
+            .cpu_history
+            .iter()
+            .copied()
+            .fold(100.0f32, f32::max)
+            .max(100.0);
+        for step in 0..=2 {
+            let fraction = step as f32 / 2.0;
+            let y = rect.max.y - fraction * rect.height();
+            painter.line_segment(
+                [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 60),
+                ),
+            );
+            painter.text(
+                egui::pos2(rect.min.x - 4.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{:.0}%", max_value * fraction),
+                font.clone(),
+                egui::Color32::GRAY,
+            );
+        }
+        let seconds = self.cpu_history.len().saturating_mul(5);
+        for step in 0..=2 {
+            let fraction = step as f32 / 2.0;
+            let x = rect.min.x + fraction * rect.width();
+            painter.line_segment(
+                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 40),
+                ),
+            );
+            let label = if step == 2 {
+                "now".to_string()
+            } else {
+                format!("-{}s", seconds)
+            };
+            painter.text(
+                egui::pos2(x, rect.max.y + 8.0),
+                egui::Align2::CENTER_CENTER,
+                label,
+                font.clone(),
+                egui::Color32::GRAY,
+            );
+        }
+        painter.text(
+            egui::pos2(outer.min.x + 2.0, outer.min.y + 6.0),
+            egui::Align2::LEFT_TOP,
+            "CPU",
+            font.clone(),
+            egui::Color32::from_rgb(90, 190, 255),
+        );
+
         if self.cpu_history.len() < 2 {
             return;
         }
-        let max = self.cpu_history.iter().copied().fold(1.0f32, f32::max);
         let points: Vec<egui::Pos2> = self
             .cpu_history
             .iter()
@@ -1515,7 +1592,7 @@ impl ServerBoxApp {
             .map(|(index, value)| {
                 let x =
                     rect.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * rect.width();
-                let y = rect.max.y - (value / max) * rect.height();
+                let y = rect.max.y - (value / max_value).clamp(0.0, 1.0) * rect.height();
                 egui::pos2(x, y)
             })
             .collect();
@@ -1596,9 +1673,9 @@ impl ServerBoxApp {
                         .map(|v| format!("{v:.0}"))
                         .unwrap_or_else(|| "n/a".to_string())
                 ));
-                ui.add_space(12.0);
-                self.sparkline(ui);
             });
+            ui.add_space(6.0);
+            self.cpu_graph(ui);
         });
 
         ui.add_space(12.0);
@@ -1864,10 +1941,17 @@ impl ServerBoxApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.label("RCON password");
+                    let reveal = ui
+                        .button("Show")
+                        .on_hover_text("Hold to reveal the RCON password")
+                        .is_pointer_button_down_on();
+                    if reveal {
+                        ui.ctx().request_repaint();
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile.rcon_password)
-                            .password(true)
-                            .desired_width(260.0),
+                            .password(!reveal)
+                            .desired_width(240.0),
                     );
                     help(
                         ui,
@@ -2251,7 +2335,9 @@ impl ServerBoxApp {
             );
         }
         if self.sync_total > 0 {
-            ui.add(
+            let width = (ui.available_width() - 24.0).max(240.0);
+            ui.add_sized(
+                [width, 18.0],
                 egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
                     format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
                 ),
@@ -3220,7 +3306,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("L4D2 ServerBox")
-            .with_inner_size([1000.0, 760.0])
+            .with_inner_size([1094.0, 891.0])
             .with_min_inner_size(egui::vec2(820.0, 600.0))
             .with_position(egui::pos2(180.0, 80.0))
             .with_resizable(true)

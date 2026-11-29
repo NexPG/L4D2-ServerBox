@@ -422,6 +422,74 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
     write_text(&path, &text)
 }
 
+/// Ensure every setting that the GUI exposes exists in `server.cfg`.
+/// If the user deleted lines (or the whole file), they are restored with the
+/// values from the profile; existing values are never overwritten.
+pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
+    let dir = paths.cfg_dir(&profile.id);
+    fs::create_dir_all(&dir)?;
+    let path = dir.join("server.cfg");
+    let text = if path.exists() {
+        read_text(&path)?
+    } else {
+        String::new()
+    };
+    let entries: Vec<(&str, String)> = vec![
+        (
+            "hostname",
+            format!("\"{}\"", profile.hostname.replace('"', "\\\"")),
+        ),
+        (
+            "rcon_password",
+            format!("\"{}\"", profile.rcon_password.replace('"', "\\\"")),
+        ),
+        ("sv_region", "255".to_string()),
+        ("sv_lan", "0".to_string()),
+        ("sv_allow_lobby_connect_only", "0".to_string()),
+        ("sv_consistency", "1".to_string()),
+        (
+            "motd_enabled",
+            if profile.motd_enabled { "1" } else { "0" }.to_string(),
+        ),
+        ("motdfile", "\"motd.txt\"".to_string()),
+        ("hostfile", "\"motd.txt\"".to_string()),
+        (
+            "mp_gamemode",
+            format!("\"{}\"", profile.game_mode.replace('"', "\\\"")),
+        ),
+        (
+            "z_difficulty",
+            format!("\"{}\"", profile.difficulty.replace('"', "\\\"")),
+        ),
+        ("sv_maxplayers", profile.max_players.to_string()),
+        ("sv_timeout", "65".to_string()),
+        ("sv_allowdownload", "1".to_string()),
+        ("sv_allowupload", "1".to_string()),
+        ("sv_downloadurl", "\"\"".to_string()),
+        ("sv_steamgroup", profile.steam_group.trim().to_string()),
+    ];
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut changed = false;
+    for (key, value) in entries {
+        let present = lines.iter().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with(key)
+                && trimmed[key.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        });
+        if !present {
+            lines.push(format!("{key} {value}"));
+            changed = true;
+        }
+    }
+    if changed || !path.exists() {
+        write_text(&path, &format!("{}\n", lines.join("\n")))?;
+    }
+    Ok(())
+}
+
 /// Create `cfg/server.cfg` on first run if it does not exist yet.
 pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
     let dir = paths.cfg_dir(&profile.id);

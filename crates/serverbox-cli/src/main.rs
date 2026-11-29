@@ -208,6 +208,7 @@ async fn main() -> Result<()> {
     }
     let game_root = game_root_owned.as_deref();
     config::ensure_default_cfg(&paths, &profile)?;
+    config::ensure_managed_cfg_lines(&paths, &profile)?;
     config::ensure_default_motd(&paths, &profile)?;
     if let Ok(from_cfg) = config::apply_cfg_to_profile(&paths, &profile) {
         profile = from_cfg;
