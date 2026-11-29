@@ -48,6 +48,7 @@ Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**.
 extra 512 MB covers page cache/kernel accounting inside the container. Docker
 daemon and host Linux run outside the container limit and are not counted.
 The game is mostly single-threaded, so more than 2 cores usually does not help.
+Full rationale and sources: [RESOURCES.md](RESOURCES.md).
 
 ## Maps, modes, difficulty
 
@@ -80,16 +81,39 @@ The game is mostly single-threaded, so more than 2 cores usually does not help.
 | `cfg-read --name server.cfg` | Print a config file |
 | `cfg-write --name server.cfg --from ./my.cfg` | Replace a config file |
 
-A default `server.cfg` is created on first run.
+A default `server.cfg` and `motd.txt` are created on first run. The MOTD file
+can be edited in the GUI's MOTD tab with a live HTML preview.
 
-## RCON
+## RCON and A2S
 
 ```powershell
 cargo run -p serverbox-cli -- rcon --command status
 cargo run -p serverbox-cli -- rcon --command "changelevel c1m1_hotel"
 ```
 
-RCON requires a password in the selected profile.
+RCON requires a password in the selected profile. The `left4devops/l4d2` image
+does not reliably apply its `RCON_PASSWORD` env var and `exec server.cfg` is
+ignored, so ServerBox sets the password through Source netcon (bound to host
+loopback only) and self-heals on an authentication failure.
+
+After `start`/`create` the utility also loads the configured map and applies the
+hostname over RCON. Without an explicit map load L4D2 stays hibernating and A2S
+queries return no data. A2S is best-effort; an empty server may still show
+0 players.
+
+## Internet access
+
+For friends to join from outside your LAN:
+
+1. Forward **UDP 27015** (and TCP 27015 for the browser) on your router to this
+   PC, and allow it in Windows Firewall.
+2. Generate a **Game Server Login Token** for App ID 550 at
+   <https://steamcommunity.com/dev/managegameservers> and put it in the Server
+   tab (or `steam_token` in the profile). This is required to appear in the
+   Steam browser and to link a Steam group.
+3. Optionally set your Steam group ID in the same tab.
+4. Recreate the container after changing token/group/port. Netcon stays bound
+   to `127.0.0.1` and is never exposed.
 
 ## Notes and limits
 

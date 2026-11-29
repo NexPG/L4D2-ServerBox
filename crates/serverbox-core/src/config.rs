@@ -49,6 +49,10 @@ pub struct ServerProfile {
     /// Docker writable-layer size in GB.
     pub disk_gb: u32,
     pub rcon_password: String,
+    /// Steam Game Server Login Token (GSLT) for internet/browser visibility.
+    pub steam_token: String,
+    /// Steam group ID the server is linked to (0 = none).
+    pub steam_group: String,
     pub extra_args: String,
 }
 
@@ -68,6 +72,8 @@ impl Default for ServerProfile {
             cpu_cores: 2,
             disk_gb: 30,
             rcon_password: String::new(),
+            steam_token: String::new(),
+            steam_group: String::new(),
             extra_args: String::new(),
         }
     }
@@ -262,7 +268,7 @@ impl AppPaths {
 pub fn default_server_cfg(profile: &ServerProfile) -> String {
     let hostname = profile.hostname.replace('"', "\\\"");
     let password = profile.rcon_password.replace('"', "\\\"");
-    format!(
+    let mut cfg = format!(
         "// L4D2 ServerBox — default server.cfg\n\
          hostname \"{hostname}\"\n\
          rcon_password \"{password}\"\n\
@@ -270,18 +276,26 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sv_lan 0\n\
          sv_allow_lobby_connect_only 0\n\
          sv_consistency 1\n\
-         sv_steamgroup 0\n\
-         sv_hibernate_when_empty 0\n\
-         sv_allowdownload 1\n\
-         sv_allowupload 1\n\
-         sv_downloadurl \"\"\n\
-         sv_timeout 65\n\
+         motd_enabled 1\n\
+         motdfile \"motd.txt\"\n\
+         hostfile \"motd.txt\"\n\
          mp_gamemode \"{}\"\n\
          z_difficulty \"{}\"\n\
          sv_maxplayers {}\n\
+         sv_timeout 65\n\
          // Tickrate is a launch option (-tickrate N), not a server.cfg convar.\n",
         profile.game_mode, profile.difficulty, profile.max_players
-    )
+    );
+    let token = profile.steam_token.trim();
+    if !token.is_empty() {
+        cfg.push_str(&format!("sv_setsteamaccount \"{token}\"\n"));
+    }
+    if let Ok(group) = profile.steam_group.trim().parse::<u64>()
+        && group > 0
+    {
+        cfg.push_str(&format!("sv_steamgroup {group}\n"));
+    }
+    cfg
 }
 
 /// Create `cfg/server.cfg` on first run if it does not exist yet.
@@ -291,6 +305,21 @@ pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<(
     let path = dir.join("server.cfg");
     if !path.exists() {
         write_text(&path, &default_server_cfg(profile))?;
+    }
+    Ok(())
+}
+
+/// Create a default `motd.txt` on first run.
+pub fn ensure_default_motd(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
+    let path = paths.cfg_dir(&profile.id).join("motd.txt");
+    if !path.exists() {
+        write_text(
+            &path,
+            &format!(
+                "<h1>{}</h1>\n<p>Welcome to {}!</p>\n",
+                profile.hostname, profile.hostname
+            ),
+        )?;
     }
     Ok(())
 }
@@ -373,6 +402,35 @@ mod tests {
         assert_eq!(read_text(&path).unwrap(), "a\r\nb");
         write_text(&path, "a\r\nb").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"a\nb");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_cfg_includes_steam_settings() {
+        let profile = ServerProfile {
+            steam_token: "ABCDEF123456".to_string(),
+            steam_group: "103582791429521412".to_string(),
+            ..ServerProfile::default()
+        };
+        let cfg = default_server_cfg(&profile);
+        assert!(cfg.contains("sv_setsteamaccount \"ABCDEF123456\""));
+        assert!(cfg.contains("sv_steamgroup 103582791429521412"));
+        assert!(!cfg.contains("sv_hibernate_when_empty"));
+
+        let plain = default_server_cfg(&ServerProfile::default());
+        assert!(!plain.contains("sv_setsteamaccount"));
+        assert!(!plain.contains("sv_steamgroup"));
+    }
+
+    #[test]
+    fn default_motd_is_created() {
+        let dir = temp_dir("motd");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        ensure_default_motd(&paths, &profile).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("motd.txt")).unwrap();
+        assert!(text.contains("L4D2 ServerBox"));
         fs::remove_dir_all(dir).unwrap();
     }
 

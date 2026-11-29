@@ -156,6 +156,7 @@ async fn main() -> Result<()> {
     let mut profile = paths.load_profile(&cli.profile)?;
     let game_root = config.local_game_path.as_deref();
     config::ensure_default_cfg(&paths, &profile)?;
+    config::ensure_default_motd(&paths, &profile)?;
 
     match cli.command {
         Commands::Doctor => {
@@ -185,6 +186,16 @@ async fn main() -> Result<()> {
         }
         Commands::Start => {
             docker_client()?.start(&profile.container_name).await?;
+            let _ = rcon::initialize_after_start(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                &profile.map,
+                &profile.hostname,
+                &profile.steam_token,
+                &profile.steam_group,
+            )
+            .await;
             println!("started {}", profile.container_name);
         }
         Commands::Stop => {

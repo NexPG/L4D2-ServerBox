@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bollard::Docker;
 use bollard::container::LogOutput;
@@ -157,21 +158,65 @@ impl DockerClient {
         let mut port_bindings = HashMap::new();
         port_bindings.insert("27015/tcp".to_string(), Some(binding.clone()));
         port_bindings.insert("27015/udp".to_string(), Some(binding));
+        // Netcon can execute arbitrary server commands: never expose it to the
+        // internet. Only the local utility needs it to bootstrap RCON.
+        let netcon_binding = vec![PortBinding {
+            host_ip: Some("127.0.0.1".to_string()),
+            host_port: Some(crate::rcon::NETCON_PORT.to_string()),
+        }];
+        port_bindings.insert(
+            format!("{}/tcp", crate::rcon::NETCON_PORT),
+            Some(netcon_binding),
+        );
 
-        let extra_args = if profile.extra_args.trim().is_empty() {
-            format!(
-                "-tickrate {} +maxplayers {} +z_difficulty {} +sv_hibernate_when_empty 0",
-                profile.tickrate, profile.max_players, profile.difficulty
-            )
-        } else {
-            format!(
-                "-tickrate {} +maxplayers {} +z_difficulty {} +sv_hibernate_when_empty 0 {}",
-                profile.tickrate,
-                profile.max_players,
-                profile.difficulty,
-                profile.extra_args.trim()
-            )
-        };
+        // The image appends "-game left4dead2" after EXTRA_ARGS when it builds
+        // the startup line, so a +exec in EXTRA_ARGS runs before the game module
+        // is loaded and its cvars are lost. Passing our own arguments to the
+        // entrypoint makes it call `srcds_run "$@"` directly, with -game first.
+        let mut command: Vec<String> = vec![
+            "-game".to_string(),
+            "left4dead2".to_string(),
+            "-ip".to_string(),
+            "0.0.0.0".to_string(),
+            "-port".to_string(),
+            port.clone(),
+            format!("-tickrate {}", profile.tickrate),
+            "-netconport".to_string(),
+            crate::rcon::NETCON_PORT.to_string(),
+            "-netconpassword".to_string(),
+            crate::rcon::NETCON_PASSWORD.to_string(),
+        ];
+        // srcds executes `+` commands in order and stops the chain on the first
+        // unknown one. `sv_hibernate_when_empty` is hidden (no sm_cvar here), so
+        // including it prevented +map/+exec/+rcon_password from ever running.
+        // Load the map first so a bad extra arg cannot break startup.
+        let mut launch = format!(
+            "+map {} +maxplayers {} +z_difficulty {} +exec server.cfg",
+            profile.map, profile.max_players, profile.difficulty
+        );
+        if !profile.rcon_password.is_empty()
+            && !profile.rcon_password.chars().any(char::is_whitespace)
+        {
+            launch.push_str(&format!(" +rcon_password {}", profile.rcon_password));
+        }
+        // Steam Game Server Login Token: needed to appear in the server browser
+        // and to link the server to a Steam group. Generate one at
+        // https://steamcommunity.com/dev/managegameservers (App ID 550).
+        let token = profile.steam_token.trim();
+        if !token.is_empty() && !token.chars().any(char::is_whitespace) {
+            launch.push_str(&format!(" +sv_setsteamaccount {token}"));
+        }
+        if let Ok(group) = profile.steam_group.trim().parse::<u64>()
+            && group > 0
+        {
+            launch.push_str(&format!(" +sv_steamgroup {group}"));
+        }
+        if !profile.extra_args.trim().is_empty() {
+            launch.push(' ');
+            launch.push_str(profile.extra_args.trim());
+        }
+        command.extend(launch.split_whitespace().map(str::to_string));
+        let extra_args = launch.clone();
 
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
@@ -183,14 +228,22 @@ impl DockerClient {
             format!("PORT={}", profile.port),
             format!("DEFAULT_MAP={}", profile.map),
             format!("DEFAULT_MODE={}", profile.game_mode),
-            format!("RCON_PASSWORD={}", profile.rcon_password),
+            // left4devops/l4d2 wraps RCON_PASSWORD in literal quotes, so we set
+            // rcon_password via netcon after startup instead.
+            format!("NET_CON_PORT={}", crate::rcon::NETCON_PORT),
+            format!("NET_CON_PASSWORD={}", crate::rcon::NETCON_PASSWORD),
             format!("EXTRA_ARGS={extra_args}"),
         ];
 
         let body = ContainerCreateBody {
             image: Some(profile_image(profile, paths)?),
+            cmd: Some(command),
             env: Some(env),
-            exposed_ports: Some(vec!["27015/tcp".into(), "27015/udp".into()]),
+            exposed_ports: Some(vec![
+                "27015/tcp".into(),
+                "27015/udp".into(),
+                format!("{}/tcp", crate::rcon::NETCON_PORT),
+            ]),
             host_config: Some(HostConfig {
                 binds: Some(vec![format!("{addons}:/addons"), format!("{cfg}:/cfg")]),
                 port_bindings: Some(port_bindings),
@@ -243,34 +296,44 @@ impl DockerClient {
             .stream(false)
             .one_shot(true)
             .build();
-        let mut stream = self.inner.stats(name, Some(options));
-        let Some(sample) = stream.next().await else {
+        let mut first_stream = self.inner.stats(name, Some(options.clone()));
+        let Some(first_result) = first_stream.next().await else {
             return Ok(ResourceStats::default());
         };
-        let sample = sample?;
-        let memory_mb = sample
+        let first = first_result?;
+        let memory_mb = first
             .memory_stats
+            .as_ref()
             .and_then(|stats| stats.usage)
             .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
 
-        let cpu_percent = sample.cpu_stats.and_then(|current| {
-            let total = current.cpu_usage.as_ref()?.total_usage?;
-            let previous = sample
-                .precpu_stats
-                .as_ref()?
-                .cpu_usage
-                .as_ref()?
-                .total_usage?;
+        // A one-shot sample usually has identical cpu/precpu counters, so take
+        // a second sample shortly afterwards to get a real delta.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut second_stream = self.inner.stats(name, Some(options));
+        let Some(second_result) = second_stream.next().await else {
+            return Ok(ResourceStats {
+                memory_mb,
+                cpu_percent: None,
+            });
+        };
+        let second = second_result?;
+
+        let cpu_percent = (|| {
+            let current = second.cpu_stats.as_ref()?;
+            let previous = first.cpu_stats.as_ref()?;
+            let total_now = current.cpu_usage.as_ref()?.total_usage?;
+            let total_before = previous.cpu_usage.as_ref()?.total_usage?;
             let system_now = current.system_cpu_usage?;
-            let system_before = sample.precpu_stats.as_ref()?.system_cpu_usage?;
+            let system_before = previous.system_cpu_usage?;
             let system_delta = system_now.checked_sub(system_before)?;
             if system_delta == 0 {
                 return None;
             }
-            let cpu_delta = total.checked_sub(previous)?;
+            let cpu_delta = total_now.checked_sub(total_before)?;
             let cores = current.online_cpus.unwrap_or(1) as f64;
             Some(((cpu_delta as f64 / system_delta as f64) * cores * 100.0) as f32)
-        });
+        })();
 
         Ok(ResourceStats {
             memory_mb,
