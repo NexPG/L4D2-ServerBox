@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 
@@ -17,7 +18,11 @@ pub async fn published_titles(ids: &[u64]) -> Result<HashMap<u64, String>> {
         form.push((format!("publishedfileids[{index}]"), id.to_string()));
     }
 
-    let response = reqwest::Client::new()
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|error| Error::Steam(error.to_string()))?;
+    let response = client
         .post("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
         .header("User-Agent", "L4D2ServerBox/0.1")
         .form(&form)
@@ -46,4 +51,37 @@ pub async fn published_titles(ids: &[u64]) -> Result<HashMap<u64, String>> {
         }
     }
     Ok(titles)
+}
+
+/// Resolve titles with retries. Large batches are split on failure, because
+/// the Steam endpoint intermittently returns 5xx or an empty response for
+/// chunks of 50 IDs. Returns whatever was resolved plus the IDs that failed.
+pub async fn published_titles_with_retry(ids: &[u64]) -> (HashMap<u64, String>, Vec<u64>) {
+    let mut resolved = HashMap::new();
+    let mut pending: Vec<u64> = ids.to_vec();
+    let sizes = [50usize, 10, 1];
+    for (attempt, size) in sizes.iter().enumerate() {
+        if pending.is_empty() {
+            break;
+        }
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+        }
+        let mut failed = Vec::new();
+        for chunk in pending.chunks(*size) {
+            match published_titles(chunk).await {
+                Ok(titles) => {
+                    for id in chunk {
+                        if !titles.contains_key(id) {
+                            failed.push(*id);
+                        }
+                    }
+                    resolved.extend(titles);
+                }
+                Err(_) => failed.extend_from_slice(chunk),
+            }
+        }
+        pending = failed;
+    }
+    (resolved, pending)
 }

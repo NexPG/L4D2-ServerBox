@@ -331,18 +331,23 @@ async fn main() -> Result<()> {
         }
         Commands::Campaigns => {
             let addons = vec![paths.addons_dir(&profile.id)];
-            let steam_titles = steam::published_titles(
-                &addons
-                    .iter()
-                    .flat_map(|dir| addons_ids(dir))
-                    .collect::<Vec<_>>(),
-            )
-            .await
-            .unwrap_or_default();
-            let titles: std::collections::HashMap<String, String> = steam_titles
-                .into_iter()
-                .map(|(id, title)| (id.to_string(), title))
+            let mut titles = paths.load_titles();
+            let cached: Vec<u64> = titles
+                .keys()
+                .filter_map(|id| id.parse::<u64>().ok())
                 .collect();
+            let ids: Vec<u64> = addons
+                .iter()
+                .flat_map(|dir| addons_ids(dir))
+                .filter(|id| !cached.contains(id))
+                .collect();
+            let (fresh, _) = steam::published_titles_with_retry(&ids).await;
+            for (id, title) in &fresh {
+                titles.insert(id.to_string(), title.clone());
+            }
+            if !fresh.is_empty() {
+                paths.save_titles(&titles)?;
+            }
             for campaign in catalog::campaigns_from_addons(&addons, None, &titles) {
                 println!("{} [{}]", campaign.title, campaign.id);
                 for chapter in campaign.chapters {
@@ -402,9 +407,17 @@ async fn main() -> Result<()> {
                         .ok()
                 })
                 .collect();
-            let titles = steam::published_titles(&ids).await?;
-            for (id, title) in titles {
+            let (titles, failed) = steam::published_titles_with_retry(&ids).await;
+            let mut all = paths.load_titles();
+            for (id, title) in &titles {
                 println!("{id}: {title}");
+                all.insert(id.to_string(), title.clone());
+            }
+            if !all.is_empty() {
+                paths.save_titles(&all)?;
+            }
+            if !failed.is_empty() {
+                eprintln!("Could not resolve {} Workshop titles", failed.len());
             }
         }
         Commands::CfgList => {

@@ -28,6 +28,11 @@ enum Tab {
     Info,
 }
 
+enum TitleMessage {
+    Titles(HashMap<u64, String>),
+    Done { retry_after: Option<Instant> },
+}
+
 #[derive(Clone)]
 struct ConsoleLine {
     command: bool,
@@ -55,8 +60,8 @@ struct ServerBoxApp {
     prx: Receiver<(usize, usize)>,
     stx: Sender<Snapshot>,
     srx: Receiver<Snapshot>,
-    ttx: Sender<Option<HashMap<u64, String>>>,
-    trx: Receiver<Option<HashMap<u64, String>>>,
+    ttx: Sender<TitleMessage>,
+    trx: Receiver<TitleMessage>,
     atex: Sender<(String, Vec<u8>, u32, u32)>,
     arx: Receiver<(String, Vec<u8>, u32, u32)>,
     status: String,
@@ -79,6 +84,7 @@ struct ServerBoxApp {
     port_edit: String,
 
     campaigns: Vec<Campaign>,
+    map_images: HashMap<String, PathBuf>,
     campaign_index: usize,
     chapter_index: usize,
     mode_options: Vec<String>,
@@ -100,6 +106,7 @@ struct ServerBoxApp {
     pending_close: bool,
     sync_diff: Option<addons::SyncDiff>,
     titles_loading: bool,
+    title_retry_after: Instant,
     new_profile_name: String,
     create_profile_open: bool,
     rename_profile_open: bool,
@@ -193,6 +200,7 @@ impl ServerBoxApp {
             port_popup: false,
             port_edit: profile.port.to_string(),
             campaigns,
+            map_images: HashMap::new(),
             campaign_index,
             chapter_index,
             mode_options: catalog::modes().iter().map(|s| (*s).to_string()).collect(),
@@ -246,6 +254,7 @@ impl ServerBoxApp {
             pending_close: false,
             sync_diff: None,
             titles_loading: false,
+            title_retry_after: Instant::now(),
             new_profile_name: String::new(),
             create_profile_open: false,
             rename_profile_open: false,
@@ -285,6 +294,18 @@ impl ServerBoxApp {
             last_snapshot: Instant::now() - Duration::from_secs(5),
         };
         app.players_edit = app.profile.max_players.to_string();
+        app.addon_titles = paths.load_titles();
+        if let Ok(tab) = std::env::var("SERVERBOX_TAB") {
+            app.tab = match tab.as_str() {
+                "server" => Tab::Containers,
+                "addons" => Tab::Addons,
+                "config" => Tab::Config,
+                "motd" => Tab::Motd,
+                "console" => Tab::Console,
+                "info" => Tab::Info,
+                _ => Tab::Dashboard,
+            };
+        }
         app.check_docker();
         app.refresh_server_addons();
         app.refresh_local_addons();
@@ -733,7 +754,7 @@ impl ServerBoxApp {
         }
         while let Ok(message) = self.trx.try_recv() {
             match message {
-                Some(titles) => {
+                TitleMessage::Titles(titles) => {
                     for (id, title) in titles {
                         if !title.trim().is_empty() {
                             self.addon_titles.insert(id.to_string(), title);
@@ -743,7 +764,10 @@ impl ServerBoxApp {
                         ctx.request_repaint();
                     }
                 }
-                None => self.titles_loading = false,
+                TitleMessage::Done { retry_after } => {
+                    self.titles_loading = false;
+                    self.title_retry_after = retry_after.unwrap_or(Instant::now());
+                }
             }
         }
         if refresh {
@@ -837,6 +861,9 @@ impl ServerBoxApp {
         let selected_map = self.profile.map.clone();
         // Only addons installed on the server provide maps to the list.
         let addon_dirs = vec![self.paths.addons_dir(&self.profile.id)];
+        self.map_images = catalog::map_preview_images(&addon_dirs);
+        self.textures.retain(|key, _| !key.starts_with("map:"));
+        self.no_texture.retain(|key| !key.starts_with("map:"));
         self.campaigns = catalog::campaigns_for_mode(
             catalog::campaigns_from_addons(&addon_dirs, None, &self.addon_titles),
             &self.profile.game_mode,
@@ -854,6 +881,11 @@ impl ServerBoxApp {
         {
             self.profile.map = first.map.clone();
         }
+        self.sync_campaign_indices();
+    }
+
+    /// Keep the campaign/chapter selectors in sync with the profile's map.
+    fn sync_campaign_indices(&mut self) {
         let map = self.profile.map.clone();
         let campaign_id = catalog::campaign_for_map(&map);
         self.campaign_index = self
@@ -899,7 +931,7 @@ impl ServerBoxApp {
     }
 
     fn load_addon_titles(&mut self) {
-        if self.titles_loading {
+        if self.titles_loading || Instant::now() < self.title_retry_after {
             return;
         }
         let mut ids: Vec<u64> = self
@@ -925,24 +957,31 @@ impl ServerBoxApp {
         let ttx = self.ttx.clone();
         let repaint = self.repaint.clone();
         let etx = self.tx.clone();
+        let paths = self.paths.clone();
         self.runtime.spawn(async move {
-            let mut reported = false;
-            for chunk in ids.chunks(50) {
-                match steam::published_titles(chunk).await {
-                    Ok(titles) => {
-                        let _ = ttx.send(Some(titles));
-                    }
-                    Err(error) if !reported => {
-                        reported = true;
-                        let _ = etx.send(format!("[titles] Error: {error}"));
-                    }
-                    Err(_) => {}
-                }
-                if let Some(ctx) = &repaint {
-                    ctx.request_repaint();
+            let (titles, failed) = steam::published_titles_with_retry(&ids).await;
+            let strings: HashMap<String, String> = titles
+                .into_iter()
+                .map(|(id, title)| (id.to_string(), title))
+                .collect();
+            let _ = ttx.send(TitleMessage::Titles(titles_to_u64(&strings)));
+            if !strings.is_empty() {
+                let mut all = paths.load_titles();
+                all.extend(strings);
+                if let Err(error) = paths.save_titles(&all) {
+                    let _ = etx.send(format!("[titles] Error: cannot cache titles: {error}"));
                 }
             }
-            let _ = ttx.send(None);
+            let retry_after = if failed.is_empty() {
+                None
+            } else {
+                let _ = etx.send(format!(
+                    "[titles] Could not resolve {} Workshop titles (will retry in 5 minutes)",
+                    failed.len()
+                ));
+                Some(Instant::now() + Duration::from_secs(300))
+            };
+            let _ = ttx.send(TitleMessage::Done { retry_after });
             if let Some(ctx) = repaint {
                 ctx.request_repaint();
             }
@@ -1147,6 +1186,7 @@ impl ServerBoxApp {
     fn discard_changes(&mut self) {
         self.profile = self.saved_profile.clone();
         self.players_edit = self.profile.max_players.to_string();
+        self.sync_campaign_indices();
         self.config_text = self.saved_config_text.clone();
         self.motd_text = self.saved_motd_text.clone();
         self.dirty.clear();
@@ -1245,8 +1285,8 @@ impl ServerBoxApp {
     }
 
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
-        let width = ui.available_width().clamp(260.0, 420.0);
-        let size = egui::vec2(width, width * 0.23);
+        let side = 96.0;
+        let size = egui::vec2(side, side);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let mut candidates = addons::map_preview_paths(self.game_root(), map);
@@ -1265,6 +1305,9 @@ impl ServerBoxApp {
                     .join(format!("{map}.{extension}")),
             );
         }
+        if let Some(image) = self.map_images.get(map) {
+            candidates.push(image.clone());
+        }
         candidates.push(
             self.paths
                 .data_dir()
@@ -1273,10 +1316,18 @@ impl ServerBoxApp {
         );
         let key = format!("map:{map}");
         if let Some(texture) = self.texture_for(&ctx, &key, &candidates) {
+            let [w, h] = texture.size();
+            let (u0, u1, v0, v1) = if w >= h {
+                let crop = (1.0 - h as f32 / w as f32) / 2.0;
+                (crop, 1.0 - crop, 0.0, 1.0)
+            } else {
+                let crop = (1.0 - w as f32 / h as f32) / 2.0;
+                (0.0, 1.0, crop, 1.0 - crop)
+            };
             ui.painter().image(
                 texture.id(),
                 rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Rect::from_min_max(egui::pos2(u0, v0), egui::pos2(u1, v1)),
                 egui::Color32::WHITE,
             );
             return;
@@ -2353,7 +2404,26 @@ impl ServerBoxApp {
         ui.add_space(8.0);
         ui.columns(2, |columns| {
             columns[0].heading("Editor");
+            let editor_width = columns[0].available_width();
+            if columns[0]
+                .add_sized(
+                    [editor_width, 360.0],
+                    egui::TextEdit::multiline(&mut self.motd_text)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                )
+                .changed()
+            {
+                self.dirty.insert("motd".to_string());
+            }
+            columns[0].add_space(8.0);
             columns[0].horizontal(|ui| {
+                let save = ui.add_enabled(self.dirty.contains("motd"), egui::Button::new("Save MOTD"));
+                if save.clicked() {
+                    self.save_motd();
+                }
+                self.saved_check(ui, "motd");
+                ui.add_space(8.0);
                 if ui.button("Upload image").clicked() {
                     self.upload_motd_image();
                 }
@@ -2364,13 +2434,13 @@ impl ServerBoxApp {
             });
             columns[0].colored_label(
                 egui::Color32::GRAY,
-                "Uploaded images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix below.",
+                "Images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix below.",
             );
             columns[0].horizontal(|ui| {
                 ui.label("Image URL prefix");
                 ui.add(
                     egui::TextEdit::singleline(&mut self.motd_image_url_prefix)
-                        .desired_width(280.0),
+                        .desired_width(240.0),
                 );
                 help(
                     ui,
@@ -2421,26 +2491,6 @@ impl ServerBoxApp {
                         });
                     });
             }
-            columns[0].add_space(6.0);
-            let editor_width = columns[0].available_width();
-            if columns[0]
-                .add_sized(
-                    [editor_width, 360.0],
-                    egui::TextEdit::multiline(&mut self.motd_text)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                )
-                .changed()
-            {
-                self.dirty.insert("motd".to_string());
-            }
-            columns[0].add_space(8.0);
-            let save =
-                columns[0].add_enabled(self.dirty.contains("motd"), egui::Button::new("Save MOTD"));
-            if save.clicked() {
-                self.save_motd();
-            }
-            self.saved_check(&mut columns[0], "motd");
 
             columns[1].heading("Preview (fixed 760 px, similar to in-game 2:1 panel)");
             egui::ScrollArea::horizontal()
@@ -2452,7 +2502,7 @@ impl ServerBoxApp {
                         .show(ui, |ui| {
                             ui.set_width(760.0);
                             egui::ScrollArea::vertical()
-                                .max_height(360.0)
+                                .max_height(332.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.add_space(4.0);
@@ -2745,6 +2795,13 @@ fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
         index += 1;
     }
     motd_flush(ui, &text, bold, italic, size, color, &link);
+}
+
+fn titles_to_u64(titles: &HashMap<String, String>) -> HashMap<u64, String> {
+    titles
+        .iter()
+        .filter_map(|(id, title)| Some((id.parse::<u64>().ok()?, title.clone())))
+        .collect()
 }
 
 fn set_dirty(dirty: &mut HashSet<String>, key: &str, value: bool) {

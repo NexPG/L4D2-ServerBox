@@ -1,6 +1,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -133,6 +134,9 @@ impl AppPaths {
     pub fn config_file(&self) -> PathBuf {
         self.data_dir().join("app.toml")
     }
+    pub fn titles_file(&self) -> PathBuf {
+        self.data_dir().join("workshop_titles.toml")
+    }
 
     pub fn server_dir(&self, id: &str) -> PathBuf {
         self.servers_dir().join(id)
@@ -187,6 +191,23 @@ impl AppPaths {
     pub fn save_config(&self, config: &AppConfig) -> Result<()> {
         let text = toml::to_string_pretty(config).map_err(|e| Error::Config(e.to_string()))?;
         fs::write(self.config_file(), text)?;
+        Ok(())
+    }
+
+    pub fn load_titles(&self) -> HashMap<String, String> {
+        let path = self.titles_file();
+        if !path.exists() {
+            return HashMap::new();
+        }
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_titles(&self, titles: &HashMap<String, String>) -> Result<()> {
+        let text = toml::to_string_pretty(titles).map_err(|e| Error::Config(e.to_string()))?;
+        fs::write(self.titles_file(), text)?;
         Ok(())
     }
 

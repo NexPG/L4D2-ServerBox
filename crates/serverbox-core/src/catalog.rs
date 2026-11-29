@@ -102,9 +102,9 @@ fn campaign_title(id: &str) -> String {
     }
 }
 
-fn campaign_id(map: &str) -> &str {
+fn campaign_id(map: &str) -> String {
     let first = map.split('_').next().unwrap_or(map);
-    // Official maps: c1m1_hotel -> c1. Custom maps: sm02_pier -> sm02.
+    // Official maps: c1m1_hotel -> c1.
     if first.starts_with('c')
         && first[1..]
             .chars()
@@ -112,9 +112,17 @@ fn campaign_id(map: &str) -> &str {
             .count()
             > 0
     {
-        first.split('m').next().unwrap_or(first)
+        return first.split('m').next().unwrap_or(first).to_string();
+    }
+    // Custom chapters: sm01_beach and sm02_pier belong to one campaign "sm".
+    let letters: String = first
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    if letters.is_empty() {
+        first.to_string()
     } else {
-        first
+        letters.to_ascii_lowercase()
     }
 }
 
@@ -158,7 +166,7 @@ fn chapter_label(map: &str) -> String {
 pub fn campaigns() -> Vec<Campaign> {
     let mut result: Vec<Campaign> = Vec::new();
     for map in official_maps() {
-        let id = campaign_id(map).to_string();
+        let id = campaign_id(map);
         if !result.iter().any(|campaign| campaign.id == id) {
             result.push(Campaign {
                 title: campaign_title(&id),
@@ -186,7 +194,7 @@ pub fn chapters_for(campaign_id: &str) -> Vec<Chapter> {
 
 /// Which campaign a map belongs to (`c1` for `c1m1_hotel`).
 pub fn campaign_for_map(map: &str) -> String {
-    campaign_id(map).to_string()
+    campaign_id(map)
 }
 
 /// Game modes accepted by `DEFAULT_MODE` / `sv_gametypes`.
@@ -378,6 +386,25 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
         }
     }
     maps
+}
+
+/// Map name -> preview image copied next to the addon VPK on the server.
+pub fn map_preview_images(addon_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let mut result = HashMap::new();
+    for dir in addon_dirs {
+        for vpk in vpk_files(dir) {
+            let image = ["jpg", "jpeg", "png"]
+                .iter()
+                .map(|ext| vpk.with_extension(ext))
+                .find(|path| path.is_file());
+            if let Some(image) = image {
+                for map in maps_in_vpk(&vpk) {
+                    result.insert(map, image.clone());
+                }
+            }
+        }
+    }
+    result
 }
 
 fn vpk_files(dir: &Path) -> Vec<PathBuf> {
