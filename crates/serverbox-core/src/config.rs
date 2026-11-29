@@ -49,10 +49,10 @@ pub struct ServerProfile {
     /// Docker writable-layer size in GB.
     pub disk_gb: u32,
     pub rcon_password: String,
-    /// Steam Game Server Login Token (GSLT) for internet/browser visibility.
-    pub steam_token: String,
     /// Steam group ID the server is linked to (0 = none).
     pub steam_group: String,
+    /// Show the message of the day when a player connects (`motd_enabled`).
+    pub motd_enabled: bool,
     pub extra_args: String,
 }
 
@@ -72,8 +72,8 @@ impl Default for ServerProfile {
             cpu_cores: 2,
             disk_gb: 30,
             rcon_password: String::new(),
-            steam_token: String::new(),
             steam_group: String::new(),
+            motd_enabled: true,
             extra_args: String::new(),
         }
     }
@@ -151,6 +151,11 @@ impl AppPaths {
     }
 
     /// Files in the host `cfg/` mount. The container reads the same directory.
+    /// Folder for images used by the MOTD of this server profile.
+    pub fn motd_images_dir(&self, id: &str) -> PathBuf {
+        self.server_dir(id).join("motd_images")
+    }
+
     pub fn cfg_files(&self, id: &str) -> Result<Vec<String>> {
         let dir = self.cfg_dir(id);
         if !dir.is_dir() {
@@ -264,6 +269,14 @@ impl AppPaths {
     }
 }
 
+fn motd_cvar(enabled: bool) -> &'static str {
+    if enabled {
+        "motd_enabled 1"
+    } else {
+        "motd_enabled 0"
+    }
+}
+
 /// A sensible vanilla `server.cfg` so the Config tab is never empty.
 pub fn default_server_cfg(profile: &ServerProfile) -> String {
     let hostname = profile.hostname.replace('"', "\\\"");
@@ -276,7 +289,7 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sv_lan 0\n\
          sv_allow_lobby_connect_only 0\n\
          sv_consistency 1\n\
-         motd_enabled 1\n\
+         {}\n\
          motdfile \"motd.txt\"\n\
          hostfile \"motd.txt\"\n\
          mp_gamemode \"{}\"\n\
@@ -284,12 +297,11 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sv_maxplayers {}\n\
          sv_timeout 65\n\
          // Tickrate is a launch option (-tickrate N), not a server.cfg convar.\n",
-        profile.game_mode, profile.difficulty, profile.max_players
+        motd_cvar(profile.motd_enabled),
+        profile.game_mode,
+        profile.difficulty,
+        profile.max_players
     );
-    let token = profile.steam_token.trim();
-    if !token.is_empty() {
-        cfg.push_str(&format!("sv_setsteamaccount \"{token}\"\n"));
-    }
     if let Ok(group) = profile.steam_group.trim().parse::<u64>()
         && group > 0
     {
@@ -326,7 +338,7 @@ pub fn apply_cfg_to_profile(paths: &AppPaths, profile: &ServerProfile) -> Result
             }
             "mp_gamemode" => result.game_mode = value.to_string(),
             "z_difficulty" => result.difficulty = value.to_string(),
-            "sv_setsteamaccount" => result.steam_token = value.to_string(),
+            "motd_enabled" => result.motd_enabled = value.parse::<u8>().unwrap_or(1) != 0,
             "sv_steamgroup" => result.steam_group = value.to_string(),
             _ => {}
         }
@@ -368,23 +380,19 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
     );
     text = set_cfg_value(&text, "mp_gamemode", Some(&mode));
     text = set_cfg_value(&text, "z_difficulty", Some(&difficulty));
-    let token = profile.steam_token.trim();
+    text = set_cfg_value(
+        &text,
+        "motd_enabled",
+        Some(if profile.motd_enabled { "1" } else { "0" }),
+    );
+    // Remove stale GSLT lines written by earlier versions.
+    text = set_cfg_value(&text, "sv_setsteamaccount", None);
     let group = profile
         .steam_group
         .trim()
         .parse::<u64>()
         .ok()
         .filter(|v| *v > 0);
-    let token_value = format!("\"{token}\"");
-    text = set_cfg_value(
-        &text,
-        "sv_setsteamaccount",
-        if token.is_empty() {
-            None
-        } else {
-            Some(&token_value)
-        },
-    );
     text = set_cfg_value(
         &text,
         "sv_steamgroup",
@@ -415,6 +423,86 @@ pub fn ensure_default_motd(paths: &AppPaths, profile: &ServerProfile) -> Result<
                 profile.hostname, profile.hostname
             ),
         )?;
+    }
+    Ok(())
+}
+
+/// Copy an image into the server's MOTD image folder under a safe file name.
+/// Returns the stored file name.
+pub fn add_motd_image(paths: &AppPaths, id: &str, source: &Path) -> Result<String> {
+    if !source.is_file() {
+        return Err(Error::InvalidInput("not an image file".into()));
+    }
+    let is_image = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif"
+            )
+        });
+    if !is_image {
+        return Err(Error::InvalidInput(
+            "unsupported image format (use PNG, JPG or GIF)".into(),
+        ));
+    }
+    let dir = paths.motd_images_dir(id);
+    fs::create_dir_all(&dir)?;
+    let original = source
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let extension = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mut name = format!("{original}.{extension}");
+    let mut index = 1;
+    while dir.join(&name).exists() {
+        name = format!("{original}_{index}.{extension}");
+        index += 1;
+    }
+    fs::copy(source, dir.join(&name))?;
+    Ok(name)
+}
+
+pub fn motd_images(paths: &AppPaths, id: &str) -> Result<Vec<String>> {
+    let dir = paths.motd_images_dir(id);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut names = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+pub fn delete_motd_image(paths: &AppPaths, id: &str, name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(Error::InvalidInput("invalid image name".into()));
+    }
+    let path = paths.motd_images_dir(id).join(name);
+    if path.exists() {
+        fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -501,19 +589,20 @@ mod tests {
     }
 
     #[test]
-    fn default_cfg_includes_steam_settings() {
+    fn default_cfg_includes_group_and_motd() {
         let profile = ServerProfile {
-            steam_token: "ABCDEF123456".to_string(),
             steam_group: "103582791429521412".to_string(),
+            motd_enabled: false,
             ..ServerProfile::default()
         };
         let cfg = default_server_cfg(&profile);
-        assert!(cfg.contains("sv_setsteamaccount \"ABCDEF123456\""));
         assert!(cfg.contains("sv_steamgroup 103582791429521412"));
+        assert!(cfg.contains("motd_enabled 0"));
+        assert!(!cfg.contains("sv_setsteamaccount"));
         assert!(!cfg.contains("sv_hibernate_when_empty"));
 
         let plain = default_server_cfg(&ServerProfile::default());
-        assert!(!plain.contains("sv_setsteamaccount"));
+        assert!(plain.contains("motd_enabled 1"));
         assert!(!plain.contains("sv_steamgroup"));
     }
 
@@ -537,6 +626,22 @@ mod tests {
         let loaded = apply_cfg_to_profile(&paths, &edited).unwrap();
         assert_eq!(loaded.max_players, 5, "cfg file is the source of truth");
         assert_eq!(loaded.steam_group, profile.steam_group);
+        assert!(loaded.motd_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn motd_images_upload_list_delete() {
+        let dir = temp_dir("motd_images");
+        let paths = AppPaths { root: dir.clone() };
+        let image = dir.join("source.png");
+        fs::write(&image, b"not a real png").unwrap();
+        let name = add_motd_image(&paths, "default", &image).unwrap();
+        assert_eq!(name, "source.png");
+        assert_eq!(motd_images(&paths, "default").unwrap(), vec![name.clone()]);
+        delete_motd_image(&paths, "default", &name).unwrap();
+        assert!(motd_images(&paths, "default").unwrap().is_empty());
+        assert!(delete_motd_image(&paths, "default", "../evil").is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

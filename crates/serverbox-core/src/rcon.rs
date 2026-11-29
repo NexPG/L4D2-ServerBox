@@ -116,8 +116,8 @@ pub async fn initialize_after_start(
     password: &str,
     map: &str,
     hostname: &str,
-    steam_token: &str,
     steam_group: &str,
+    motd_enabled: bool,
 ) -> Result<()> {
     if password.is_empty() {
         return Ok(());
@@ -125,11 +125,11 @@ pub async fn initialize_after_start(
     let mut last_error = String::new();
     for _ in 0..40 {
         if bootstrap_netcon(password).await.is_ok() {
-            let mut commands = vec![format!("map {map}"), format!("hostname \"{hostname}\"")];
-            let token = steam_token.trim();
-            if !token.is_empty() && !token.chars().any(char::is_whitespace) {
-                commands.push(format!("sv_setsteamaccount {token}"));
-            }
+            let mut commands = vec![
+                format!("map {map}"),
+                format!("hostname \"{hostname}\""),
+                format!("motd_enabled {}", u8::from(motd_enabled)),
+            ];
             if let Ok(group) = steam_group.trim().parse::<u64>()
                 && group > 0
             {

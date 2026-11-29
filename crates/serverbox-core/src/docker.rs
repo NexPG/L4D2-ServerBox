@@ -199,13 +199,7 @@ impl DockerClient {
         {
             launch.push_str(&format!(" +rcon_password {}", profile.rcon_password));
         }
-        // Steam Game Server Login Token: needed to appear in the server browser
-        // and to link the server to a Steam group. Generate one at
-        // https://steamcommunity.com/dev/managegameservers (App ID 550).
-        let token = profile.steam_token.trim();
-        if !token.is_empty() && !token.chars().any(char::is_whitespace) {
-            launch.push_str(&format!(" +sv_setsteamaccount {token}"));
-        }
+        // Link the server to a Steam group so friends can find it there.
         if let Ok(group) = profile.steam_group.trim().parse::<u64>()
             && group > 0
         {

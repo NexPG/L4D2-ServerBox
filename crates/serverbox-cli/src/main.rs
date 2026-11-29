@@ -97,6 +97,23 @@ enum Commands {
         #[arg(long)]
         from: PathBuf,
     },
+    /// List images uploaded for the MOTD.
+    MotdImages,
+    /// Copy an image into the server's MOTD image folder.
+    MotdImageAdd {
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Delete an uploaded MOTD image.
+    MotdImageDelete {
+        #[arg(long)]
+        name: String,
+    },
+    /// Enable or disable the message of the day.
+    ServerSetMotd {
+        #[arg(long)]
+        enabled: bool,
+    },
     /// Show the selected server profile.
     Profile,
     /// List all server profiles.
@@ -193,8 +210,8 @@ async fn main() -> Result<()> {
                 &profile.rcon_password,
                 &profile.map,
                 &profile.hostname,
-                &profile.steam_token,
                 &profile.steam_group,
+                profile.motd_enabled,
             )
             .await;
             println!("started {}", profile.container_name);
@@ -349,6 +366,25 @@ async fn main() -> Result<()> {
             config::write_text(&target, &text)?;
             println!("wrote {}", target.display());
         }
+        Commands::MotdImages => {
+            for name in config::motd_images(&paths, &profile.id)? {
+                println!("{name}");
+            }
+        }
+        Commands::MotdImageAdd { from } => {
+            let name = config::add_motd_image(&paths, &profile.id, &from)?;
+            println!("uploaded {name}");
+        }
+        Commands::MotdImageDelete { name } => {
+            config::delete_motd_image(&paths, &profile.id, &name)?;
+            println!("deleted {name}");
+        }
+        Commands::ServerSetMotd { enabled } => {
+            profile.motd_enabled = enabled;
+            paths.save_profile(&profile)?;
+            config::sync_cfg_from_profile(&paths, &profile)?;
+            println!("MOTD {} for {}", enabled, profile.id);
+        }
         Commands::Profile => {
             println!(
                 "{}",
@@ -381,7 +417,7 @@ async fn main() -> Result<()> {
         Commands::ServerSetRcon { password } => {
             profile.rcon_password = password;
             paths.save_profile(&profile)?;
-            config::sync_cfg_rcon(&paths, &profile.id, &profile.rcon_password)?;
+            config::sync_cfg_from_profile(&paths, &profile)?;
             println!("RCON password saved for {}", profile.id);
         }
         Commands::ApplyResources => {

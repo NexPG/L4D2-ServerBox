@@ -73,6 +73,9 @@ Full rationale and sources: [RESOURCES.md](RESOURCES.md).
 | `addon-delete --names <vpk> ...` | Delete selected addons from the server |
 | `addon-delete --all` | Delete all addons from the server |
 | `addon-titles` | Resolve Workshop IDs to titles through Steam Web API (needs internet) |
+| `motd-images` | List images uploaded for the MOTD |
+| `motd-image-add --from <file>` | Upload an image into the server's MOTD folder |
+| `motd-image-delete --name <file>` | Delete an uploaded MOTD image |
 
 ## Config files
 
@@ -83,7 +86,12 @@ Full rationale and sources: [RESOURCES.md](RESOURCES.md).
 | `cfg-write --name server.cfg --from ./my.cfg` | Replace a config file |
 
 A default `server.cfg` and `motd.txt` are created on first run. The MOTD file
-can be edited in the GUI's MOTD tab with a live HTML preview.
+can be edited in the GUI's MOTD tab with a live HTML preview. Images can be
+uploaded there (stored in `data/servers/<id>/motd_images/`) and inserted with
+`<img src="motd_images/name.png">`. For the image to appear **in the game**,
+that folder must be served over http; set the public URL prefix in the MOTD tab
+so inserted links use it. `motd_enabled 0/1` in `server.cfg` controls whether
+players see the message at all; the GUI checkbox edits the same setting.
 
 ## RCON and A2S
 
@@ -108,13 +116,11 @@ For friends to join from outside your LAN:
 
 1. Forward **UDP 27015** (and TCP 27015 for the browser) on your router to this
    PC, and allow it in Windows Firewall.
-2. Generate a **Game Server Login Token** for App ID 550 at
-   <https://steamcommunity.com/dev/managegameservers> and put it in the Server
-   tab (or `steam_token` in the profile). This is required to appear in the
-   Steam browser and to link a Steam group.
-3. Optionally set your Steam group ID in the same tab.
-4. Recreate the container after changing token/group/port. Netcon stays bound
-   to `127.0.0.1` and is never exposed.
+2. Set your **Steam group ID** in the Server tab to link the server to your
+   group. A Game Server Login Token (GSLT) is **not required** for L4D2: direct
+   IP joins and `sv_steamgroup` work without one.
+3. Recreate the container after changing group/port. Netcon stays bound to
+   `127.0.0.1` and is never exposed.
 
 ## Notes and limits
 

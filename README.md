@@ -11,8 +11,8 @@ Docker**, with a Rust GUI and a CLI that share the same `serverbox-core` logic.
   server, full two-way sync, Workshop titles and artwork.
 - Config profiles: named sets of launch arguments and server configs.
 - MOTD editor with a live HTML preview.
-- Internet access: Steam Game Server Login Token (GSLT) and Steam group ID,
-  with guided tooltips for router port forwarding.
+- Internet access: Steam group ID with guided tooltips for router port forwarding.
+- MOTD editor with uploaded images and an enable/disable setting in server.cfg.
 - Context help: translucent blue `?` markers with detailed explanations on
   hover, and logically enabled/disabled action buttons.
 

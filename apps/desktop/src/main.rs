@@ -123,6 +123,8 @@ struct ServerBoxApp {
     saved_motd_text: String,
     image_url_popup: bool,
     image_url_edit: String,
+    motd_images: Vec<String>,
+    motd_image_url_prefix: String,
     pending_action: Option<String>,
 
     console_input: String,
@@ -255,6 +257,8 @@ impl ServerBoxApp {
             saved_motd_text: String::new(),
             image_url_popup: false,
             image_url_edit: String::new(),
+            motd_images: Vec::new(),
+            motd_image_url_prefix: String::new(),
             pending_action: None,
             console_input: String::new(),
             console_history: Vec::new(),
@@ -382,8 +386,8 @@ impl ServerBoxApp {
         let port = self.profile.port;
         let map = self.profile.map.clone();
         let hostname = self.profile.hostname.clone();
-        let steam_token = self.profile.steam_token.clone();
         let steam_group = self.profile.steam_group.clone();
+        let motd_enabled = self.profile.motd_enabled;
         self.dispatch(label, async move {
             match action {
                 "start" => docker.start(&name).await?,
@@ -399,8 +403,8 @@ impl ServerBoxApp {
                     &password,
                     &map,
                     &hostname,
-                    &steam_token,
                     &steam_group,
+                    motd_enabled,
                 )
                 .await;
             }
@@ -442,8 +446,8 @@ impl ServerBoxApp {
                 &profile.rcon_password,
                 &profile.map,
                 &profile.hostname,
-                &profile.steam_token,
                 &profile.steam_group,
+                profile.motd_enabled,
             )
             .await;
             Ok(format!("created container {id}"))
@@ -876,6 +880,52 @@ impl ServerBoxApp {
             .unwrap_or_default();
         self.saved_config_text = self.config_text.clone();
         self.saved_motd_text = self.motd_text.clone();
+        self.motd_images = config::motd_images(&self.paths, &self.profile.id).unwrap_or_default();
+    }
+
+    fn refresh_motd_images(&mut self) {
+        self.motd_images = config::motd_images(&self.paths, &self.profile.id).unwrap_or_default();
+        self.textures.retain(|key, _| !key.starts_with("motdimg:"));
+        self.no_texture.retain(|key| !key.starts_with("motdimg:"));
+    }
+
+    fn upload_motd_image(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Image", &["png", "jpg", "jpeg", "gif"])
+            .pick_file()
+        else {
+            return;
+        };
+        match config::add_motd_image(&self.paths, &self.profile.id, &path) {
+            Ok(name) => {
+                self.refresh_motd_images();
+                self.status = format!("Uploaded MOTD image {name}");
+            }
+            Err(error) => self.status = format!("Error: {error}"),
+        }
+    }
+
+    fn insert_motd_image(&mut self, name: &str) {
+        let prefix = self.motd_image_url_prefix.trim().trim_end_matches('/');
+        let src = if prefix.is_empty() {
+            format!("motd_images/{name}")
+        } else {
+            format!("{prefix}/{name}")
+        };
+        self.motd_text.push_str(&format!(
+            "\n<img src=\"{src}\" style=\"width:100%;height:100%;\">\n"
+        ));
+        self.dirty.insert("motd".to_string());
+    }
+
+    fn delete_motd_image(&mut self, name: &str) {
+        match config::delete_motd_image(&self.paths, &self.profile.id, name) {
+            Ok(()) => {
+                self.refresh_motd_images();
+                self.status = format!("Deleted MOTD image {name}");
+            }
+            Err(error) => self.status = format!("Error: {error}"),
+        }
     }
 
     fn save_motd(&mut self) {
@@ -939,8 +989,8 @@ impl ServerBoxApp {
             "servers",
             p.container_name != s.container_name
                 || p.rcon_password != s.rcon_password
-                || p.steam_token != s.steam_token
                 || p.steam_group != s.steam_group
+                || p.motd_enabled != s.motd_enabled
                 || p.port != s.port,
         );
         set_dirty(
@@ -1643,27 +1693,9 @@ impl ServerBoxApp {
                 ui.heading("Internet access");
                 ui.label(
                     egui::RichText::new(
-                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. A Steam token is optional for L4D2; sv_steamgroup alone links the server to a group. Recreate the container after changing these settings.",
+                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Recreate the container after changing these settings.",
                     )
                     .small(),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Steam token (GSLT)");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.steam_token)
-                            .password(true)
-                            .desired_width(260.0),
-                    );
-                    help(
-                        ui,
-                        "Optional for L4D2: a free Game Server Login Token for App ID 550. Gives the server a persistent Steam identity. Direct IP joins and sv_steamgroup work without it. Leave empty if you do not need it.",
-                    );
-                });
-                external_link(
-                    ui,
-                    "Get a free Steam token",
-                    "https://steamcommunity.com/dev/managegameservers",
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2151,23 +2183,69 @@ impl ServerBoxApp {
         ui.heading("News of the day (MOTD)");
         ui.label(
             egui::RichText::new(
-                "Shown when a player connects. HTML: h1-h3, p, b, i, br, font color, links. Saved to cfg/motd.txt.",
+                "Shown when a player connects. HTML: h1-h3, p, b, i, br, font color, links and images. Saved to cfg/motd.txt.",
             )
             .small(),
         );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.profile.motd_enabled,
+                "Enable news of the day on the server",
+            );
+            ui.add_space(8.0);
+            let save = ui.add_enabled(self.dirty.contains("servers"), egui::Button::new("Save"));
+            if save.clicked() {
+                self.save_profile();
+                self.mark_saved("servers");
+            }
+        });
         ui.add_space(8.0);
         ui.columns(2, |columns| {
             columns[0].heading("Editor");
             columns[0].horizontal(|ui| {
+                if ui.button("Upload image").clicked() {
+                    self.upload_motd_image();
+                }
+                ui.add_space(8.0);
                 if ui.button("Insert image URL").clicked() {
                     self.image_url_popup = true;
                 }
-                ui.add_space(8.0);
-                ui.colored_label(
-                    egui::Color32::GRAY,
-                    "Images need a public http(s) URL — local files do not work in L4D2.",
+            });
+            columns[0].colored_label(
+                egui::Color32::GRAY,
+                "Uploaded images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix below.",
+            );
+            columns[0].horizontal(|ui| {
+                ui.label("Image URL prefix");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.motd_image_url_prefix)
+                        .desired_width(280.0),
+                );
+                help(
+                    ui,
+                    "Public http URL of the folder with uploaded images, e.g. http://example.com/motd_images. Empty = relative path (preview only).",
                 );
             });
+            columns[0].add_space(4.0);
+            columns[0].label("Uploaded images:");
+            let images = self.motd_images.clone();
+            egui::ScrollArea::vertical()
+                .id_salt("motd_images")
+                .max_height(90.0)
+                .show(&mut columns[0], |ui| {
+                    for name in images {
+                        ui.horizontal(|ui| {
+                            ui.label(&name);
+                            if ui.button("Insert").clicked() {
+                                self.insert_motd_image(&name);
+                            }
+                            if ui.button("Delete").clicked() {
+                                self.delete_motd_image(&name);
+                            }
+                        });
+                    }
+                });
             if self.image_url_popup {
                 egui::Window::new("Insert image URL")
                     .collapsible(false)
@@ -2214,24 +2292,27 @@ impl ServerBoxApp {
             self.saved_check(&mut columns[0], "motd");
 
             columns[1].heading("Preview (fixed 760 px, similar to in-game 2:1 panel)");
-            columns[1].horizontal(|ui| {
-                egui::Frame::group(ui.style())
-                    .fill(egui::Color32::from_rgb(24, 28, 32))
-                    .inner_margin(14.0)
-                    .show(ui, |ui| {
-                        ui.set_width(760.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(380.0)
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add_space(4.0);
-                                render_motd_html(ui, &self.motd_text);
-                                ui.add_space(8.0);
-                                ui.separator();
-                                ui.colored_label(egui::Color32::GRAY, "Shown on connect");
-                            });
-                    });
-            });
+            egui::ScrollArea::horizontal()
+                .id_salt("motd_preview_hscroll")
+                .show(&mut columns[1], |ui| {
+                    egui::Frame::group(ui.style())
+                        .fill(egui::Color32::from_rgb(24, 28, 32))
+                        .inner_margin(14.0)
+                        .show(ui, |ui| {
+                            ui.set_width(760.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(380.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.add_space(4.0);
+                                    let html = self.motd_text.clone();
+                                    render_motd_html(self, ui, &html);
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.colored_label(egui::Color32::GRAY, "Shown on connect");
+                                });
+                        });
+                });
         });
     }
 
@@ -2394,8 +2475,8 @@ fn motd_flush(
 }
 
 /// Minimal HTML preview for MOTD: headings, paragraphs, bold, italic,
-/// colours, links, line breaks and common entities.
-fn render_motd_html(ui: &mut egui::Ui, html: &str) {
+/// colours, links, images, line breaks and common entities.
+fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
     let chars: Vec<char> = html.chars().collect();
     let mut index = 0;
     let mut text = String::new();
@@ -2465,7 +2546,38 @@ fn render_motd_html(ui: &mut egui::Ui, html: &str) {
             }
             "img" if !closing => {
                 if let Some(src) = motd_attr(&raw, "src") {
-                    ui.label(egui::RichText::new(format!("[image] {src}")).small());
+                    let local = src
+                        .strip_prefix("motd_images/")
+                        .or_else(|| src.strip_prefix("motd_images\\"));
+                    if let Some(name) = local
+                        && !name.contains('/')
+                        && !name.contains('\\')
+                        && !name.contains("..")
+                    {
+                        let path = app.paths.motd_images_dir(&app.profile.id).join(name);
+                        let key = format!("motdimg:{name}");
+                        if let Some(texture) = app.texture_for(ui.ctx(), &key, &[path]) {
+                            let [w, h] = texture.size();
+                            let scale = (720.0 / w as f32).min(1.0);
+                            let size = egui::vec2(w as f32 * scale, h as f32 * scale);
+                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            ui.painter().image(
+                                texture.id(),
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!("[missing image] {name}")).small(),
+                            );
+                        }
+                    } else {
+                        ui.label(egui::RichText::new(format!("[external image] {src}")).small());
+                    }
                 }
             }
             _ => {}
