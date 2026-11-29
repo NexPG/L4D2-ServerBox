@@ -125,6 +125,7 @@ struct ServerBoxApp {
     image_url_edit: String,
     motd_images: Vec<String>,
     motd_image_url_prefix: String,
+    game_path_warning: bool,
     pending_action: Option<String>,
 
     console_input: String,
@@ -153,15 +154,24 @@ impl ServerBoxApp {
         let (ttx, trx) = channel();
         let (atex, arx) = channel();
 
+        let mut startup_warning = String::new();
         if config.local_game_path.is_none()
             && let Some(detected) = addons::detect_game_path()
         {
             config.local_game_path = Some(detected);
-            let _ = paths.save_config(&config);
+            if let Err(error) = paths.save_config(&config) {
+                startup_warning = format!("Error: cannot save app settings: {error}");
+            }
         }
         config::ensure_default_cfg(&paths, &profile)?;
         config::ensure_default_motd(&paths, &profile)?;
-        let profile = config::apply_cfg_to_profile(&paths, &profile).unwrap_or(profile);
+        let profile = match config::apply_cfg_to_profile(&paths, &profile) {
+            Ok(profile) => profile,
+            Err(error) => {
+                startup_warning = format!("Error: cannot read server.cfg: {error}");
+                profile
+            }
+        };
 
         let campaigns = catalog::campaigns();
         let campaign_id = catalog::campaign_for_map(&profile.map);
@@ -259,6 +269,7 @@ impl ServerBoxApp {
             image_url_edit: String::new(),
             motd_images: Vec::new(),
             motd_image_url_prefix: String::new(),
+            game_path_warning: false,
             pending_action: None,
             console_input: String::new(),
             console_history: Vec::new(),
@@ -279,6 +290,10 @@ impl ServerBoxApp {
         app.refresh_local_addons();
         app.refresh_campaigns();
         app.refresh_config_files();
+        app.check_game_path();
+        if !startup_warning.is_empty() {
+            app.status = startup_warning;
+        }
         Ok(app)
     }
 
@@ -494,11 +509,23 @@ impl ServerBoxApp {
     }
 
     fn switch_server(&mut self, id: &str) {
-        let Ok(profile) = self.paths.load_profile(id) else {
-            return;
+        let profile = match self.paths.load_profile(id) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.report_error("cannot load profile", error);
+                return;
+            }
         };
-        let _ = config::ensure_default_cfg(&self.paths, &profile);
-        let profile = config::apply_cfg_to_profile(&self.paths, &profile).unwrap_or(profile);
+        if let Err(error) = config::ensure_default_cfg(&self.paths, &profile) {
+            self.report_error("cannot create default server.cfg", error);
+        }
+        let profile = match config::apply_cfg_to_profile(&self.paths, &profile) {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.report_error("cannot read server.cfg", error);
+                profile
+            }
+        };
         self.profile = profile.clone();
         self.saved_profile = profile;
         self.port_edit = self.profile.port.to_string();
@@ -651,6 +678,12 @@ impl ServerBoxApp {
                     text: body.to_string(),
                 });
             }
+            if message.starts_with("[titles] Error:") {
+                self.console_lines.push(ConsoleLine {
+                    command: false,
+                    text: message.clone(),
+                });
+            }
         }
         while let Ok((done, total)) = self.prx.try_recv() {
             self.sync_done = done;
@@ -758,6 +791,40 @@ impl ServerBoxApp {
         });
     }
 
+    /// Log an error both in the status bar and the RCON console history.
+    fn report_error(&mut self, context: &str, error: impl std::fmt::Display) {
+        let message = format!("{context}: {error}");
+        self.status = format!("Error: {message}");
+        self.console_lines.push(ConsoleLine {
+            command: false,
+            text: format!("[error] {message}"),
+        });
+    }
+
+    fn game_path_is_valid(&self) -> bool {
+        let path = PathBuf::from(self.local_game_path.trim());
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let game_dir = if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2"))
+        {
+            path
+        } else {
+            path.join("left4dead2")
+        };
+        game_dir.is_dir()
+    }
+
+    fn check_game_path(&mut self) {
+        self.game_path_warning = !self.game_path_is_valid();
+        if self.game_path_warning {
+            self.status = "Game folder not found — please specify the path to Left 4 Dead 2 in the Addons tab".to_string();
+        }
+    }
+
     fn refresh_campaigns(&mut self) {
         let selected_map = self.profile.map.clone();
         // Only addons installed on the server provide maps to the list.
@@ -795,7 +862,13 @@ impl ServerBoxApp {
 
     fn refresh_local_addons(&mut self) {
         let path = PathBuf::from(self.local_game_path.trim());
-        self.local_addons = addons::local_addons(&path).unwrap_or_default();
+        match addons::local_addons(&path) {
+            Ok(addons) => self.local_addons = addons,
+            Err(error) if !self.local_game_path.trim().is_empty() => {
+                self.report_error("cannot read local addons", error);
+            }
+            Err(_) => self.local_addons.clear(),
+        }
         self.textures.clear();
         self.no_texture.clear();
         self.load_addon_titles();
@@ -804,9 +877,14 @@ impl ServerBoxApp {
 
     fn refresh_server_addons(&mut self) {
         let server_dir = self.paths.addons_dir(&self.profile.id);
-        self.server_addons = addons::server_addons(&server_dir).unwrap_or_default();
-        self.sync_diff =
-            addons::sync_diff(Path::new(self.local_game_path.trim()), &server_dir).ok();
+        match addons::server_addons(&server_dir) {
+            Ok(addons) => self.server_addons = addons,
+            Err(error) => self.report_error("cannot read server addons", error),
+        }
+        match addons::sync_diff(Path::new(self.local_game_path.trim()), &server_dir) {
+            Ok(diff) => self.sync_diff = Some(diff),
+            Err(error) => self.report_error("cannot compare addon lists", error),
+        }
         self.last_addons_refresh = Instant::now();
         self.load_addon_titles();
         self.preload_addon_art();
@@ -838,13 +916,22 @@ impl ServerBoxApp {
         self.titles_loading = true;
         let ttx = self.ttx.clone();
         let repaint = self.repaint.clone();
+        let etx = self.tx.clone();
         self.runtime.spawn(async move {
+            let mut reported = false;
             for chunk in ids.chunks(50) {
-                if let Ok(titles) = steam::published_titles(chunk).await {
-                    let _ = ttx.send(Some(titles));
-                    if let Some(ctx) = &repaint {
-                        ctx.request_repaint();
+                match steam::published_titles(chunk).await {
+                    Ok(titles) => {
+                        let _ = ttx.send(Some(titles));
                     }
+                    Err(error) if !reported => {
+                        reported = true;
+                        let _ = etx.send(format!("[titles] Error: {error}"));
+                    }
+                    Err(_) => {}
+                }
+                if let Some(ctx) = &repaint {
+                    ctx.request_repaint();
                 }
             }
             let _ = ttx.send(None);
@@ -855,7 +942,10 @@ impl ServerBoxApp {
     }
 
     fn refresh_config_files(&mut self) {
-        self.config_files = self.paths.cfg_files(&self.profile.id).unwrap_or_default();
+        match self.paths.cfg_files(&self.profile.id) {
+            Ok(files) => self.config_files = files,
+            Err(error) => self.report_error("cannot list config files", error),
+        }
         if !self.config_files.contains(&self.config_selected) {
             // server.cfg is the document people actually edit; motd.txt sorts
             // first alphabetically but has its own dedicated tab.
@@ -868,23 +958,35 @@ impl ServerBoxApp {
         if self.config_selected.is_empty() {
             self.config_text.clear();
         } else {
-            self.config_text = config::read_text(
-                &self
-                    .paths
-                    .cfg_dir(&self.profile.id)
-                    .join(&self.config_selected),
-            )
-            .unwrap_or_else(|error| format!("// {error}"));
+            let path = self
+                .paths
+                .cfg_dir(&self.profile.id)
+                .join(&self.config_selected);
+            match config::read_text(&path) {
+                Ok(text) => self.config_text = text,
+                Err(error) => {
+                    self.report_error("cannot read config file", error);
+                    self.config_text.clear();
+                }
+            }
         }
-        self.motd_text = config::read_text(&self.paths.cfg_dir(&self.profile.id).join("motd.txt"))
-            .unwrap_or_default();
+        match config::read_text(&self.paths.cfg_dir(&self.profile.id).join("motd.txt")) {
+            Ok(text) => self.motd_text = text,
+            Err(error) => self.report_error("cannot read MOTD", error),
+        }
         self.saved_config_text = self.config_text.clone();
         self.saved_motd_text = self.motd_text.clone();
-        self.motd_images = config::motd_images(&self.paths, &self.profile.id).unwrap_or_default();
+        match config::motd_images(&self.paths, &self.profile.id) {
+            Ok(images) => self.motd_images = images,
+            Err(error) => self.report_error("cannot list MOTD images", error),
+        }
     }
 
     fn refresh_motd_images(&mut self) {
-        self.motd_images = config::motd_images(&self.paths, &self.profile.id).unwrap_or_default();
+        match config::motd_images(&self.paths, &self.profile.id) {
+            Ok(images) => self.motd_images = images,
+            Err(error) => self.report_error("cannot list MOTD images", error),
+        }
         self.textures.retain(|key, _| !key.starts_with("motdimg:"));
         self.no_texture.retain(|key| !key.starts_with("motdimg:"));
     }
@@ -901,7 +1003,7 @@ impl ServerBoxApp {
                 self.refresh_motd_images();
                 self.status = format!("Uploaded MOTD image {name}");
             }
-            Err(error) => self.status = format!("Error: {error}"),
+            Err(error) => self.report_error("cannot upload MOTD image", error),
         }
     }
 
@@ -924,7 +1026,7 @@ impl ServerBoxApp {
                 self.refresh_motd_images();
                 self.status = format!("Deleted MOTD image {name}");
             }
-            Err(error) => self.status = format!("Error: {error}"),
+            Err(error) => self.report_error("cannot delete MOTD image", error),
         }
     }
 
@@ -966,7 +1068,10 @@ impl ServerBoxApp {
                 self.refresh_campaigns();
                 self.status = format!("Game found: {}", path.display());
             }
-            None => self.status = "L4D2 game folder was not found automatically".to_string(),
+            None => {
+                self.game_path_warning = true;
+                self.status = "Game folder not found — please specify the path to Left 4 Dead 2 in the Addons tab (Auto-detect did not find it)".to_string();
+            }
         }
     }
 
@@ -1847,14 +1952,26 @@ impl ServerBoxApp {
                 ui.label("Local game folder");
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 100.0).max(120.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.local_game_path).desired_width(width),
-                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.local_game_path)
+                                .desired_width(width),
+                        )
+                        .changed()
+                    {
+                        self.game_path_warning = !self.game_path_is_valid();
+                    }
                     ui.add_space(6.0);
                     if ui.button("Auto-detect").clicked() {
                         self.detect_game();
                     }
                 });
+                if !self.game_path_is_valid() {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 110, 110),
+                        "Game folder not found — specify the path to Left 4 Dead 2 (or Auto-detect). Only the game folder is needed; Steam and Docker paths are detected automatically.",
+                    );
+                }
             });
             columns[1].group(|ui| {
                 ui.label("Drop .vpk here to install on this server");
@@ -2325,11 +2442,20 @@ impl ServerBoxApp {
         ui.horizontal(|ui| {
             ui.label("Repository:");
             external_link(
+                self,
                 ui,
                 "NexPG/L4D2-ServerBox on GitHub",
                 serverbox_core::REPOSITORY,
             );
         });
+        ui.add_space(10.0);
+        ui.heading("How the server is installed");
+        ui.label(
+            "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with anonymous login. No Steam account or login is required. The files are stored inside the container and are not redistributed with this utility.",
+        );
+        ui.label(
+            "You only need to point the Addons tab at your installed Left 4 Dead 2 folder if you want to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be installed and running.",
+        );
         ui.add_space(10.0);
         ui.label("Copyright (C) 2026 NexPG");
         ui.label(
@@ -2606,7 +2732,7 @@ fn help(ui: &mut egui::Ui, text: &str) {
 
 /// Clickable link that really opens the default browser on Windows.
 /// `egui::hyperlink_to` alone is not wired up in this minimal eframe build.
-fn external_link(ui: &mut egui::Ui, label: &str, url: &str) {
+fn external_link(app: &mut ServerBoxApp, ui: &mut egui::Ui, label: &str, url: &str) {
     let response = ui.add(
         egui::Label::new(
             egui::RichText::new(label)
@@ -2615,10 +2741,12 @@ fn external_link(ui: &mut egui::Ui, label: &str, url: &str) {
         )
         .sense(egui::Sense::click()),
     );
-    if response.clicked() {
-        let _ = std::process::Command::new("cmd")
+    if response.clicked()
+        && let Err(error) = std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
-            .spawn();
+            .spawn()
+    {
+        app.report_error("cannot open browser", error);
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -2731,6 +2859,24 @@ impl eframe::App for ServerBoxApp {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_close = true;
         }
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text = if self.game_path_warning && !self.status.contains("Game folder") {
+                    "Game folder not found — specify the path to Left 4 Dead 2 in Addons"
+                        .to_string()
+                } else {
+                    self.status.clone()
+                };
+                let color = if text.starts_with("Error") || text.contains("Game folder not found") {
+                    egui::Color32::from_rgb(255, 110, 110)
+                } else if text.contains("not found") || text.contains("OFFLINE") {
+                    egui::Color32::from_rgb(255, 190, 90)
+                } else {
+                    egui::Color32::GRAY
+                };
+                ui.colored_label(color, text);
+            });
+        });
         egui::Panel::left("tabs")
             .resizable(false)
             .default_size(180.0)

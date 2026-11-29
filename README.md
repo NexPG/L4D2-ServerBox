@@ -16,6 +16,26 @@ Docker**, with a Rust GUI and a CLI that share the same `serverbox-core` logic.
 - Context help: translucent blue `?` markers with detailed explanations on
   hover, and logically enabled/disabled action buttons.
 
+## Where the server files come from
+
+The `left4devops/l4d2` Docker image runs SteamCMD on first start with
+`login anonymous` and `app_update 222860` — the free Left 4 Dead 2 dedicated
+server package from Valve's Steam servers. **No Steam account or login is
+required.** No game files are bundled with this utility. The download happens
+inside the container.
+
+## What you need to configure
+
+- **Docker Desktop** must be installed and running; the utility connects to the
+  local Docker Engine automatically. You do not enter a Docker path.
+- **Only the local game folder** is needed if you want to copy addons from your
+  game to the server. Auto-detect uses the Steam registry/library folders; if
+  it fails, the utility says so clearly and you can pick the path manually in
+  Addons. You do not enter a Steam path.
+- Any failure (Docker unavailable, game folder missing, unreadable configs,
+  image upload/delete errors, addon title lookup errors) is reported in the
+  status bar and written into the RCON console history.
+
 ## Quick start
 
 ```powershell

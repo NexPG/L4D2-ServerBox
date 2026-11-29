@@ -14,6 +14,9 @@ struct Cli {
     /// Server profile id (default: default)
     #[arg(long, global = true, default_value = "default")]
     profile: String,
+    /// Path to the installed Left 4 Dead 2 folder (for addon sync).
+    #[arg(long, global = true)]
+    game_path: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -171,10 +174,28 @@ async fn main() -> Result<()> {
     let paths = AppPaths::discover()?;
     let config = paths.load_config()?;
     let mut profile = paths.load_profile(&cli.profile)?;
-    let game_root = config.local_game_path.as_deref();
+    let game_root_owned = cli
+        .game_path
+        .clone()
+        .or_else(|| config.local_game_path.clone());
+    if let Some(root) = &game_root_owned
+        && !root.is_dir()
+    {
+        return Err(Error::InvalidInput(format!(
+            "Game folder not found: {}. Specify --game-path or set it in the GUI Addons tab.",
+            root.display()
+        )));
+    }
+    let game_root = game_root_owned.as_deref();
     config::ensure_default_cfg(&paths, &profile)?;
     config::ensure_default_motd(&paths, &profile)?;
-    profile = config::apply_cfg_to_profile(&paths, &profile).unwrap_or(profile);
+    if let Ok(from_cfg) = config::apply_cfg_to_profile(&paths, &profile) {
+        profile = from_cfg;
+    } else {
+        eprintln!(
+            "Warning: could not read server.cfg; using saved profile values instead. Edit the file in the Config tab to see the error."
+        );
+    }
 
     match cli.command {
         Commands::Doctor => {
@@ -271,7 +292,9 @@ async fn main() -> Result<()> {
         }
         Commands::DetectGame => match addons::detect_game_path() {
             Some(path) => println!("{}", path.display()),
-            None => println!("L4D2 game folder not found"),
+            None => println!(
+                "Game folder not found — please specify the path to Left 4 Dead 2 (--game-path or the Addons tab in the GUI)"
+            ),
         },
         Commands::Maps => {
             for map in catalog::available_maps(game_root) {

@@ -10,7 +10,12 @@ Build and run:
 cargo run -p serverbox-cli -- --help
 ```
 
-Every command accepts the global option `--profile <id>` (default: `default`).
+Every command accepts the global options `--profile <id>` (default: `default`)
+and `--game-path <folder>` (path to the installed Left 4 Dead 2 folder, for
+addon/map commands). If the game path is wrong or missing, the CLI reports it
+instead of silently returning empty data. Steam and Docker paths never need to
+be configured: Docker is reached through the local engine endpoint and Steam
+is only used inside the container with an anonymous SteamCMD login.
 
 ## Docker lifecycle
 
