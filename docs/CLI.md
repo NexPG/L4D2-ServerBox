@@ -43,7 +43,8 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `apply-resources` | Apply current limits to a running container |
 | `profile` | Print the selected profile as TOML |
 
-Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**.
+Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**
+(disk slider 10–80 GB).
 `srcds` is a 32-bit process with a practical ceiling around 4096 MB RSS; the
 extra 512 MB covers page cache/kernel accounting inside the container. Docker
 daemon and host Linux run outside the container limit and are not counted.

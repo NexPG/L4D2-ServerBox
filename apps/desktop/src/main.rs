@@ -62,6 +62,7 @@ struct ServerBoxApp {
     status: String,
     docker_ok: bool,
     zoom_applied: bool,
+    last_title: String,
     repaint: Option<egui::Context>,
     texture_budget: usize,
     last_docker_check: Instant,
@@ -113,10 +114,16 @@ struct ServerBoxApp {
 
     new_hostname: String,
 
+    saved_profile: ServerProfile,
     config_files: Vec<String>,
     config_selected: String,
     config_text: String,
+    saved_config_text: String,
     motd_text: String,
+    saved_motd_text: String,
+    image_url_popup: bool,
+    image_url_edit: String,
+    pending_action: Option<String>,
 
     console_input: String,
     console_history: Vec<String>,
@@ -152,6 +159,7 @@ impl ServerBoxApp {
         }
         config::ensure_default_cfg(&paths, &profile)?;
         config::ensure_default_motd(&paths, &profile)?;
+        let profile = config::apply_cfg_to_profile(&paths, &profile).unwrap_or(profile);
 
         let campaigns = catalog::campaigns();
         let campaign_id = catalog::campaign_for_map(&profile.map);
@@ -187,7 +195,7 @@ impl ServerBoxApp {
                 .unwrap_or_else(|| "C:/Program Files (x86)/Steam".to_string()),
             config,
             profiles,
-            profile,
+            profile: profile.clone(),
             tab: Tab::Dashboard,
             tx,
             rx,
@@ -201,6 +209,7 @@ impl ServerBoxApp {
             arx,
             status: String::new(),
             zoom_applied: false,
+            last_title: String::new(),
             repaint: None,
             texture_budget: 6,
             last_docker_check: Instant::now() - Duration::from_secs(10),
@@ -237,10 +246,16 @@ impl ServerBoxApp {
             syncing: false,
             addons_restart_notice: false,
             new_hostname: String::new(),
+            saved_profile: profile.clone(),
             config_files: Vec::new(),
             config_selected: String::new(),
             config_text: String::new(),
+            saved_config_text: String::new(),
             motd_text: String::new(),
+            saved_motd_text: String::new(),
+            image_url_popup: false,
+            image_url_edit: String::new(),
+            pending_action: None,
             console_input: String::new(),
             console_history: Vec::new(),
             history_index: 0,
@@ -258,6 +273,7 @@ impl ServerBoxApp {
         app.check_docker();
         app.refresh_server_addons();
         app.refresh_local_addons();
+        app.refresh_campaigns();
         app.refresh_config_files();
         Ok(app)
     }
@@ -350,7 +366,11 @@ impl ServerBoxApp {
         });
     }
 
-    fn docker_action(&self, label: &'static str, action: &'static str) {
+    fn docker_action(&mut self, label: &'static str, action: &'static str) {
+        self.pending_action = Some(action.to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
         let Ok(docker) = DockerClient::connect() else {
             let _ = self
                 .tx
@@ -474,7 +494,9 @@ impl ServerBoxApp {
             return;
         };
         let _ = config::ensure_default_cfg(&self.paths, &profile);
-        self.profile = profile;
+        let profile = config::apply_cfg_to_profile(&self.paths, &profile).unwrap_or(profile);
+        self.profile = profile.clone();
+        self.saved_profile = profile;
         self.port_edit = self.profile.port.to_string();
         let campaign_id = catalog::campaign_for_map(&self.profile.map);
         self.campaign_index = self
@@ -491,6 +513,7 @@ impl ServerBoxApp {
         self.cpu_history.clear();
         self.refresh_config_files();
         self.refresh_server_addons();
+        self.refresh_campaigns();
         self.last_snapshot = Instant::now() - Duration::from_secs(5);
         self.status = format!("Switched to {}", self.profile.hostname);
     }
@@ -567,10 +590,12 @@ impl ServerBoxApp {
             .paths
             .save_profile(&self.profile)
             .and_then(|_| self.paths.save_config(&self.config))
-            .and_then(|_| {
-                config::sync_cfg_rcon(&self.paths, &self.profile.id, &self.profile.rcon_password)
-            }) {
-            Ok(()) => self.status = "Settings saved (recreate the server to apply)".to_string(),
+            .and_then(|_| config::sync_cfg_from_profile(&self.paths, &self.profile))
+        {
+            Ok(()) => {
+                self.saved_profile = self.profile.clone();
+                self.status = "Settings saved (recreate the server to apply)".to_string();
+            }
             Err(error) => self.status = format!("Error: {error}"),
         }
     }
@@ -578,6 +603,14 @@ impl ServerBoxApp {
     fn drain_messages(&mut self) {
         let mut refresh = false;
         while let Ok(message) = self.rx.try_recv() {
+            if let Some((label, _)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
+                && self.pending_action.as_deref() == Some(label)
+            {
+                self.pending_action = None;
+                if matches!(label, "start" | "restart" | "create") {
+                    self.refresh_campaigns();
+                }
+            }
             self.status = message.clone();
             if message.starts_with("[sync]") || message.starts_with("[install]") {
                 refresh = true;
@@ -657,7 +690,12 @@ impl ServerBoxApp {
             match message {
                 Some(titles) => {
                     for (id, title) in titles {
-                        self.addon_titles.insert(id.to_string(), title);
+                        if !title.trim().is_empty() {
+                            self.addon_titles.insert(id.to_string(), title);
+                        }
+                    }
+                    if let Some(ctx) = &self.repaint {
+                        ctx.request_repaint();
                     }
                 }
                 None => self.titles_loading = false,
@@ -714,6 +752,41 @@ impl ServerBoxApp {
                 ctx.request_repaint();
             }
         });
+    }
+
+    fn refresh_campaigns(&mut self) {
+        let selected_map = self.profile.map.clone();
+        // Only addons installed on the server provide maps to the list.
+        let addon_dirs = vec![self.paths.addons_dir(&self.profile.id)];
+        self.campaigns = catalog::campaigns_for_mode(
+            catalog::campaigns_from_addons(&addon_dirs, None),
+            &self.profile.game_mode,
+        );
+        let available = self
+            .campaigns
+            .iter()
+            .flat_map(|campaign| campaign.chapters.iter())
+            .any(|chapter| chapter.map == selected_map);
+        if !available
+            && let Some(first) = self
+                .campaigns
+                .first()
+                .and_then(|campaign| campaign.chapters.first())
+        {
+            self.profile.map = first.map.clone();
+        }
+        let map = self.profile.map.clone();
+        let campaign_id = catalog::campaign_for_map(&map);
+        self.campaign_index = self
+            .campaigns
+            .iter()
+            .position(|campaign| campaign.id == campaign_id)
+            .unwrap_or(0);
+        self.chapter_index = self
+            .campaigns
+            .get(self.campaign_index)
+            .and_then(|campaign| campaign.chapters.iter().position(|c| c.map == map))
+            .unwrap_or(0);
     }
 
     fn refresh_local_addons(&mut self) {
@@ -801,12 +874,15 @@ impl ServerBoxApp {
         }
         self.motd_text = config::read_text(&self.paths.cfg_dir(&self.profile.id).join("motd.txt"))
             .unwrap_or_default();
+        self.saved_config_text = self.config_text.clone();
+        self.saved_motd_text = self.motd_text.clone();
     }
 
     fn save_motd(&mut self) {
         let path = self.paths.cfg_dir(&self.profile.id).join("motd.txt");
         match config::write_text(&path, &self.motd_text) {
             Ok(()) => {
+                self.saved_motd_text = self.motd_text.clone();
                 self.mark_saved("motd");
                 self.status = "MOTD saved".to_string();
             }
@@ -824,7 +900,10 @@ impl ServerBoxApp {
             .cfg_dir(&self.profile.id)
             .join(&self.config_selected);
         match config::write_text(&path, &self.config_text) {
-            Ok(()) => self.status = format!("Saved {}", path.display()),
+            Ok(()) => {
+                self.saved_config_text = self.config_text.clone();
+                self.status = format!("Saved {}", path.display());
+            }
             Err(error) => self.status = format!("Error: {error}"),
         }
     }
@@ -834,10 +913,52 @@ impl ServerBoxApp {
             Some(path) => {
                 self.local_game_path = path.to_string_lossy().to_string();
                 self.refresh_local_addons();
+                self.refresh_campaigns();
                 self.status = format!("Game found: {}", path.display());
             }
             None => self.status = "L4D2 game folder was not found automatically".to_string(),
         }
+    }
+
+    /// Recompute dirty flags from the current values against the last saved
+    /// state, so reverting an edit disables Save again.
+    fn refresh_dirty(&mut self) {
+        let (p, s) = (&self.profile, &self.saved_profile);
+        let players = self.players_edit.trim().parse::<u8>().unwrap_or(0);
+        set_dirty(
+            &mut self.dirty,
+            "quick",
+            p.hostname != s.hostname
+                || p.map != s.map
+                || p.game_mode != s.game_mode
+                || p.difficulty != s.difficulty
+                || players != s.max_players,
+        );
+        set_dirty(
+            &mut self.dirty,
+            "servers",
+            p.container_name != s.container_name
+                || p.rcon_password != s.rcon_password
+                || p.steam_token != s.steam_token
+                || p.steam_group != s.steam_group
+                || p.port != s.port,
+        );
+        set_dirty(
+            &mut self.dirty,
+            "resources",
+            p.memory_mb != s.memory_mb || p.cpu_cores != s.cpu_cores || p.disk_gb != s.disk_gb,
+        );
+        set_dirty(&mut self.dirty, "args", p.extra_args != s.extra_args);
+        set_dirty(
+            &mut self.dirty,
+            "config",
+            self.config_text != self.saved_config_text,
+        );
+        set_dirty(
+            &mut self.dirty,
+            "motd",
+            self.motd_text != self.saved_motd_text,
+        );
     }
 
     fn mark_saved(&mut self, key: &str) {
@@ -955,6 +1076,15 @@ impl ServerBoxApp {
                 .join("assets/maps")
                 .join(format!("{map}.png")),
         );
+        let server_addons = self.paths.addons_dir(&self.profile.id);
+        for extension in ["png", "jpg", "jpeg"] {
+            candidates.push(server_addons.join(format!("{map}.{extension}")));
+            candidates.push(
+                server_addons
+                    .join("maps")
+                    .join(format!("{map}.{extension}")),
+            );
+        }
         candidates.push(
             self.paths
                 .data_dir()
@@ -1101,6 +1231,7 @@ impl ServerBoxApp {
                             .selectable_value(&mut self.profile.game_mode, mode.clone(), mode)
                             .changed()
                         {
+                            self.refresh_campaigns();
                             self.dirty.insert("quick".to_string());
                         }
                     }
@@ -1184,20 +1315,12 @@ impl ServerBoxApp {
                 ui.label("Server");
                 if !self.docker_ok {
                     ui.colored_label(egui::Color32::GRAY, "UNKNOWN — start Docker to check");
-                } else if self.snapshot.created {
-                    if self.snapshot.state == "running" {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(80, 220, 120),
-                            "CREATED · RUNNING",
-                        );
-                    } else {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 190, 90),
-                            "CREATED · STOPPED",
-                        );
-                    }
-                } else {
+                } else if !self.snapshot.created {
                     ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
+                } else if self.snapshot.state == "running" {
+                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "RUNNING");
+                } else {
+                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), "STOPPED");
                 }
             });
             ui.add_space(6.0);
@@ -1328,7 +1451,20 @@ impl ServerBoxApp {
         egui::Frame::group(ui.style())
             .inner_margin(14.0)
             .show(ui, |ui| {
-                ui.label("Server lifecycle");
+                ui.horizontal(|ui| {
+                    ui.label("Server lifecycle");
+                    if let Some(action) = &self.pending_action {
+                        let text = match action.as_str() {
+                            "stop" => "Stopping...",
+                            "start" => "Starting...",
+                            "restart" => "Restarting...",
+                            "remove" => "Removing...",
+                            "create" => "Creating...",
+                            _ => "Working...",
+                        };
+                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
+                    }
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if !self.docker_ok {
@@ -1431,42 +1567,50 @@ impl ServerBoxApp {
                 ui.text_edit_singleline(&mut self.image);
                 ui.add_space(10.0);
                 ui.label("Container resources");
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
-                            .step_by(512.0)
-                            .text("RAM (MB)"),
-                    )
-                    .changed()
-                {
-                    self.dirty.insert("resources".to_string());
-                }
-                ui.label(
-                    egui::RichText::new(
-                        "4096 MB is the practical 32-bit srcds limit; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
-                    )
-                    .small(),
-                );
-                if ui
-                    .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"))
-                    .changed()
-                {
-                    self.dirty.insert("resources".to_string());
-                }
-                ui.label(
-                    egui::RichText::new(
-                        "CPU guide: 30 tick without addons — 1 core is enough; 30 tick with many addons — 2 cores. 100 tick costs ~3x more but still runs mainly on one thread, so a high clock matters more than core count. More cores only help several servers.",
-                    )
-                    .small(),
-                );
-                if ui
-                    .add(
-                        egui::Slider::new(&mut self.profile.disk_gb, 30..=100).text("Disk (GB)"),
-                    )
-                    .changed()
-                {
-                    self.dirty.insert("resources".to_string());
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
+                                .step_by(512.0)
+                                .text("RAM (MB)"),
+                        )
+                        .changed()
+                    {
+                        self.dirty.insert("resources".to_string());
+                    }
+                    help(
+                        ui,
+                        "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"))
+                        .changed()
+                    {
+                        self.dirty.insert("resources".to_string());
+                    }
+                    help(
+                        ui,
+                        "30 tick without addons: 1 core is enough. 30 tick with many addons: 2 cores. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count. More cores only help several servers.",
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
+                                .step_by(5.0)
+                                .text("Disk (GB)"),
+                        )
+                        .changed()
+                    {
+                        self.dirty.insert("resources".to_string());
+                    }
+                    help(
+                        ui,
+                        "Disk space for the Docker writable layer. 30 GB is the default; game files are re-downloaded at startup.",
+                    );
+                });
                 let apply = ui.add_enabled(
                     self.snapshot.created && self.dirty.contains("resources"),
                     egui::Button::new("Apply limits now"),
@@ -1482,14 +1626,24 @@ impl ServerBoxApp {
                 }
                 self.saved_check(ui, "resources");
                 ui.add_space(8.0);
-                ui.label("RCON password");
-                ui.add(egui::TextEdit::singleline(&mut self.profile.rcon_password).password(true));
+                ui.horizontal(|ui| {
+                    ui.label("RCON password");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.rcon_password)
+                            .password(true)
+                            .desired_width(260.0),
+                    );
+                    help(
+                        ui,
+                        "Password for the RCON console (remote server administration). Use a strong one if the server is online; friends do not need it to join.",
+                    );
+                });
                 ui.add_space(10.0);
                 ui.separator();
                 ui.heading("Internet access");
                 ui.label(
                     egui::RichText::new(
-                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Recreate the container after changing these settings.",
+                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. A Steam token is optional for L4D2; sv_steamgroup alone links the server to a group. Recreate the container after changing these settings.",
                     )
                     .small(),
                 );
@@ -1503,7 +1657,7 @@ impl ServerBoxApp {
                     );
                     help(
                         ui,
-                        "Free Game Server Login Token for App ID 550 from Steam. Required for the server browser, Steam group and internet visibility. Leave empty for LAN-only play.",
+                        "Optional for L4D2: a free Game Server Login Token for App ID 550. Gives the server a persistent Steam identity. Direct IP joins and sv_steamgroup work without it. Leave empty if you do not need it.",
                     );
                 });
                 external_link(
@@ -1739,24 +1893,26 @@ impl ServerBoxApp {
                     },
                 );
             columns[0].add_space(8.0);
-            let copy = columns[0].add_enabled(
-                !selected_game_vec.is_empty(),
-                egui::Button::new("Copy selected to server"),
-            );
-            if copy.clicked() {
-                match addons::copy_selected_to_server(
-                    &game_root_for_actions,
-                    &server_dir_for_actions,
-                    &selected_game_vec,
-                ) {
-                    Ok(count) => {
-                        self.status = format!("Copied {count} addons");
-                        self.addons_restart_notice = true;
+            columns[0].horizontal(|ui| {
+                let copy = ui.add_enabled(
+                    !selected_game_vec.is_empty(),
+                    egui::Button::new("Copy selected to server"),
+                );
+                if copy.clicked() {
+                    match addons::copy_selected_to_server(
+                        &game_root_for_actions,
+                        &server_dir_for_actions,
+                        &selected_game_vec,
+                    ) {
+                        Ok(count) => {
+                            self.status = format!("Copied {count} addons");
+                            self.addons_restart_notice = true;
+                        }
+                        Err(error) => self.status = format!("Error: {error}"),
                     }
-                    Err(error) => self.status = format!("Error: {error}"),
+                    self.refresh_server_addons();
                 }
-                self.refresh_server_addons();
-            }
+            });
 
             columns[1].heading("On the server");
             columns[1].horizontal(|ui| {
@@ -1807,43 +1963,48 @@ impl ServerBoxApp {
                     },
                 );
             columns[1].add_space(8.0);
-            let delete = columns[1].add_enabled(
-                !selected_server_vec.is_empty(),
-                egui::Button::new("Delete selected from server"),
-            );
-            if delete.clicked() {
-                match addons::remove_addons(&server_dir_for_actions, &selected_server_vec, false) {
-                    Ok(count) => {
-                        self.status = format!("Deleted {count} addons");
-                        if count > 0 {
-                            self.addons_restart_notice = true;
-                        }
-                    }
-                    Err(error) => self.status = format!("Error: {error}"),
-                }
-                self.selected_server.clear();
-                self.refresh_server_addons();
-            }
-
-            columns[1].add_space(8.0);
             let server_all = self.paths.addons_dir(&self.profile.id);
-            let delete_all = columns[1].add_enabled(
-                !self.server_addons.is_empty(),
-                egui::Button::new("Delete all from server"),
-            );
-            if delete_all.clicked() {
-                match addons::remove_addons(&server_all, &[], true) {
-                    Ok(count) => {
-                        self.status = format!("Deleted {count} addons");
-                        if count > 0 {
-                            self.addons_restart_notice = true;
+            columns[1].horizontal(|ui| {
+                let delete = ui.add_enabled(
+                    !selected_server_vec.is_empty(),
+                    egui::Button::new("Delete selected from server"),
+                );
+                if delete.clicked() {
+                    match addons::remove_addons(
+                        &server_dir_for_actions,
+                        &selected_server_vec,
+                        false,
+                    ) {
+                        Ok(count) => {
+                            self.status = format!("Deleted {count} addons");
+                            if count > 0 {
+                                self.addons_restart_notice = true;
+                            }
                         }
+                        Err(error) => self.status = format!("Error: {error}"),
                     }
-                    Err(error) => self.status = format!("Error: {error}"),
+                    self.selected_server.clear();
+                    self.refresh_server_addons();
                 }
-                self.selected_server.clear();
-                self.refresh_server_addons();
-            }
+                ui.add_space(8.0);
+                let delete_all = ui.add_enabled(
+                    !self.server_addons.is_empty(),
+                    egui::Button::new("Delete all from server"),
+                );
+                if delete_all.clicked() {
+                    match addons::remove_addons(&server_all, &[], true) {
+                        Ok(count) => {
+                            self.status = format!("Deleted {count} addons");
+                            if count > 0 {
+                                self.addons_restart_notice = true;
+                            }
+                        }
+                        Err(error) => self.status = format!("Error: {error}"),
+                    }
+                    self.selected_server.clear();
+                    self.refresh_server_addons();
+                }
+            });
         });
 
         if self.addons_restart_notice {
@@ -1997,6 +2158,42 @@ impl ServerBoxApp {
         ui.add_space(8.0);
         ui.columns(2, |columns| {
             columns[0].heading("Editor");
+            columns[0].horizontal(|ui| {
+                if ui.button("Insert image URL").clicked() {
+                    self.image_url_popup = true;
+                }
+                ui.add_space(8.0);
+                ui.colored_label(
+                    egui::Color32::GRAY,
+                    "Images need a public http(s) URL — local files do not work in L4D2.",
+                );
+            });
+            if self.image_url_popup {
+                egui::Window::new("Insert image URL")
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(columns[0].ctx(), |ui| {
+                        ui.label("Direct URL to the image:");
+                        ui.text_edit_singleline(&mut self.image_url_edit);
+                        ui.horizontal(|ui| {
+                            if ui.button("Insert").clicked() {
+                                let url = self.image_url_edit.trim();
+                                if !url.is_empty() {
+                                    self.motd_text.push_str(&format!(
+                                        "\n<img src=\"{url}\" style=\"width:100%;height:100%;\">\n"
+                                    ));
+                                    self.dirty.insert("motd".to_string());
+                                }
+                                self.image_url_edit.clear();
+                                self.image_url_popup = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.image_url_popup = false;
+                            }
+                        });
+                    });
+            }
+            columns[0].add_space(6.0);
             if columns[0]
                 .add(
                     egui::TextEdit::multiline(&mut self.motd_text)
@@ -2016,23 +2213,25 @@ impl ServerBoxApp {
             }
             self.saved_check(&mut columns[0], "motd");
 
-            columns[1].heading("Preview");
-            egui::Frame::group(columns[1].style())
-                .fill(egui::Color32::from_rgb(24, 28, 32))
-                .inner_margin(14.0)
-                .show(&mut columns[1], |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .max_height(360.0)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            render_motd_html(ui, &self.motd_text);
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.colored_label(egui::Color32::GRAY, "Shown on connect");
-                        });
-                });
+            columns[1].heading("Preview (fixed 760 px, similar to in-game 2:1 panel)");
+            columns[1].horizontal(|ui| {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(24, 28, 32))
+                    .inner_margin(14.0)
+                    .show(ui, |ui| {
+                        ui.set_width(760.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(380.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                render_motd_html(ui, &self.motd_text);
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.colored_label(egui::Color32::GRAY, "Shown on connect");
+                            });
+                    });
+            });
         });
     }
 
@@ -2264,11 +2463,24 @@ fn render_motd_html(ui: &mut egui::Ui, html: &str) {
                     motd_attr(&raw, "color").and_then(|c| motd_color(&c))
                 }
             }
+            "img" if !closing => {
+                if let Some(src) = motd_attr(&raw, "src") {
+                    ui.label(egui::RichText::new(format!("[image] {src}")).small());
+                }
+            }
             _ => {}
         }
         index += 1;
     }
     motd_flush(ui, &text, bold, italic, size, color, &link);
+}
+
+fn set_dirty(dirty: &mut HashSet<String>, key: &str, value: bool) {
+    if value {
+        dirty.insert(key.to_string());
+    } else {
+        dirty.remove(key);
+    }
 }
 
 fn help(ui: &mut egui::Ui, text: &str) {
@@ -2356,6 +2568,7 @@ impl eframe::App for ServerBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.repaint = Some(ui.ctx().clone());
         self.texture_budget = 6;
+        self.refresh_dirty();
         if !self.zoom_applied {
             for theme in [egui::Theme::Dark, egui::Theme::Light] {
                 ui.ctx().style_mut_of(theme, |style| {
@@ -2367,11 +2580,14 @@ impl eframe::App for ServerBoxApp {
             ui.ctx().set_zoom_factor(1.25);
             self.zoom_applied = true;
         }
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "L4D2 ServerBox — {}",
-                self.profile.hostname
-            )));
+        if self.last_title != self.profile.hostname {
+            self.last_title = self.profile.hostname.clone();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                    "L4D2 ServerBox — {}",
+                    self.profile.hostname
+                )));
+        }
         self.drain_messages();
         if self.last_docker_check.elapsed() > Duration::from_secs(15) {
             self.last_docker_check = Instant::now();

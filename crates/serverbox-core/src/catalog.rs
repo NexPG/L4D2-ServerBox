@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::fs;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use crate::error::Result;
 
@@ -222,6 +223,116 @@ pub fn local_maps(game_root: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Official campaigns plus custom campaigns from loose maps in the local game.
+pub fn campaigns_from_game(game_root: Option<&Path>) -> Vec<Campaign> {
+    let mut result = campaigns();
+    if let Some(root) = game_root
+        && let Ok(custom) = local_maps(root)
+    {
+        for map in custom {
+            if official_maps().contains(&map.as_str()) {
+                continue;
+            }
+            let id = campaign_id(&map).to_string();
+            if !result.iter().any(|campaign| campaign.id == id) {
+                let title = id
+                    .trim_start_matches('c')
+                    .split('_')
+                    .map(|word| {
+                        let mut chars = word.chars();
+                        chars
+                            .next()
+                            .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                            .unwrap_or_default()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                result.push(Campaign {
+                    id: id.clone(),
+                    title: if title.is_empty() { map.clone() } else { title },
+                    chapters: Vec::new(),
+                });
+            }
+            if let Some(campaign) = result.iter_mut().find(|campaign| campaign.id == id)
+                && !campaign.chapters.iter().any(|chapter| chapter.map == map)
+            {
+                campaign.chapters.push(Chapter {
+                    map: map.clone(),
+                    label: chapter_label(&map),
+                });
+            }
+        }
+    }
+    result
+}
+
+fn mode_map_ids(mode: &str) -> Option<&'static [&'static str]> {
+    match mode.to_ascii_lowercase().as_str() {
+        "survival" => Some(&[
+            "c1m4_atrium",
+            "c2m5_concert",
+            "c3m4_plantation",
+            "c4m5_milltown_escape",
+            "c5m5_bridge",
+            "c6m3_port",
+            "c7m3_port",
+            "c8m5_rooftops",
+            "c9m2_lots",
+            "c10m5_houseboat",
+            "c11m5_runway",
+            "c12m5_cornfield",
+            "c13m4_cutthroatcreek",
+        ]),
+        "scavenge" => Some(&[
+            "c1m1_alleys",
+            "c1m2_lots",
+            "c2m1_highway",
+            "c2m2_fairgrounds",
+            "c3m1_plankcountry",
+            "c3m2_swamp",
+            "c4m1_milltown_a",
+            "c4m2_sugarmill_a",
+            "c5m1_waterfront",
+            "c5m2_park",
+            "c6m1_riverbank",
+            "c6m2_abandoned",
+            "c7m1_docks",
+            "c7m2_siamese_facility",
+            "c8m1_apartment",
+            "c8m2_subway",
+        ]),
+        _ => None,
+    }
+}
+
+/// Filter campaigns to maps that support the selected game mode. Coop,
+/// versus and realism use all campaign maps; survival and scavenge use their
+/// dedicated map pools (plus any custom map whose name mentions the mode).
+pub fn campaigns_for_mode(campaigns: Vec<Campaign>, mode: &str) -> Vec<Campaign> {
+    let Some(allowed) = mode_map_ids(mode) else {
+        return campaigns;
+    };
+    let original = campaigns.clone();
+    let mut result: Vec<Campaign> = campaigns
+        .into_iter()
+        .filter_map(|mut campaign| {
+            campaign.chapters.retain(|chapter| {
+                allowed.contains(&chapter.map.as_str()) || chapter.map.contains(mode)
+            });
+            if campaign.chapters.is_empty() {
+                None
+            } else {
+                Some(campaign)
+            }
+        })
+        .collect();
+    if result.is_empty() {
+        return original;
+    }
+    result.sort_by_key(|campaign| campaign.id.clone());
+    result
+}
+
 /// Official maps plus custom maps from the local game, de-duplicated.
 pub fn available_maps(game_root: Option<&Path>) -> Vec<String> {
     let mut maps: Vec<String> = official_maps()
@@ -238,4 +349,180 @@ pub fn available_maps(game_root: Option<&Path>) -> Vec<String> {
         }
     }
     maps
+}
+
+fn read_cstring(data: &[u8], offset: &mut usize) -> Option<String> {
+    let end = data[*offset..].iter().position(|byte| *byte == 0)? + *offset;
+    let value = String::from_utf8_lossy(&data[*offset..end]).to_string();
+    *offset = end + 1;
+    Some(value)
+}
+
+fn maps_in_vpk(path: &Path) -> Vec<String> {
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(size) = file.metadata().map(|meta| meta.len()) else {
+        return Vec::new();
+    };
+    if size < 16 {
+        return Vec::new();
+    }
+    let mut header = [0u8; 12];
+    if file.read_exact(&mut header).is_err() {
+        return Vec::new();
+    }
+    let signature = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let directory_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as u64;
+    // Only v1 (single-file VPK) has a self-contained directory at the end.
+    if signature != 0x55aa1234 || version != 1 || directory_size == 0 || directory_size >= size {
+        return Vec::new();
+    }
+    let start = size - directory_size;
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut data = Vec::with_capacity(directory_size as usize);
+    if file.take(directory_size).read_to_end(&mut data).is_err() {
+        return Vec::new();
+    }
+    let mut offset = 0;
+    let mut maps = Vec::new();
+    while offset + 14 <= data.len() {
+        let Some(extension) = read_cstring(&data, &mut offset) else {
+            break;
+        };
+        let Some(folder) = read_cstring(&data, &mut offset) else {
+            break;
+        };
+        let Some(name) = read_cstring(&data, &mut offset) else {
+            break;
+        };
+        if offset + 14 > data.len() {
+            break;
+        }
+        offset += 14; // crc, file size, file offset, package index
+        if extension.eq_ignore_ascii_case("bsp")
+            && folder.eq_ignore_ascii_case("maps")
+            && !name.is_empty()
+        {
+            maps.push(name);
+        }
+        if offset + 2 > data.len() {
+            break;
+        }
+        let terminator = u16::from_le_bytes([data[offset], data[offset + 1]]);
+        offset += 2;
+        if terminator == 0xffff {
+            break;
+        }
+    }
+    maps
+}
+
+fn vpk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if !dir.is_dir() {
+        return files;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return files;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vpk"))
+            && !path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with("_dir.vpk"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Official campaigns plus custom campaigns found in installed addon VPKs
+/// and loose maps in the local game.
+pub fn campaigns_from_addons(addon_dirs: &[PathBuf], game_root: Option<&Path>) -> Vec<Campaign> {
+    let mut result = campaigns();
+    let mut custom: Vec<String> = Vec::new();
+    for dir in addon_dirs {
+        for vpk in vpk_files(dir) {
+            custom.extend(maps_in_vpk(&vpk));
+        }
+    }
+    if let Some(root) = game_root
+        && let Ok(maps) = local_maps(root)
+    {
+        custom.extend(maps);
+    }
+    custom.sort();
+    custom.dedup();
+    for map in custom {
+        if official_maps().contains(&map.as_str()) {
+            continue;
+        }
+        let id = campaign_id(&map).to_string();
+        if !result.iter().any(|campaign| campaign.id == id) {
+            let title = id
+                .trim_start_matches('c')
+                .split('_')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    chars
+                        .next()
+                        .map(|c| c.to_uppercase().collect::<String>() + chars.as_str())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            result.push(Campaign {
+                id: id.clone(),
+                title: if title.is_empty() { map.clone() } else { title },
+                chapters: Vec::new(),
+            });
+        }
+        if let Some(campaign) = result.iter_mut().find(|campaign| campaign.id == id)
+            && !campaign.chapters.iter().any(|chapter| chapter.map == map)
+        {
+            campaign.chapters.push(Chapter {
+                map: map.clone(),
+                label: chapter_label(&map),
+            });
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn survival_filters_to_survival_maps() {
+        let filtered = campaigns_for_mode(campaigns(), "survival");
+        assert!(!filtered.is_empty());
+        let count: usize = filtered.iter().map(|c| c.chapters.len()).sum();
+        assert!(count < 70, "survival pool should be smaller than all maps");
+        assert!(
+            filtered
+                .iter()
+                .flat_map(|c| c.chapters.iter())
+                .any(|chapter| chapter.map == "c1m4_atrium")
+        );
+    }
+
+    #[test]
+    fn coop_keeps_all_campaigns() {
+        assert_eq!(
+            campaigns_for_mode(campaigns(), "coop").len(),
+            campaigns().len()
+        );
+    }
 }

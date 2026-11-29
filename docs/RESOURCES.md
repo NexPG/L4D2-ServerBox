@@ -26,9 +26,13 @@ instance.
   - **30 tick, vanilla:** about **1 core** is enough.
   - **30 tick with many addons:** about **2 cores** to keep headroom for I/O and
     workshop mounts.
-  - **100 tick:** costs roughly **3× the CPU of 30 tick**. With 200–400 addons
-    the simulation is still mainly one thread, so **2 cores with a strong
-    single-thread clock (~3 GHz or more)** matter more than core count.
+  - **100 tick:** costs roughly **3× the CPU of 30 tick** (>3× the stock 30 tick
+    work per Valve's 100-vs-66 tick note). With 200–400 addons the simulation is
+    still mainly one thread, so **2 cores with a strong single-thread clock
+    (~3 GHz or more)** matter more than core count. third core only helps
+    SourceTV/logging/plugin threads; 3–4 cores are for several servers.
+    **Caveat:** 400 addons is dominated by load-time/memory pressure, not a
+    fixed CPU cost — measure a full horde/Tank load on your hardware.
   - **3–4 cores** only help when running several servers on the same host.
 - Default and maximum in the GUI are therefore **2 cores**.
 - A2S/RCON and container resource accounting are best-effort; the UI labels
@@ -51,3 +55,10 @@ instance.
 - L4D2 competitive rework addon discussion: <https://github.com/SirPlease/L4D2-Competitive-Rework/issues/665>
 - Left4DevOps image issues: <https://github.com/Left4DevOps/l4d2-docker/issues/18>
 - Hidden `sv_hibernate_when_empty` cvar requires `sm_cvar`: <https://forums.alliedmods.net/archive/index.php/t-239158.html>
+- GSLT is game-specific: L4D2 is **not** in LinuxGSM's "games using GSLT" list,
+  and the l4d2-docker image links Steam groups with `sv_steamgroup` alone:
+  <https://docs.linuxgsm.com/steamcmd/gslt>, <https://github.com/Left4DevOps/l4d2-docker>
+- L4D2 MOTD has no single fixed width (it scales with client resolution, ~2:1
+  ratio) and needs **http(s) image URLs**, not local files:
+  <https://wiki.myarena.ru/index.php/MOTD_%D0%BE%D0%BA%D0%BD%D0%BE_(%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82%D1%81%D1%82%D0%B2%D0%B8%D0%B5_%D1%81%D0%B5%D1%80%D0%B2%D0%B5%D1%80%D0%B0)>,
+  <https://steamcommunity.com/app/550/discussions/3/2262439950680646949/>

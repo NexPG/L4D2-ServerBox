@@ -298,6 +298,101 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
     cfg
 }
 
+/// Read known cvars from `server.cfg` and override the matching profile fields.
+/// The text file is the source of truth for these settings.
+pub fn apply_cfg_to_profile(paths: &AppPaths, profile: &ServerProfile) -> Result<ServerProfile> {
+    let path = paths.cfg_dir(&profile.id).join("server.cfg");
+    if !path.exists() {
+        return Ok(profile.clone());
+    }
+    let text = read_text(&path)?;
+    let mut result = profile.clone();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let value = value.trim().trim_matches('"');
+        match key {
+            "hostname" => result.hostname = value.to_string(),
+            "rcon_password" => result.rcon_password = value.to_string(),
+            "sv_maxplayers" => {
+                if let Ok(players) = value.parse() {
+                    result.max_players = players;
+                }
+            }
+            "mp_gamemode" => result.game_mode = value.to_string(),
+            "z_difficulty" => result.difficulty = value.to_string(),
+            "sv_setsteamaccount" => result.steam_token = value.to_string(),
+            "sv_steamgroup" => result.steam_group = value.to_string(),
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+fn set_cfg_value(text: &str, key: &str, value: Option<&str>) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    lines.retain(|line| {
+        let trimmed = line.trim();
+        !(trimmed.starts_with(key) && trimmed[key.len()..].starts_with(char::is_whitespace))
+    });
+    if let Some(value) = value {
+        lines.push(format!("{key} {value}"));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Write the profile's settings that belong in `server.cfg`.
+pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
+    let path = paths.cfg_dir(&profile.id).join("server.cfg");
+    let text = if path.exists() {
+        read_text(&path)?
+    } else {
+        default_server_cfg(profile)
+    };
+    let mut text = text;
+    let hostname = format!("\"{}\"", profile.hostname.replace('"', "\\\""));
+    let password = format!("\"{}\"", profile.rcon_password.replace('"', "\\\""));
+    let mode = format!("\"{}\"", profile.game_mode.replace('"', "\\\""));
+    let difficulty = format!("\"{}\"", profile.difficulty.replace('"', "\\\""));
+    text = set_cfg_value(&text, "hostname", Some(&hostname));
+    text = set_cfg_value(&text, "rcon_password", Some(&password));
+    text = set_cfg_value(
+        &text,
+        "sv_maxplayers",
+        Some(&profile.max_players.to_string()),
+    );
+    text = set_cfg_value(&text, "mp_gamemode", Some(&mode));
+    text = set_cfg_value(&text, "z_difficulty", Some(&difficulty));
+    let token = profile.steam_token.trim();
+    let group = profile
+        .steam_group
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0);
+    let token_value = format!("\"{token}\"");
+    text = set_cfg_value(
+        &text,
+        "sv_setsteamaccount",
+        if token.is_empty() {
+            None
+        } else {
+            Some(&token_value)
+        },
+    );
+    text = set_cfg_value(
+        &text,
+        "sv_steamgroup",
+        group.map(|v| v.to_string()).as_deref(),
+    );
+    write_text(&path, &text)
+}
+
 /// Create `cfg/server.cfg` on first run if it does not exist yet.
 pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
     let dir = paths.cfg_dir(&profile.id);
@@ -420,6 +515,29 @@ mod tests {
         let plain = default_server_cfg(&ServerProfile::default());
         assert!(!plain.contains("sv_setsteamaccount"));
         assert!(!plain.contains("sv_steamgroup"));
+    }
+
+    #[test]
+    fn cfg_sync_round_trip() {
+        let dir = temp_dir("cfg_sync");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile {
+            max_players: 5,
+            steam_group: "103582791429521412".to_string(),
+            ..ServerProfile::default()
+        };
+        ensure_default_cfg(&paths, &profile).unwrap();
+        sync_cfg_from_profile(&paths, &profile).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("sv_maxplayers 5"));
+        assert!(text.contains("sv_steamgroup 103582791429521412"));
+
+        let mut edited = profile.clone();
+        edited.max_players = 10;
+        let loaded = apply_cfg_to_profile(&paths, &edited).unwrap();
+        assert_eq!(loaded.max_players, 5, "cfg file is the source of truth");
+        assert_eq!(loaded.steam_group, profile.steam_group);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

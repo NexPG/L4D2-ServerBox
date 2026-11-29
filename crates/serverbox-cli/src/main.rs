@@ -157,6 +157,7 @@ async fn main() -> Result<()> {
     let game_root = config.local_game_path.as_deref();
     config::ensure_default_cfg(&paths, &profile)?;
     config::ensure_default_motd(&paths, &profile)?;
+    profile = config::apply_cfg_to_profile(&paths, &profile).unwrap_or(profile);
 
     match cli.command {
         Commands::Doctor => {
@@ -266,7 +267,8 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Campaigns => {
-            for campaign in catalog::campaigns() {
+            let addons = vec![paths.addons_dir(&profile.id)];
+            for campaign in catalog::campaigns_from_addons(&addons, None) {
                 println!("{} [{}]", campaign.title, campaign.id);
                 for chapter in campaign.chapters {
                     println!("  {} — {}", chapter.map, chapter.label);
