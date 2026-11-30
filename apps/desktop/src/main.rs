@@ -123,6 +123,7 @@ struct ServerBoxApp {
     install_100tick_done: usize,
     install_100tick_total: usize,
     install_100tick_status: String,
+    install_100tick_then_apply: bool,
 
     new_hostname: String,
 
@@ -276,6 +277,7 @@ impl ServerBoxApp {
             install_100tick_done: 0,
             install_100tick_total: 0,
             install_100tick_status: String::new(),
+            install_100tick_then_apply: false,
             new_hostname: String::new(),
             saved_profile: profile.clone(),
             config_files: Vec::new(),
@@ -526,6 +528,46 @@ impl ServerBoxApp {
         });
     }
 
+    fn recreate_docker_container(&mut self) {
+        self.pending_action = Some("recreate".to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+        let Ok(docker) = DockerClient::connect() else {
+            let _ = self
+                .tx
+                .send("[recreate] Error: Docker is not running".to_string());
+            return;
+        };
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        self.status = "Applying profile: recreating container...".to_string();
+        self.dispatch("recreate", async move {
+            if docker.exists(&profile.container_name).await {
+                docker.remove(&profile.container_name).await?;
+            }
+            let id = docker.create_server(&profile, &paths).await?;
+            docker.start(&profile.container_name).await?;
+            let init = rcon::initialize_after_start(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                &profile.map,
+                &profile.hostname,
+                &profile.steam_group,
+                &profile.gslt_token,
+                profile.motd_enabled,
+            )
+            .await;
+            match init {
+                Ok(()) => Ok(format!("recreated and started container {id}")),
+                Err(error) => Ok(format!(
+                    "recreated and started container {id} (initialization failed: {error})"
+                )),
+            }
+        });
+    }
+
     fn create_profile_ui(&mut self) {
         let name = self.new_profile_name.trim().to_string();
         if name.is_empty() {
@@ -701,7 +743,7 @@ impl ServerBoxApp {
                 && self.pending_action.as_deref() == Some(label)
             {
                 self.pending_action = None;
-                if matches!(label, "start" | "restart" | "create") {
+                if matches!(label, "start" | "restart" | "create" | "recreate") {
                     self.refresh_campaigns();
                 }
             }
@@ -730,8 +772,15 @@ impl ServerBoxApp {
                 && (message.contains("installed") || message.contains("Error:"))
             {
                 self.install_100tick_active = false;
-                if message.contains("installed") {
+                let ok = message.contains("installed") && !message.contains("Error:");
+                if ok {
                     self.install_100tick_done = self.install_100tick_total;
+                }
+                if ok && self.install_100tick_then_apply {
+                    self.install_100tick_then_apply = false;
+                    self.recreate_docker_container();
+                } else if message.contains("Error:") {
+                    self.install_100tick_then_apply = false;
                 }
             }
             if let Some(body) = message.strip_prefix("[docker] OK ") {
@@ -1152,12 +1201,11 @@ impl ServerBoxApp {
         if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
             return;
         }
+        self.install_100tick_then_apply = true;
         if !serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id) {
             self.install_100tick_components();
         } else {
-            self.status =
-                "100 tick preset applied. Components already installed — restart server to apply."
-                    .to_string();
+            self.recreate_docker_container();
         }
     }
 
@@ -2614,7 +2662,7 @@ impl ServerBoxApp {
             let setup_btn = ui.add_enabled(
                 !self.install_100tick_active,
                 egui::Button::new("Setup 100 tick (ideal)"),
-            ).on_hover_text("Applies 100 tick config + -tickrate 100 launch arg and installs required components (MetaMod, SourceMod, TickrateEnabler, TickrateFixes)");
+            ).on_hover_text("Applies 100 tick config + -tickrate 100 launch arg and installs required components (MetaMod, SourceMod, TickrateEnabler, CR general fixes)");
             if setup_btn.clicked() {
                 self.setup_100tick_ideal();
             }
@@ -2623,7 +2671,7 @@ impl ServerBoxApp {
                 ui.label(egui::RichText::new("All components installed").color(egui::Color32::from_rgb(120, 200, 120)));
             }
         });
-        if self.install_100tick_active || self.install_100tick_total > 0 {
+        if self.install_100tick_active {
             let total = self.install_100tick_total.max(1);
             let done = self.install_100tick_done.min(total);
             ui.add(
@@ -2633,7 +2681,7 @@ impl ServerBoxApp {
         }
         ui.label(
             egui::RichText::new(
-                "100 tick preset is based on L4D2 Competitive Rework rates. Setup applies config, adds -tickrate 100, and installs MetaMod/SourceMod/TickrateEnabler/TickrateFixes if missing. Restart the server to apply.",
+                "100 tick preset is CR master-aligned (Competitive Rework). Setup applies config, adds -tickrate 100, installs missing components, then recreates and starts the container automatically. Recreate re-downloads game files inside the container.",
             )
             .small(),
         );
