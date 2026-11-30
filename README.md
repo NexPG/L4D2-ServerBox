@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Portable Windows utility for one Left 4 Dead 2 dedicated server in Docker</strong><br>
-  GUI and CLI share the same Rust core. Version <code>0.0.4-alpha</code>.
+  GUI and CLI share the same Rust core.
 </p>
 
 <p align="center">
@@ -70,12 +70,7 @@ Live RCON console with command history (↑/↓), Enter to send and colored comm
 
 ## Quick start
 
-```powershell
-cargo build --release -p l4d2-serverbox
-cargo build --release -p serverbox-cli
-```
-
-Run `target\release\L4D2ServerBox.exe`. The single portable exe needs no installer. Put a file named `portable` next to it to store all data in the exe folder; otherwise data goes to `%APPDATA%\L4D2ServerBox`.
+Download the latest executable from the [Releases page](https://github.com/NexPG/L4D2-ServerBox/releases) and run it — no installer or manual build needed. Put a file named `portable` next to the exe to store all data in the exe folder; otherwise data goes to `%APPDATA%\L4D2ServerBox`.
 
 CLI reference: [docs/CLI.md](docs/CLI.md). Resource sizing and sources: [docs/RESOURCES.md](docs/RESOURCES.md).
 
