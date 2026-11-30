@@ -544,6 +544,11 @@ async fn main() -> Result<()> {
             println!("deleted profile {id}");
         }
         Commands::ServerSetPort { port } => {
+            if port == 0 {
+                return Err(Error::InvalidInput(
+                    "port must be between 1 and 65535".into(),
+                ));
+            }
             profile.port = port;
             paths.save_profile(&profile)?;
             println!("{} port = {port}", profile.id);
@@ -577,6 +582,14 @@ async fn main() -> Result<()> {
             memory_mb,
             cpu_cores,
         } => {
+            if !(1024..=4608).contains(&memory_mb) {
+                return Err(Error::InvalidInput(
+                    "memory_mb must be between 1024 and 4608".into(),
+                ));
+            }
+            if !(1..=2).contains(&cpu_cores) {
+                return Err(Error::InvalidInput("cpu_cores must be 1 or 2".into()));
+            }
             profile.memory_mb = memory_mb;
             profile.cpu_cores = cpu_cores;
             paths.save_profile(&profile)?;

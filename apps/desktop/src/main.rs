@@ -3758,9 +3758,13 @@ impl eframe::App for ServerBoxApp {
                 });
                 if ui.button("Save").clicked() {
                     if let Ok(port) = self.port_edit.trim().parse::<u16>() {
-                        self.profile.port = port;
-                        self.port_popup = false;
-                        self.save_profile();
+                        if port == 0 {
+                            self.status = "Port must be between 1 and 65535".to_string();
+                        } else {
+                            self.profile.port = port;
+                            self.port_popup = false;
+                            self.save_profile();
+                        }
                     } else {
                         self.status = "Port must be a number (1-65535)".to_string();
                     }
