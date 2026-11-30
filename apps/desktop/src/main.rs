@@ -73,6 +73,10 @@ struct ServerBoxApp {
     texture_budget: usize,
     last_docker_check: Instant,
     confirm_delete: bool,
+    confirm_remove_container: bool,
+    confirm_delete_selected_addons: bool,
+    confirm_delete_all_addons: bool,
+    confirm_delete_motd_image: Option<String>,
     copy_toast: Option<Instant>,
     pull_active: bool,
     pull_current: u64,
@@ -241,6 +245,10 @@ impl ServerBoxApp {
             texture_budget: 6,
             last_docker_check: Instant::now() - Duration::from_secs(10),
             confirm_delete: false,
+            confirm_remove_container: false,
+            confirm_delete_selected_addons: false,
+            confirm_delete_all_addons: false,
+            confirm_delete_motd_image: None,
             copy_toast: None,
             pull_active: false,
             pull_current: 0,
@@ -473,22 +481,6 @@ impl ServerBoxApp {
                 init_error = format!(" (initialization failed: {error})");
             }
             Ok(format!("{action} completed for {name}{init_error}"))
-        });
-    }
-
-    fn apply_resources(&self) {
-        let Ok(docker) = DockerClient::connect() else {
-            let _ = self
-                .tx
-                .send("[resources] Error: Docker is not running".to_string());
-            return;
-        };
-        let name = self.profile.container_name.clone();
-        let memory = self.profile.memory_mb;
-        let cpu = self.profile.cpu_cores;
-        self.dispatch("resources", async move {
-            docker.update_resources(&name, memory, cpu).await?;
-            Ok(format!("limits applied: {memory} MB / {cpu} cores"))
         });
     }
 
@@ -730,7 +722,11 @@ impl ServerBoxApp {
                 self.saved_profile = self.profile.clone();
                 self.sync_profile_from_cfg();
                 self.refresh_config_files();
-                self.status = "Settings saved (recreate the server to apply)".to_string();
+                if self.snapshot.created {
+                    self.recreate_docker_container();
+                } else {
+                    self.status = "Settings saved".to_string();
+                }
             }
             Err(error) => self.status = format!("Error: {error}"),
         }
@@ -1207,6 +1203,21 @@ impl ServerBoxApp {
         } else {
             self.recreate_docker_container();
         }
+    }
+
+    fn setup_30tick_casual(&mut self) {
+        if !self.dirty.is_empty() {
+            self.save_profile();
+            if self.status.starts_with("Error:") {
+                return;
+            }
+            self.dirty.clear();
+        }
+        self.apply_tickrate_preset(30);
+        if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
+            return;
+        }
+        self.recreate_docker_container();
     }
 
     fn refresh_config_files(&mut self) {
@@ -2149,15 +2160,15 @@ impl ServerBoxApp {
                 });
                 let apply = ui.add_enabled(
                     self.snapshot.created && self.dirty.contains("resources"),
-                    egui::Button::new("Apply limits now"),
+                    egui::Button::new("Save & apply limits"),
                 );
                 if apply
                     .on_hover_text(
-                        "Apply RAM/CPU limits to an existing container (enabled when changed)",
+                        "Saves resource limits and recreates the container to apply them automatically",
                     )
                     .clicked()
                 {
-                    self.apply_resources();
+                    self.save_profile();
                     self.mark_saved("resources");
                 }
                 self.saved_check(ui, "resources");
@@ -2186,7 +2197,7 @@ impl ServerBoxApp {
                 ui.heading("Internet access");
                 ui.label(
                     egui::RichText::new(
-                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Recreate the container after changing these settings.",
+                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Changes are applied automatically.",
                     )
                     .small(),
                 );
@@ -2278,10 +2289,10 @@ impl ServerBoxApp {
                             egui::Button::new("Remove container"),
                         );
                         if remove
-                            .on_hover_text("Delete the Docker container (files stay on disk)")
+                            .on_hover_text("Delete the Docker container (game files inside container are removed; host cfg/addons are kept)")
                             .clicked()
                         {
-                            self.docker_action("remove", "remove");
+                            self.confirm_remove_container = true;
                         }
                     });
                 }
@@ -2538,28 +2549,13 @@ impl ServerBoxApp {
                     },
                 );
             columns[1].add_space(8.0);
-            let server_all = self.paths.addons_dir(&self.profile.id);
             columns[1].horizontal(|ui| {
                 let delete = ui.add_enabled(
                     !selected_server_vec.is_empty(),
                     egui::Button::new("Delete selected from server"),
                 );
                 if delete.clicked() {
-                    match addons::remove_addons(
-                        &server_dir_for_actions,
-                        &selected_server_vec,
-                        false,
-                    ) {
-                        Ok(count) => {
-                            self.status = format!("Deleted {count} addons");
-                            if count > 0 {
-                                self.addons_restart_notice = true;
-                            }
-                        }
-                        Err(error) => self.status = format!("Error: {error}"),
-                    }
-                    self.selected_server.clear();
-                    self.refresh_server_addons();
+                    self.confirm_delete_selected_addons = true;
                 }
                 ui.add_space(8.0);
                 let delete_all = ui.add_enabled(
@@ -2567,17 +2563,7 @@ impl ServerBoxApp {
                     egui::Button::new("Delete all from server"),
                 );
                 if delete_all.clicked() {
-                    match addons::remove_addons(&server_all, &[], true) {
-                        Ok(count) => {
-                            self.status = format!("Deleted {count} addons");
-                            if count > 0 {
-                                self.addons_restart_notice = true;
-                            }
-                        }
-                        Err(error) => self.status = format!("Error: {error}"),
-                    }
-                    self.selected_server.clear();
-                    self.refresh_server_addons();
+                    self.confirm_delete_all_addons = true;
                 }
             });
         });
@@ -2648,15 +2634,17 @@ impl ServerBoxApp {
         });
         ui.label(
             egui::RichText::new(
-                "Config changes apply on server restart. Launch arguments, Steam token/group and port require recreating the container.",
+                "Server settings are applied automatically: the app recreates and starts the container when needed. Config file edits on disk apply after restart/recreate.",
             )
             .small(),
         );
         ui.add_space(10.0);
         ui.heading("Quick presets");
         ui.horizontal(|ui| {
-            if ui.button("Preset: 30 tick (casual)").clicked() {
-                self.apply_tickrate_preset(30);
+            let setup30 = ui.button("Setup 30 tick (casual)")
+                .on_hover_text("Applies 30 tick config, removes -tickrate 100, then recreates and starts the container automatically.");
+            if setup30.clicked() {
+                self.setup_30tick_casual();
             }
             ui.add_space(8.0);
             let setup_btn = ui.add_enabled(
@@ -2857,7 +2845,7 @@ impl ServerBoxApp {
                                 self.insert_motd_image(&name);
                             }
                             if ui.button("Delete").clicked() {
-                                self.delete_motd_image(&name);
+                                self.confirm_delete_motd_image = Some(name.clone());
                             }
                         });
                     }
@@ -3549,13 +3537,16 @@ impl eframe::App for ServerBoxApp {
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     ui.label(format!("Delete profile \"{}\"?", self.profile.hostname));
+                    ui.label("Profile settings will be removed from L4D2ServerBox.");
+                    ui.label("Docker container and server files on disk are not removed.");
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Delete").clicked() {
-                            self.delete_profile_ui();
-                        }
-                        ui.add_space(8.0);
                         if ui.button("Cancel").clicked() {
                             self.delete_profile_open = false;
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Delete").clicked() {
+                            self.delete_profile_ui();
                         }
                     });
                 });
@@ -3584,6 +3575,117 @@ impl eframe::App for ServerBoxApp {
             });
         self.confirm_delete = confirm_open;
 
+        let mut remove_open = self.confirm_remove_container;
+        egui::Window::new("Remove container?")
+            .open(&mut remove_open)
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "Remove Docker container \"{}\"?",
+                    self.profile.container_name
+                ));
+                ui.label("The container and game files inside it will be removed.");
+                ui.label("Host cfg/addons/profile files are kept.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_remove_container = false;
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Remove").clicked() {
+                        self.confirm_remove_container = false;
+                        self.docker_action("remove", "remove");
+                    }
+                });
+            });
+        self.confirm_remove_container = remove_open;
+
+        let mut del_sel_open = self.confirm_delete_selected_addons;
+        egui::Window::new("Delete selected addons?")
+            .open(&mut del_sel_open)
+            .show(ui.ctx(), |ui| {
+                let count = self.selected_server.len();
+                ui.label(format!("Delete {count} selected addon(s) from the server?"));
+                ui.label("The .vpk files will be removed from this profile's addons folder.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_selected_addons = false;
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Delete").clicked() {
+                        let server_dir = self.paths.addons_dir(&self.profile.id);
+                        let selected: Vec<String> = self.selected_server.iter().cloned().collect();
+                        match addons::remove_addons(&server_dir, &selected, false) {
+                            Ok(count) => {
+                                self.status = format!("Deleted {count} addons");
+                                if count > 0 {
+                                    self.addons_restart_notice = true;
+                                }
+                            }
+                            Err(error) => self.status = format!("Error: {error}"),
+                        }
+                        self.selected_server.clear();
+                        self.refresh_server_addons();
+                        self.confirm_delete_selected_addons = false;
+                    }
+                });
+            });
+        self.confirm_delete_selected_addons = del_sel_open;
+
+        let mut del_all_open = self.confirm_delete_all_addons;
+        egui::Window::new("Delete all addons?")
+            .open(&mut del_all_open)
+            .show(ui.ctx(), |ui| {
+                ui.label("Delete ALL addons from this server profile?");
+                ui.label("All .vpk files in this profile's addons folder will be removed.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete_all_addons = false;
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Delete all").clicked() {
+                        let server_dir = self.paths.addons_dir(&self.profile.id);
+                        match addons::remove_addons(&server_dir, &[], true) {
+                            Ok(count) => {
+                                self.status = format!("Deleted {count} addons");
+                                if count > 0 {
+                                    self.addons_restart_notice = true;
+                                }
+                            }
+                            Err(error) => self.status = format!("Error: {error}"),
+                        }
+                        self.selected_server.clear();
+                        self.refresh_server_addons();
+                        self.confirm_delete_all_addons = false;
+                    }
+                });
+            });
+        self.confirm_delete_all_addons = del_all_open;
+
+        if let Some(name) = self.confirm_delete_motd_image.clone() {
+            let mut open = true;
+            egui::Window::new("Delete MOTD image?")
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(format!("Delete image \"{name}\" from MOTD images?"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_delete_motd_image = None;
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Delete").clicked() {
+                            self.delete_motd_image(&name);
+                            self.confirm_delete_motd_image = None;
+                        }
+                    });
+                });
+            if !open {
+                self.confirm_delete_motd_image = None;
+            }
+        }
+
         let mut popup_open = self.port_popup;
         egui::Window::new("Change port")
             .open(&mut popup_open)
@@ -3596,10 +3698,11 @@ impl eframe::App for ServerBoxApp {
                 if ui.button("Save").clicked() {
                     if let Ok(port) = self.port_edit.trim().parse::<u16>() {
                         self.profile.port = port;
-                        let _ = self.paths.save_profile(&self.profile);
-                        self.status = format!("Port set to {port}");
+                        self.port_popup = false;
+                        self.save_profile();
+                    } else {
+                        self.status = "Port must be a number (1-65535)".to_string();
                     }
-                    self.port_popup = false;
                 }
             });
         self.port_popup = popup_open;
