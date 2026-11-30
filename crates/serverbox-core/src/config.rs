@@ -52,6 +52,9 @@ pub struct ServerProfile {
     pub rcon_password: String,
     /// Steam group ID the server is linked to (0 = none).
     pub steam_group: String,
+    /// Optional Steam Game Server Login Token. Not required for L4D2, but
+    /// logging the server into Steam can prevent "No Steam logon" issues.
+    pub gslt_token: String,
     /// Show the message of the day when a player connects (`motd_enabled`).
     pub motd_enabled: bool,
     pub extra_args: String,
@@ -74,6 +77,7 @@ impl Default for ServerProfile {
             disk_gb: 30,
             rcon_password: String::new(),
             steam_group: String::new(),
+            gslt_token: String::new(),
             motd_enabled: true,
             extra_args: String::new(),
         }
@@ -328,6 +332,10 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
     {
         cfg.push_str(&format!("sv_steamgroup {group}\n"));
     }
+    let gslt = profile.gslt_token.trim();
+    if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
+        cfg.push_str(&format!("sv_setsteamaccount \"{gslt}\"\n"));
+    }
     cfg
 }
 
@@ -361,6 +369,7 @@ pub fn apply_cfg_to_profile(paths: &AppPaths, profile: &ServerProfile) -> Result
             "z_difficulty" => result.difficulty = value.to_string(),
             "motd_enabled" => result.motd_enabled = value.parse::<u8>().unwrap_or(1) != 0,
             "sv_steamgroup" => result.steam_group = value.to_string(),
+            "sv_setsteamaccount" => result.gslt_token = value.to_string(),
             _ => {}
         }
     }
@@ -406,8 +415,13 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
         "motd_enabled",
         Some(if profile.motd_enabled { "1" } else { "0" }),
     );
-    // Remove stale GSLT lines written by earlier versions.
-    text = set_cfg_value(&text, "sv_setsteamaccount", None);
+    let gslt = profile.gslt_token.trim();
+    let gslt_value = if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
+        Some(format!("\"{gslt}\""))
+    } else {
+        None
+    };
+    text = set_cfg_value(&text, "sv_setsteamaccount", gslt_value.as_deref());
     let group = profile
         .steam_group
         .trim()
@@ -434,7 +448,7 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
     } else {
         String::new()
     };
-    let entries: Vec<(&str, String)> = vec![
+    let mut entries: Vec<(&str, String)> = vec![
         (
             "hostname",
             format!("\"{}\"", profile.hostname.replace('"', "\\\"")),
@@ -468,6 +482,10 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
         ("sv_downloadurl", "\"\"".to_string()),
         ("sv_steamgroup", profile.steam_group.trim().to_string()),
     ];
+    let gslt = profile.gslt_token.trim();
+    if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
+        entries.push(("sv_setsteamaccount", format!("\"{gslt}\"")));
+    }
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut changed = false;
     for (key, value) in entries {
@@ -527,15 +545,23 @@ const TICK_PRESET_CVARS: &[&str] = &[
     "sv_maxrate",
     "net_splitpacket_maxrate",
     "net_splitrate",
+    "net_maxcleartime",
     "fps_max",
     "nb_update_frequency",
+    "nb_update_maxslide",
+    "nb_update_framelimit",
     "sv_client_min_interp_ratio",
     "sv_client_max_interp_ratio",
+    "sv_maxunlag",
+    "sv_clockcorrection_msecs",
+    "sv_unlag_fixstuck",
+    "sv_forcepreload",
+    "tick_door_speed",
 ];
 
 /// Apply a known-good tickrate preset to the profile and server.cfg.
-/// 100 tick also needs a tickrate enabler plugin (L4DToolZ / Competitive
-/// Rework) and SourceMod for hidden cvars; the preset writes both plain and
+/// 100 tick also needs a tickrate enabler (TickrateEnabler MM:S extension)
+/// and SourceMod for hidden cvars; the preset writes both plain and
 /// `sm_cvar` lines so it works as soon as those are installed.
 pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8) -> Result<()> {
     profile.tickrate = tick;
@@ -548,6 +574,11 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     lines.retain(|line| {
         let trimmed = line.trim_start();
+        if trimmed.starts_with("// 100 tick preset")
+            || trimmed.starts_with("// Needs TickrateEnabler")
+        {
+            return false;
+        }
         let key = trimmed.strip_prefix("sm_cvar ").unwrap_or(trimmed);
         !TICK_PRESET_CVARS.iter().any(|preset| {
             key.starts_with(preset)
@@ -567,16 +598,29 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("sv_maxrate", "100000"),
             ("net_splitpacket_maxrate", "100000"),
             ("net_splitrate", "2"),
+            ("net_maxcleartime", "0.0001"),
             ("fps_max", "0"),
             ("nb_update_frequency", "0.01"),
+            ("nb_update_maxslide", "1"),
+            ("nb_update_framelimit", "5"),
             ("sv_client_min_interp_ratio", "0"),
             ("sv_client_max_interp_ratio", "0"),
+            ("sv_maxunlag", "0.35"),
+            ("sv_clockcorrection_msecs", "20"),
+            ("sv_unlag_fixstuck", "1"),
+            ("sv_forcepreload", "1"),
         ];
-        lines.push("// 100 tick preset — needs L4DToolZ + SourceMod for hidden cvars".to_string());
+        lines.push("// 100 tick preset (based on L4D2 Competitive Rework)".to_string());
+        lines.push(
+            "// Needs TickrateEnabler MM:S extension; some cvars need SourceMod (sm_cvar)"
+                .to_string(),
+        );
         for (key, value) in values {
             lines.push(format!("{key} {value}"));
             lines.push(format!("sm_cvar {key} {value}"));
         }
+        // tick_door_speed is provided by TickrateFixes.smx (SourceMod plugin).
+        lines.push("sm_cvar tick_door_speed 1.3".to_string());
     }
     write_text(&path, &format!("{}\n", lines.join("\n")))
 }

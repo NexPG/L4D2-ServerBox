@@ -92,11 +92,11 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 ## Internet access
 
-Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group. A Steam Game Server Login Token (GSLT) is **not required** for L4D2: direct IP joins and `sv_steamgroup` work without one.
+Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
 
-If you test from the same Steam account that is already signed in to the game, Steam may reject the second session with **No Steam logon** — this is a Steam session limit, not a server fault. Test with a different account or ask a friend to join.
+A Steam Game Server Login Token (GSLT) is **not required** for L4D2, but you can set one in the Server tab. A GSLT logs the dedicated server into Steam and can help if clients are rejected with **No Steam logon**. If you test from the same Steam account that is already signed in to the game, Steam may also reject the second session with **No Steam logon** — that is a Steam client session limit, not a server fault. Test with a different account or ask a friend to join.
 
-The Config tab includes **30 tick (casual)** and **100 tick (competitive)** presets. The 100 tick preset writes the correct update/command rates, `nb_update_frequency`, split-packet and interp settings. True 100 tick also needs L4DToolZ (the vanilla game ignores `-tickrate 100`) and SourceMod for hidden cvars; the preset writes both plain and `sm_cvar` lines so it is ready once those plugins are installed. Expect roughly 3× the CPU of 30 tick.
+The Config tab includes **30 tick (casual)** and **100 tick (competitive)** presets. The 100 tick preset is based on L4D2 Competitive Rework rates (`sv_min/max*rate`, `nb_update_frequency 0.01`, `net_splitpacket_maxrate`, `net_maxcleartime`, interp 0, etc.) and writes both plain and `sm_cvar` lines. True 100 tick on vanilla L4D2 also needs MetaMod:Source, SourceMod, and a tickrate enabler extension (vanilla `-tickrate 100` is ignored). Use **Install 100 tick components** in the Config tab to download and install the Linux MM:S, SourceMod, and TickrateEnabler files into the server's addons/cfg bind mounts, then restart the server. Expect roughly 3× the CPU of 30 tick.
 
 ## License
 

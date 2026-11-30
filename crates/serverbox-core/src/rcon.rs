@@ -133,6 +133,7 @@ async fn wait_for_map(address: &str, port: u16, password: &str, map: &str) -> Re
 /// 1. set `rcon_password` through netcon (the image ignores its own env var),
 /// 2. load the configured map and wait for it (L4D2 otherwise stays hibernating),
 /// 3. apply hostname/connection settings after the map has finished loading.
+#[allow(clippy::too_many_arguments)]
 pub async fn initialize_after_start(
     address: &str,
     port: u16,
@@ -140,6 +141,7 @@ pub async fn initialize_after_start(
     map: &str,
     hostname: &str,
     steam_group: &str,
+    gslt_token: &str,
     motd_enabled: bool,
 ) -> Result<()> {
     if password.is_empty() {
@@ -177,6 +179,10 @@ pub async fn initialize_after_start(
                 && group > 0
             {
                 commands.push(format!("sv_steamgroup {group}"));
+            }
+            let gslt = gslt_token.trim();
+            if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
+                commands.push(format!("sv_setsteamaccount {gslt}"));
             }
             let mut ok = true;
             for cmd in commands {

@@ -142,6 +142,8 @@ enum Commands {
         #[arg(long)]
         tickrate: u8,
     },
+    /// Install MetaMod:Source, SourceMod and TickrateEnabler for 100 tick.
+    Install100TickComponents,
     /// Show the selected server profile.
     Profile,
     /// List all server profiles.
@@ -167,6 +169,11 @@ enum Commands {
     ServerSetRcon {
         #[arg(long)]
         password: String,
+    },
+    /// Set the optional Steam Game Server Login Token (GSLT).
+    ServerSetGslt {
+        #[arg(long)]
+        token: String,
     },
     /// Apply current memory/CPU limits to a running container.
     ApplyResources,
@@ -258,6 +265,7 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
+                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await
@@ -275,6 +283,7 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
+                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await
@@ -296,6 +305,7 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
+                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await
@@ -506,6 +516,18 @@ async fn main() -> Result<()> {
             paths.save_profile(&profile)?;
             println!("{tickrate} tick preset applied — recreate the container to apply");
         }
+        Commands::Install100TickComponents => {
+            let report =
+                serverbox_core::tickrate::install_100tick_components(&paths, &profile.id, |msg| {
+                    println!("{msg}")
+                })
+                .await?;
+            println!(
+                "installed: {}, {}, {}, {}",
+                report.metamod, report.sourcemod, report.tickrate_enabler, report.tickrate_fixes
+            );
+            println!("Restart the server to load the new components.");
+        }
         Commands::Profile => {
             println!(
                 "{}",
@@ -540,6 +562,12 @@ async fn main() -> Result<()> {
             paths.save_profile(&profile)?;
             config::sync_cfg_from_profile(&paths, &profile)?;
             println!("RCON password saved for {}", profile.id);
+        }
+        Commands::ServerSetGslt { token } => {
+            profile.gslt_token = token.trim().to_string();
+            paths.save_profile(&profile)?;
+            config::sync_cfg_from_profile(&paths, &profile)?;
+            println!("GSLT saved for {}", profile.id);
         }
         Commands::ApplyResources => {
             let docker = docker_client()?;

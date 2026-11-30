@@ -13,6 +13,7 @@ pub mod jobs;
 pub mod rcon;
 pub mod status;
 pub mod steam;
+pub mod tickrate;
 
 pub const VERSION: &str = "0.0.5-alpha";
 pub const AUTHOR: &str = "NexPG";

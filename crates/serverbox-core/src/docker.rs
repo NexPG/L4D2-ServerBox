@@ -205,6 +205,10 @@ impl DockerClient {
         {
             launch.push_str(&format!(" +sv_steamgroup {group}"));
         }
+        let gslt = profile.gslt_token.trim();
+        if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
+            launch.push_str(&format!(" +sv_setsteamaccount {gslt}"));
+        }
         if !profile.extra_args.trim().is_empty() {
             launch.push(' ');
             launch.push_str(profile.extra_args.trim());

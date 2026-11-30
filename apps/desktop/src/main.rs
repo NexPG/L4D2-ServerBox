@@ -436,6 +436,7 @@ impl ServerBoxApp {
         let map = self.profile.map.clone();
         let hostname = self.profile.hostname.clone();
         let steam_group = self.profile.steam_group.clone();
+        let gslt_token = self.profile.gslt_token.clone();
         let motd_enabled = self.profile.motd_enabled;
         self.dispatch(label, async move {
             match action {
@@ -454,6 +455,7 @@ impl ServerBoxApp {
                     &map,
                     &hostname,
                     &steam_group,
+                    &gslt_token,
                     motd_enabled,
                 )
                 .await
@@ -503,6 +505,7 @@ impl ServerBoxApp {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
+                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await;
@@ -1069,6 +1072,37 @@ impl ServerBoxApp {
         }
     }
 
+    fn install_100tick_components(&mut self) {
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        let paths = self.paths.clone();
+        let profile_id = self.profile.id.clone();
+        self.status = "Installing 100 tick components...".to_string();
+        self.runtime.spawn(async move {
+            let ptx = tx.clone();
+            let report = move |msg: String| {
+                let _ = ptx.send(format!("[tickrate] {msg}"));
+            };
+            let message = match serverbox_core::tickrate::install_100tick_components(
+                &paths,
+                &profile_id,
+                report,
+            )
+            .await
+            {
+                Ok(r) => format!(
+                    "100 tick components installed: {}, {}, {}, {}. Restart the server to load them.",
+                    r.metamod, r.sourcemod, r.tickrate_enabler, r.tickrate_fixes
+                ),
+                Err(error) => format!("Error: {error}"),
+            };
+            let _ = tx.send(format!("[tickrate] {message}"));
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn refresh_config_files(&mut self) {
         if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &self.profile) {
             self.report_error("cannot restore server.cfg settings", error);
@@ -1228,6 +1262,7 @@ impl ServerBoxApp {
             p.container_name != s.container_name
                 || p.rcon_password != s.rcon_password
                 || p.steam_group != s.steam_group
+                || p.gslt_token != s.gslt_token
                 || p.motd_enabled != s.motd_enabled
                 || p.port != s.port,
         );
@@ -2061,6 +2096,20 @@ impl ServerBoxApp {
                         "Numeric ID of your Steam group. Links the server to the group in the browser. Non-members can still join unless exclusivity is enabled in server.cfg.",
                     );
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("GSLT token");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.gslt_token)
+                            .password(true)
+                            .hint_text("Optional — leave empty for anonymous")
+                            .desired_width(260.0),
+                    );
+                    help(
+                        ui,
+                        "Optional Steam Game Server Login Token. Not required for L4D2, but logging the server into Steam can help if clients are rejected with \"No Steam logon\". It does not fix connecting twice with the same Steam account — that is a Steam client limit.",
+                    );
+                });
                 ui.add_space(10.0);
                 let save = ui.add_enabled(
                     self.dirty.contains("servers"),
@@ -2510,7 +2559,21 @@ impl ServerBoxApp {
         });
         ui.label(
             egui::RichText::new(
-                "100 tick needs L4DToolZ (tickrate enabler) and SourceMod for hidden cvars; the preset writes both plain and sm_cvar lines. Expect ~3x CPU and recreate the container.",
+                "100 tick preset is based on L4D2 Competitive Rework rates. True 100 tick needs MetaMod:Source, SourceMod and a tickrate enabler extension; the preset writes plain and sm_cvar lines so cvars apply when those components are installed. Expect ~3x CPU and recreate the container.",
+            )
+            .small(),
+        );
+        ui.add_space(6.0);
+        if ui
+            .button("Install 100 tick components (MetaMod + SourceMod + TickrateEnabler)")
+            .on_hover_text("Downloads and installs Linux MM:S, SourceMod and TickrateEnabler into this server's addons/cfg folders")
+            .clicked()
+        {
+            self.install_100tick_components();
+        }
+        ui.label(
+            egui::RichText::new(
+                "Installs into the server's addons/cfg bind mounts. Restart the server after installation. TickrateEnabler unlocks -tickrate 100; SourceMod enables sm_cvar and plugin fixes.",
             )
             .small(),
         );
