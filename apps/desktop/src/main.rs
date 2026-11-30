@@ -313,6 +313,7 @@ impl ServerBoxApp {
         app.refresh_local_addons();
         app.refresh_campaigns();
         app.refresh_config_files();
+        app.sync_profile_from_cfg();
         app.check_game_path();
         if !startup_warning.is_empty() {
             app.status = startup_warning;
@@ -591,6 +592,7 @@ impl ServerBoxApp {
         self.snapshot = Snapshot::default();
         self.cpu_history.clear();
         self.refresh_config_files();
+        self.sync_profile_from_cfg();
         self.refresh_server_addons();
         self.refresh_campaigns();
         self.last_snapshot = Instant::now() - Duration::from_secs(5);
@@ -673,6 +675,8 @@ impl ServerBoxApp {
         {
             Ok(()) => {
                 self.saved_profile = self.profile.clone();
+                self.sync_profile_from_cfg();
+                self.refresh_config_files();
                 self.status = "Settings saved (recreate the server to apply)".to_string();
             }
             Err(error) => self.status = format!("Error: {error}"),
@@ -1017,6 +1021,23 @@ impl ServerBoxApp {
         });
     }
 
+    /// The text config is the source of truth: reflect its managed cvars in
+    /// the GUI fields. Unsaved GUI edits are never overwritten.
+    fn sync_profile_from_cfg(&mut self) {
+        if !self.dirty.is_empty() {
+            return;
+        }
+        match config::apply_cfg_to_profile(&self.paths, &self.profile) {
+            Ok(updated) => {
+                self.profile = updated.clone();
+                self.saved_profile = updated;
+                self.players_edit = self.profile.max_players.to_string();
+                self.sync_campaign_indices();
+            }
+            Err(error) => self.report_error("cannot read server.cfg", error),
+        }
+    }
+
     fn refresh_config_files(&mut self) {
         if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &self.profile) {
             self.report_error("cannot restore server.cfg settings", error);
@@ -1133,6 +1154,8 @@ impl ServerBoxApp {
         match config::write_text(&path, &self.config_text) {
             Ok(()) => {
                 self.saved_config_text = self.config_text.clone();
+                self.dirty.remove("config");
+                self.sync_profile_from_cfg();
                 self.status = format!("Saved {}", path.display());
             }
             Err(error) => self.status = format!("Error: {error}"),
@@ -2502,6 +2525,16 @@ impl ServerBoxApp {
                     }
                 });
             ui.add_space(8.0);
+            if ui
+                .button("Reload from file")
+                .on_hover_text("Re-read the config and update GUI settings from it")
+                .clicked()
+            {
+                self.dirty.clear();
+                self.sync_profile_from_cfg();
+                self.refresh_config_files();
+            }
+            ui.add_space(8.0);
             let save = ui.add_enabled(self.dirty.contains("config"), egui::Button::new("Save"));
             if save.clicked() {
                 self.save_config_text();
@@ -3131,6 +3164,13 @@ impl eframe::App for ServerBoxApp {
         if self.tab != previous_tab && !self.dirty.is_empty() {
             self.pending_tab = Some(self.tab);
             self.tab = previous_tab;
+        }
+        if self.tab != previous_tab
+            && self.dirty.is_empty()
+            && matches!(self.tab, Tab::Dashboard | Tab::Containers | Tab::Config)
+        {
+            self.sync_profile_from_cfg();
+            self.refresh_config_files();
         }
 
         egui::CentralPanel::default().show(ui, |ui| match self.tab {

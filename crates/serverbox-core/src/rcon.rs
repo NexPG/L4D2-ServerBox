@@ -75,7 +75,7 @@ pub async fn bootstrap_with_retry(rcon_password: &str) -> Result<()> {
     if rcon_password.is_empty() {
         return Ok(());
     }
-    for _ in 0..12 {
+    for _ in 0..60 {
         if bootstrap_netcon(rcon_password).await.is_ok() {
             return Ok(());
         }
@@ -106,6 +106,15 @@ async fn execute_once(address: &str, port: u16, password: &str, command: &str) -
     Ok(response)
 }
 
+fn response_is_error(response: &str) -> bool {
+    let lower = response.to_ascii_lowercase();
+    lower.contains("not running")
+        || lower.contains("can't")
+        || lower.contains("cannot")
+        || lower.contains("unknown command")
+        || lower.contains("couldn't")
+}
+
 /// Bring a freshly started server fully online:
 /// 1. set `rcon_password` through netcon (the image ignores its own env var),
 /// 2. load the configured map (L4D2 otherwise stays hibernating and A2S never answers),
@@ -123,11 +132,14 @@ pub async fn initialize_after_start(
         return Ok(());
     }
     let mut last_error = String::new();
-    for _ in 0..40 {
+    for _ in 0..120 {
         if bootstrap_netcon(password).await.is_ok() {
             let mut commands = vec![
                 format!("map {map}"),
                 format!("hostname \"{hostname}\""),
+                // Direct connects from the in-game console are blocked by default.
+                "sv_allow_lobby_connect_only 0".to_string(),
+                "sv_lan 0".to_string(),
                 format!("motd_enabled {}", u8::from(motd_enabled)),
             ];
             if let Ok(group) = steam_group.trim().parse::<u64>()
@@ -138,7 +150,13 @@ pub async fn initialize_after_start(
             let mut ok = true;
             for cmd in commands {
                 match command(address, port, password, &cmd).await {
-                    Ok(_) => {}
+                    Ok(response) => {
+                        if response_is_error(&response) {
+                            last_error = format!("{cmd}: {response}");
+                            ok = false;
+                            break;
+                        }
+                    }
                     Err(error) => {
                         last_error = error.to_string();
                         ok = false;
@@ -155,7 +173,7 @@ pub async fn initialize_after_start(
         sleep(Duration::from_secs(2)).await;
     }
     Err(Error::Rcon(format!(
-        "could not initialize server after 100 seconds: {last_error}"
+        "could not initialize server after 600 seconds: {last_error}"
     )))
 }
 
@@ -196,6 +214,13 @@ mod tests {
     #[test]
     fn netcon_password_is_fixed() {
         assert_eq!(NETCON_PASSWORD, "serverbox-netcon");
+    }
+
+    #[test]
+    fn recognizes_rcon_error_text() {
+        assert!(response_is_error("Can't changelevel, not running server"));
+        assert!(response_is_error("Unknown command \"foo\""));
+        assert!(!response_is_error(""));
     }
 
     #[test]

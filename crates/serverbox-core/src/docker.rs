@@ -52,8 +52,8 @@ pub struct DockerClient {
 impl DockerClient {
     /// Connect through the local Docker Engine (named pipe on Windows).
     pub fn connect() -> Result<Self> {
-        let inner =
-            Docker::connect_with_local_defaults()?.with_timeout(std::time::Duration::from_secs(30));
+        let inner = Docker::connect_with_local_defaults()?
+            .with_timeout(std::time::Duration::from_secs(300));
         Ok(Self { inner })
     }
 
@@ -266,13 +266,13 @@ impl DockerClient {
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let options = StopContainerOptionsBuilder::default().t(30).build();
+        let options = StopContainerOptionsBuilder::default().t(300).build();
         self.inner.stop_container(name, Some(options)).await?;
         Ok(())
     }
 
     pub async fn restart(&self, name: &str) -> Result<()> {
-        let options = RestartContainerOptionsBuilder::default().t(30).build();
+        let options = RestartContainerOptionsBuilder::default().t(300).build();
         self.inner.restart_container(name, Some(options)).await?;
         Ok(())
     }

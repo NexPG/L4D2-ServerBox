@@ -14,7 +14,7 @@ pub mod rcon;
 pub mod status;
 pub mod steam;
 
-pub const VERSION: &str = "0.0.4-alpha";
+pub const VERSION: &str = "0.0.5-alpha";
 pub const AUTHOR: &str = "NexPG";
 pub const REPOSITORY: &str = "https://github.com/NexPG/L4D2-ServerBox";
 
@@ -26,7 +26,7 @@ mod tests {
 
     #[test]
     fn version_is_current() {
-        assert_eq!(VERSION, "0.0.4-alpha");
+        assert_eq!(VERSION, "0.0.5-alpha");
         assert_eq!(AUTHOR, "NexPG");
     }
 }
