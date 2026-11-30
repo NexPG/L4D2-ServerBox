@@ -516,6 +516,71 @@ pub fn ensure_default_motd(paths: &AppPaths, profile: &ServerProfile) -> Result<
     Ok(())
 }
 
+/// Cvars used by the 100-tick preset. `sm_cvar` variants are written for
+/// setups that later install SourceMod; plain variants work where exposed.
+const TICK_PRESET_CVARS: &[&str] = &[
+    "sv_minupdaterate",
+    "sv_maxupdaterate",
+    "sv_mincmdrate",
+    "sv_maxcmdrate",
+    "sv_minrate",
+    "sv_maxrate",
+    "net_splitpacket_maxrate",
+    "net_splitrate",
+    "fps_max",
+    "nb_update_frequency",
+    "sv_client_min_interp_ratio",
+    "sv_client_max_interp_ratio",
+];
+
+/// Apply a known-good tickrate preset to the profile and server.cfg.
+/// 100 tick also needs a tickrate enabler plugin (L4DToolZ / Competitive
+/// Rework) and SourceMod for hidden cvars; the preset writes both plain and
+/// `sm_cvar` lines so it works as soon as those are installed.
+pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8) -> Result<()> {
+    profile.tickrate = tick;
+    let path = paths.cfg_dir(&profile.id).join("server.cfg");
+    let text = if path.exists() {
+        read_text(&path)?
+    } else {
+        default_server_cfg(profile)
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    lines.retain(|line| {
+        let trimmed = line.trim_start();
+        let key = trimmed.strip_prefix("sm_cvar ").unwrap_or(trimmed);
+        !TICK_PRESET_CVARS.iter().any(|preset| {
+            key.starts_with(preset)
+                && key[preset.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+        })
+    });
+    if tick == 100 {
+        let values = [
+            ("sv_minupdaterate", "100"),
+            ("sv_maxupdaterate", "100"),
+            ("sv_mincmdrate", "100"),
+            ("sv_maxcmdrate", "100"),
+            ("sv_minrate", "100000"),
+            ("sv_maxrate", "100000"),
+            ("net_splitpacket_maxrate", "100000"),
+            ("net_splitrate", "2"),
+            ("fps_max", "0"),
+            ("nb_update_frequency", "0.01"),
+            ("sv_client_min_interp_ratio", "0"),
+            ("sv_client_max_interp_ratio", "0"),
+        ];
+        lines.push("// 100 tick preset — needs L4DToolZ + SourceMod for hidden cvars".to_string());
+        for (key, value) in values {
+            lines.push(format!("{key} {value}"));
+            lines.push(format!("sm_cvar {key} {value}"));
+        }
+    }
+    write_text(&path, &format!("{}\n", lines.join("\n")))
+}
+
 /// Copy an image into the server's MOTD image folder under a safe file name.
 /// Returns the stored file name.
 pub fn add_motd_image(paths: &AppPaths, id: &str, source: &Path) -> Result<String> {
@@ -716,6 +781,26 @@ mod tests {
         assert_eq!(loaded.max_players, 5, "cfg file is the source of truth");
         assert_eq!(loaded.steam_group, profile.steam_group);
         assert!(loaded.motd_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tick_preset_writes_and_removes_cvars() {
+        let dir = temp_dir("tick_preset");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        assert_eq!(profile.tickrate, 100);
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("sm_cvar nb_update_frequency 0.01"));
+        assert!(text.contains("sv_maxcmdrate 100"));
+
+        apply_tick_preset(&paths, &mut profile, 30).unwrap();
+        assert_eq!(profile.tickrate, 30);
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(!text.contains("nb_update_frequency"));
+        assert!(!text.contains("sv_maxcmdrate 100"));
         fs::remove_dir_all(dir).unwrap();
     }
 

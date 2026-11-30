@@ -94,6 +94,10 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group. A Steam Game Server Login Token (GSLT) is **not required** for L4D2: direct IP joins and `sv_steamgroup` work without one.
 
+If you test from the same Steam account that is already signed in to the game, Steam may reject the second session with **No Steam logon** — this is a Steam session limit, not a server fault. Test with a different account or ask a friend to join.
+
+The Config tab includes **30 tick (casual)** and **100 tick (competitive)** presets. The 100 tick preset writes the correct update/command rates, `nb_update_frequency`, split-packet and interp settings. True 100 tick also needs L4DToolZ (the vanilla game ignores `-tickrate 100`) and SourceMod for hidden cvars; the preset writes both plain and `sm_cvar` lines so it is ready once those plugins are installed. Expect roughly 3× the CPU of 30 tick.
+
 ## License
 
  GPL-3.0-only — Copyright (C) 2026 NexPG, author NexPG.

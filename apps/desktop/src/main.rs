@@ -1048,6 +1048,27 @@ impl ServerBoxApp {
         }
     }
 
+    fn apply_tickrate_preset(&mut self, tick: u8) {
+        if !self.dirty.is_empty() {
+            self.status = "Save or discard current changes before applying a preset".to_string();
+            return;
+        }
+        match config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
+            Ok(()) => {
+                if let Err(error) = self.paths.save_profile(&self.profile) {
+                    self.report_error("cannot save profile preset", error);
+                    return;
+                }
+                self.saved_profile = self.profile.clone();
+                self.refresh_config_files();
+                self.status = format!(
+                    "{tick} tick preset applied — recreate the container to use the new tickrate"
+                );
+            }
+            Err(error) => self.report_error("cannot apply tick preset", error),
+        }
+    }
+
     fn refresh_config_files(&mut self) {
         if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &self.profile) {
             self.report_error("cannot restore server.cfg settings", error);
@@ -1604,7 +1625,7 @@ impl ServerBoxApp {
         painter.text(
             egui::pos2(plot.min.x, plot.max.y + 7.0),
             egui::Align2::LEFT_CENTER,
-            "-600s",
+            "-10m",
             font.clone(),
             egui::Color32::GRAY,
         );
@@ -2473,6 +2494,23 @@ impl ServerBoxApp {
         ui.label(
             egui::RichText::new(
                 "Config changes apply on server restart. Launch arguments, Steam token/group and port require recreating the container.",
+            )
+            .small(),
+        );
+        ui.add_space(10.0);
+        ui.heading("Quick presets");
+        ui.horizontal(|ui| {
+            if ui.button("Preset: 30 tick (casual)").clicked() {
+                self.apply_tickrate_preset(30);
+            }
+            ui.add_space(8.0);
+            if ui.button("Preset: 100 tick (competitive)").clicked() {
+                self.apply_tickrate_preset(100);
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "100 tick needs L4DToolZ (tickrate enabler) and SourceMod for hidden cvars; the preset writes both plain and sm_cvar lines. Expect ~3x CPU and recreate the container.",
             )
             .small(),
         );
@@ -3402,7 +3440,7 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("L4D2 ServerBox")
-            .with_inner_size([1094.0, 891.0])
+            .with_inner_size([1094.0, 898.0])
             .with_min_inner_size(egui::vec2(820.0, 600.0))
             .with_position(egui::pos2(180.0, 80.0))
             .with_resizable(true)

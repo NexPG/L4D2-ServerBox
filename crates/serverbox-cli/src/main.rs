@@ -137,6 +137,11 @@ enum Commands {
         #[arg(long)]
         enabled: bool,
     },
+    /// Apply a 30 or 100 tick preset (writes server.cfg and the profile).
+    Preset {
+        #[arg(long)]
+        tickrate: u8,
+    },
     /// Show the selected server profile.
     Profile,
     /// List all server profiles.
@@ -490,6 +495,16 @@ async fn main() -> Result<()> {
             paths.save_profile(&profile)?;
             config::sync_cfg_from_profile(&paths, &profile)?;
             println!("MOTD {} for {}", enabled, profile.id);
+        }
+        Commands::Preset { tickrate } => {
+            if tickrate != 30 && tickrate != 100 {
+                return Err(Error::InvalidInput(
+                    "only 30 and 100 tick presets are supported".into(),
+                ));
+            }
+            config::apply_tick_preset(&paths, &mut profile, tickrate)?;
+            paths.save_profile(&profile)?;
+            println!("{tickrate} tick preset applied — recreate the container to apply");
         }
         Commands::Profile => {
             println!(
