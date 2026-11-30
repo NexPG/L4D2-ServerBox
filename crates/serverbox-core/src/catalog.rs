@@ -21,6 +21,14 @@ pub struct Campaign {
     pub chapters: Vec<Chapter>,
 }
 
+/// Fix legacy/incorrect internal map names from older profiles.
+pub fn normalize_map(map: &str) -> &str {
+    match map {
+        "c8m5_rooftops" => "c8m5_rooftop",
+        _ => map,
+    }
+}
+
 /// Official L4D2 campaign map names (`+map <name>` values), grouped by campaign.
 pub fn official_maps() -> &'static [&'static str] {
     &[
@@ -57,7 +65,7 @@ pub fn official_maps() -> &'static [&'static str] {
         "c8m2_subway",
         "c8m3_sewers",
         "c8m4_interior",
-        "c8m5_rooftops",
+        "c8m5_rooftop",
         "c9m1_alleys",
         "c9m2_lots",
         "c10m1_caves",

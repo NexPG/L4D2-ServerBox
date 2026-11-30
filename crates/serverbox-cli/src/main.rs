@@ -217,6 +217,7 @@ async fn main() -> Result<()> {
             "Warning: could not read server.cfg; using saved profile values instead. Edit the file in the Config tab to see the error."
         );
     }
+    profile.map = catalog::normalize_map(&profile.map).to_string();
 
     match cli.command {
         Commands::Doctor => {
@@ -283,6 +284,19 @@ async fn main() -> Result<()> {
         }
         Commands::Restart => {
             docker_client()?.restart(&profile.container_name).await?;
+            if let Err(error) = rcon::initialize_after_start(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                &profile.map,
+                &profile.hostname,
+                &profile.steam_group,
+                profile.motd_enabled,
+            )
+            .await
+            {
+                eprintln!("Warning: server restart initialization failed: {error}");
+            }
             println!("restarted {}", profile.container_name);
         }
         Commands::Remove => {

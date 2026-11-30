@@ -2,7 +2,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -144,7 +144,7 @@ struct ServerBoxApp {
     textures: HashMap<String, egui::TextureHandle>,
     no_texture: HashSet<String>,
     snapshot: Snapshot,
-    cpu_history: Vec<f32>,
+    cpu_history: VecDeque<(Instant, f32)>,
     last_snapshot: Instant,
 }
 
@@ -292,7 +292,7 @@ impl ServerBoxApp {
             textures: HashMap::new(),
             no_texture: HashSet::new(),
             snapshot: Snapshot::default(),
-            cpu_history: Vec::new(),
+            cpu_history: VecDeque::new(),
             last_snapshot: Instant::now() - Duration::from_secs(5),
         };
         app.players_edit = app.profile.max_players.to_string();
@@ -779,9 +779,14 @@ impl ServerBoxApp {
         while let Ok(snapshot) = self.srx.try_recv() {
             self.snapshot = snapshot;
             if let Some(cpu) = self.snapshot.resources.cpu_percent {
-                self.cpu_history.push(cpu);
-                if self.cpu_history.len() > 40 {
-                    self.cpu_history.remove(0);
+                let now = Instant::now();
+                self.cpu_history.push_back((now, cpu));
+                while self
+                    .cpu_history
+                    .front()
+                    .is_some_and(|(when, _)| now.duration_since(*when) > Duration::from_secs(600))
+                {
+                    self.cpu_history.pop_front();
                 }
             }
         }
@@ -891,6 +896,11 @@ impl ServerBoxApp {
     }
 
     fn refresh_campaigns(&mut self) {
+        let normalized = catalog::normalize_map(&self.profile.map).to_string();
+        if normalized != self.profile.map {
+            self.profile.map = normalized.clone();
+            self.saved_profile.map = normalized;
+        }
         let selected_map = self.profile.map.clone();
         // Only addons installed on the server provide maps to the list.
         let addon_dirs = vec![self.paths.addons_dir(&self.profile.id)];
@@ -1568,7 +1578,7 @@ impl ServerBoxApp {
         let max = self
             .cpu_history
             .iter()
-            .copied()
+            .map(|(_, value)| *value)
             .fold(100.0f32, f32::max)
             .max(100.0);
         for (label, y) in [
@@ -1591,11 +1601,10 @@ impl ServerBoxApp {
                 egui::Color32::GRAY,
             );
         }
-        let seconds = self.cpu_history.len().saturating_mul(5);
         painter.text(
             egui::pos2(plot.min.x, plot.max.y + 7.0),
             egui::Align2::LEFT_CENTER,
-            format!("-{seconds}s"),
+            "-600s",
             font.clone(),
             egui::Color32::GRAY,
         );
@@ -1610,13 +1619,13 @@ impl ServerBoxApp {
         if self.cpu_history.len() < 2 {
             return;
         }
+        let now = Instant::now();
         let points: Vec<egui::Pos2> = self
             .cpu_history
             .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                let x =
-                    plot.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * plot.width();
+            .map(|(when, value)| {
+                let elapsed = now.duration_since(*when).as_secs_f32().min(600.0);
+                let x = plot.max.x - (elapsed / 600.0) * plot.width();
                 let y = plot.max.y - (value / max).clamp(0.0, 1.0) * plot.height();
                 egui::pos2(x, y)
             })

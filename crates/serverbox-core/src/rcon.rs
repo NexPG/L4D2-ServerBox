@@ -115,10 +115,24 @@ fn response_is_error(response: &str) -> bool {
         || lower.contains("couldn't")
 }
 
+async fn wait_for_map(address: &str, port: u16, password: &str, map: &str) -> Result<()> {
+    let map = map.to_ascii_lowercase();
+    for _ in 0..30 {
+        let status = command(address, port, password, "status")
+            .await?
+            .to_ascii_lowercase();
+        if status.contains(&map) && status.contains("players") {
+            return Ok(());
+        }
+        sleep(Duration::from_secs(2)).await;
+    }
+    Err(Error::Rcon(format!("map {map} did not finish loading")))
+}
+
 /// Bring a freshly started server fully online:
 /// 1. set `rcon_password` through netcon (the image ignores its own env var),
-/// 2. load the configured map (L4D2 otherwise stays hibernating and A2S never answers),
-/// 3. apply the hostname (exec server.cfg is broken in this image).
+/// 2. load the configured map and wait for it (L4D2 otherwise stays hibernating),
+/// 3. apply hostname/connection settings after the map has finished loading.
 pub async fn initialize_after_start(
     address: &str,
     port: u16,
@@ -134,8 +148,25 @@ pub async fn initialize_after_start(
     let mut last_error = String::new();
     for _ in 0..120 {
         if bootstrap_netcon(password).await.is_ok() {
+            let map_result = command(address, port, password, &format!("map {map}")).await;
+            match map_result {
+                Ok(response) if response_is_error(&response) => {
+                    last_error = format!("map {map}: {response}");
+                    sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    last_error = error.to_string();
+                    sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+            }
+            if let Err(error) = wait_for_map(address, port, password, map).await {
+                last_error = error.to_string();
+                continue;
+            }
             let mut commands = vec![
-                format!("map {map}"),
                 format!("hostname \"{hostname}\""),
                 // Direct connects from the in-game console are blocked by default.
                 "sv_allow_lobby_connect_only 0".to_string(),
@@ -165,7 +196,21 @@ pub async fn initialize_after_start(
                 }
             }
             if ok {
-                return Ok(());
+                let lobby = command(address, port, password, "sv_allow_lobby_connect_only")
+                    .await
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let status = command(address, port, password, "status")
+                    .await
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if lobby.contains("= \"0\"") && status.contains(&map.to_ascii_lowercase()) {
+                    return Ok(());
+                }
+                last_error = format!(
+                    "verification failed (lobby={lobby:?}, map_loaded={})",
+                    status.contains(&map.to_ascii_lowercase())
+                );
             }
         } else {
             last_error = "netcon not ready".to_string();

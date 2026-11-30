@@ -10,8 +10,8 @@ use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
 use bollard::query_parameters::{
     CreateContainerOptionsBuilder, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RestartContainerOptionsBuilder,
-    StatsOptionsBuilder, StopContainerOptionsBuilder,
+    LogsOptionsBuilder, RemoveContainerOptionsBuilder, StatsOptionsBuilder,
+    StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 
@@ -266,15 +266,24 @@ impl DockerClient {
     }
 
     pub async fn stop(&self, name: &str) -> Result<()> {
-        let options = StopContainerOptionsBuilder::default().t(300).build();
-        self.inner.stop_container(name, Some(options)).await?;
+        let options = StopContainerOptionsBuilder::default().t(30).build();
+        if self.inner.stop_container(name, Some(options)).await.is_ok() {
+            return Ok(());
+        }
+        // Large VPK sets can make srcds ignore SIGTERM for a long time.
+        // Force-kill instead of leaving the GUI waiting on Docker.
+        self.inner
+            .kill_container(name, None)
+            .await
+            .map_err(Error::Docker)?;
         Ok(())
     }
 
     pub async fn restart(&self, name: &str) -> Result<()> {
-        let options = RestartContainerOptionsBuilder::default().t(300).build();
-        self.inner.restart_container(name, Some(options)).await?;
-        Ok(())
+        // Docker's restart endpoint waits for both stop and start and can hang
+        // with a busy srcds. Split it into two explicit operations.
+        self.stop(name).await?;
+        self.start(name).await
     }
 
     pub async fn remove(&self, name: &str) -> Result<()> {
