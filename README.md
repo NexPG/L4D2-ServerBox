@@ -96,7 +96,7 @@ Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your
 
 A Steam Game Server Login Token (GSLT) is **not required** for L4D2, but you can set one in the Server tab. A GSLT logs the dedicated server into Steam and can help if clients are rejected with **No Steam logon**. If you test from the same Steam account that is already signed in to the game, Steam may also reject the second session with **No Steam logon** — that is a Steam client session limit, not a server fault. Test with a different account or ask a friend to join.
 
-The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies the Competitive Rework-based 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source, SourceMod, TickrateEnabler, and Competitive Rework general fixes (`generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. Restart the server to apply. Expect roughly 3× the CPU of 30 tick.
+The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, Accelerator74 TickrateEnabler, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. Restart the server to apply. Expect roughly 3× the CPU of 30 tick.
 
 ## License
 

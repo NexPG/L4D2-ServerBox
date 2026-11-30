@@ -48,7 +48,7 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (first apply requires container recreate) |
 | `apply-resources` | Apply current limits to a running container |
 | `preset --tickrate 30\|100` | Apply the casual 30 tick or competitive 100 tick preset |
-| `install-100-tick-components` | Install MetaMod, SourceMod, TickrateEnabler and CR general fixes |
+| `install-100-tick-components` | Install MetaMod 1.12, SourceMod 1.12, TickrateEnabler and CR v1.0.0 general fixes |
 | `profile` | Print the selected profile as TOML |
 
 Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**

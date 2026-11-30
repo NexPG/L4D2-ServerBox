@@ -632,7 +632,10 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("sv_unlag_fixstuck", "1"),
             ("sv_forcepreload", "1"),
         ];
-        lines.push("// 100 tick preset (based on L4D2 Competitive Rework)".to_string());
+        lines.push(
+            "// 100 tick preset (CR master-aligned; see .dev-diary/2026-12-05-100tick-deep-research.md)"
+                .to_string(),
+        );
         lines.push(
             "// Needs TickrateEnabler MM:S extension; some cvars need SourceMod (sm_cvar)"
                 .to_string(),
