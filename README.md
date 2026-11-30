@@ -22,7 +22,9 @@ The `left4devops/l4d2` Docker image runs SteamCMD on first start with
 `login anonymous` and `app_update 222860` — the free Left 4 Dead 2 dedicated
 server package from Valve's Steam servers. **No Steam account or login is
 required.** No game files are bundled with this utility. The download happens
-inside the container.
+inside the container, once per container: removing the container also removes
+the installed game files, so the next `Create` downloads them again. Profiles,
+configs and addons live on the host and are not deleted with the container.
 
 ## What you need to configure
 

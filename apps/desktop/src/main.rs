@@ -1528,19 +1528,60 @@ impl ServerBoxApp {
     }
 
     fn cpu_graph(&self, ui: &mut egui::Ui) {
-        let size = egui::vec2(120.0, 28.0);
-        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter_at(rect);
+        let size = egui::vec2(180.0, 56.0);
+        let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter_at(outer);
+        let rect = outer.shrink2(egui::vec2(30.0, 14.0));
         painter.rect_stroke(
             rect,
-            4.0,
+            3.0,
             egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 72, 84)),
             egui::StrokeKind::Inside,
         );
+
+        let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
+        let max = self
+            .cpu_history
+            .iter()
+            .copied()
+            .fold(100.0f32, f32::max)
+            .max(100.0);
+        for fraction in [0.0, 0.5, 1.0] {
+            let y = rect.max.y - fraction * rect.height();
+            painter.line_segment(
+                [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+                egui::Stroke::new(
+                    1.0,
+                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 70),
+                ),
+            );
+            painter.text(
+                egui::pos2(rect.min.x - 3.0, y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{:.0}%", max * fraction),
+                font.clone(),
+                egui::Color32::GRAY,
+            );
+        }
+        let seconds = self.cpu_history.len().saturating_mul(5);
+        painter.text(
+            egui::pos2(rect.min.x, rect.max.y + 7.0),
+            egui::Align2::LEFT_CENTER,
+            format!("-{seconds}s"),
+            font.clone(),
+            egui::Color32::GRAY,
+        );
+        painter.text(
+            egui::pos2(rect.max.x, rect.max.y + 7.0),
+            egui::Align2::RIGHT_CENTER,
+            "now",
+            font.clone(),
+            egui::Color32::GRAY,
+        );
+
         if self.cpu_history.len() < 2 {
             return;
         }
-        let max = self.cpu_history.iter().copied().fold(1.0f32, f32::max);
         let points: Vec<egui::Pos2> = self
             .cpu_history
             .iter()
@@ -1548,7 +1589,7 @@ impl ServerBoxApp {
             .map(|(index, value)| {
                 let x =
                     rect.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * rect.width();
-                let y = rect.max.y - (value / max) * rect.height();
+                let y = rect.max.y - (value / max).clamp(0.0, 1.0) * rect.height();
                 egui::pos2(x, y)
             })
             .collect();
@@ -1630,6 +1671,7 @@ impl ServerBoxApp {
                         .unwrap_or_else(|| "n/a".to_string())
                 ));
                 ui.add_space(12.0);
+                ui.add_space(-18.0);
                 self.cpu_graph(ui);
             });
             if let Some((current, total)) = self.snapshot.install
@@ -2621,7 +2663,7 @@ impl ServerBoxApp {
         ui.add_space(10.0);
         ui.heading("How the server is installed");
         ui.label(
-            "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with anonymous login. No Steam account or login is required. The files are stored inside the container and are not redistributed with this utility.",
+            "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with anonymous login. No Steam account or login is required. The download happens once per container, not once per PC: if you remove the container, its installed game files are removed too and the next Create downloads them again. Your configs, profiles and addons stay on this PC.",
         );
         ui.label(
             "You only need to point the Addons tab at your installed Left 4 Dead 2 folder if you want to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be installed and running.",
