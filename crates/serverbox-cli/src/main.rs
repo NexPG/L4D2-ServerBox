@@ -170,11 +170,6 @@ enum Commands {
         #[arg(long)]
         password: String,
     },
-    /// Set the optional Steam Game Server Login Token (GSLT).
-    ServerSetGslt {
-        #[arg(long)]
-        token: String,
-    },
     /// Apply current memory/CPU limits to a running container.
     ApplyResources,
     /// Set Docker memory/CPU limits (requires container recreate for first apply).
@@ -563,12 +558,6 @@ async fn main() -> Result<()> {
             paths.save_profile(&profile)?;
             config::sync_cfg_from_profile(&paths, &profile)?;
             println!("RCON password saved for {}", profile.id);
-        }
-        Commands::ServerSetGslt { token } => {
-            profile.gslt_token = token.trim().to_string();
-            paths.save_profile(&profile)?;
-            config::sync_cfg_from_profile(&paths, &profile)?;
-            println!("GSLT saved for {}", profile.id);
         }
         Commands::ApplyResources => {
             let docker = docker_client()?;

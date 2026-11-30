@@ -43,7 +43,6 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `server-delete --id <id>` | Delete a profile definition (its data folder is kept) |
 | `server-set-port --port <port>` | Change the port of the selected profile |
 | `server-set-rcon --password <pwd>` | Set the RCON password |
-| `server-set-gslt --token <token>` | Set optional Steam Game Server Login Token |
 | `server-set-args -- <args...>` | Set extra launch arguments |
 | `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (first apply requires container recreate) |
 | `apply-resources` | Apply current limits to a running container |
@@ -125,8 +124,8 @@ For friends to join from outside your LAN:
 1. Forward **UDP 27015** (and TCP 27015 for the browser) on your router to this
    PC, and allow it in Windows Firewall.
 2. Set your **Steam group ID** in the Server tab to link the server to your
-   group. A Game Server Login Token (GSLT) is **not required** for L4D2: direct
-   IP joins and `sv_steamgroup` work without one.
+   group. L4D2 does not use the Source `sv_setsteamaccount` GSLT flow in the same
+   way as some other Source games; direct IP joins and `sv_steamgroup` work without it.
 3. Recreate the container after changing group/port. Netcon stays bound to
    `127.0.0.1` and is never exposed.
 

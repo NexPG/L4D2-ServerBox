@@ -497,8 +497,24 @@ impl ServerBoxApp {
         };
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let image = self.image.clone();
         self.dispatch("create", async move {
-            let id = docker.create_server(&profile, &paths).await?;
+            let mut create_result = docker.create_server(&profile, &paths).await;
+            if let Err(ref e) = create_result {
+                let msg = e.to_string().to_lowercase();
+                if msg.contains("no such image") || msg.contains("not found") {
+                    let _ = tx.send(format!("[pull] Pulling image {image}..."));
+                    let ptx = tx.clone();
+                    docker
+                        .pull_image(&image, move |line| {
+                            let _ = ptx.send(format!("[pull] {line}"));
+                        })
+                        .await?;
+                    create_result = docker.create_server(&profile, &paths).await;
+                }
+            }
+            let id = create_result?;
             docker.start(&profile.container_name).await?;
             let init = rcon::initialize_after_start(
                 "127.0.0.1",
@@ -520,6 +536,61 @@ impl ServerBoxApp {
         });
     }
 
+    fn apply_resources_live(&mut self) {
+        let Ok(docker) = DockerClient::connect() else {
+            let _ = self
+                .tx
+                .send("[resources] Error: Docker is not running".to_string());
+            return;
+        };
+        let name = self.profile.container_name.clone();
+        let memory = self.profile.memory_mb;
+        let cpu = self.profile.cpu_cores;
+        self.status = "Applying RAM/CPU limits live...".to_string();
+        self.dispatch("resources", async move {
+            docker.update_resources(&name, memory, cpu).await?;
+            Ok(format!(
+                "RAM/CPU limits applied live: {memory} MB / {cpu} cores"
+            ))
+        });
+    }
+
+    fn apply_live_rcon(&mut self) {
+        let port = self.profile.port;
+        let password = self.profile.rcon_password.clone();
+        let hostname = self.profile.hostname.clone();
+        let motd_enabled = self.profile.motd_enabled;
+        let steam_group = self.profile.steam_group.clone();
+        self.status = "Applying settings live via RCON...".to_string();
+        self.dispatch("live", async move {
+            rcon::command(
+                "127.0.0.1",
+                port,
+                &password,
+                &format!("hostname \"{hostname}\""),
+            )
+            .await?;
+            rcon::command(
+                "127.0.0.1",
+                port,
+                &password,
+                &format!("motd_enabled {}", if motd_enabled { 1 } else { 0 }),
+            )
+            .await?;
+            let group = steam_group.trim();
+            if !group.is_empty() {
+                let _ = rcon::command(
+                    "127.0.0.1",
+                    port,
+                    &password,
+                    &format!("sv_steamgroup {group}"),
+                )
+                .await;
+            }
+            Ok("Settings applied live via RCON".to_string())
+        });
+    }
+
     fn recreate_docker_container(&mut self) {
         self.pending_action = Some("recreate".to_string());
         if let Some(ctx) = &self.repaint {
@@ -533,12 +604,28 @@ impl ServerBoxApp {
         };
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let tx = self.tx.clone();
+        let image = self.image.clone();
         self.status = "Applying profile: recreating container...".to_string();
         self.dispatch("recreate", async move {
             if docker.exists(&profile.container_name).await {
                 docker.remove(&profile.container_name).await?;
             }
-            let id = docker.create_server(&profile, &paths).await?;
+            let mut create_result = docker.create_server(&profile, &paths).await;
+            if let Err(ref e) = create_result {
+                let msg = e.to_string().to_lowercase();
+                if msg.contains("no such image") || msg.contains("not found") {
+                    let _ = tx.send(format!("[pull] Pulling image {image}..."));
+                    let ptx = tx.clone();
+                    docker
+                        .pull_image(&image, move |line| {
+                            let _ = ptx.send(format!("[pull] {line}"));
+                        })
+                        .await?;
+                    create_result = docker.create_server(&profile, &paths).await;
+                }
+            }
+            let id = create_result?;
             docker.start(&profile.container_name).await?;
             let init = rcon::initialize_after_start(
                 "127.0.0.1",
@@ -710,6 +797,8 @@ impl ServerBoxApp {
                 return;
             }
         }
+        let old = self.saved_profile.clone();
+        let old_image = self.config.image.clone();
         self.config.image = self.image.clone();
         self.config.local_game_path = Some(PathBuf::from(self.local_game_path.trim()));
         match self
@@ -719,11 +808,35 @@ impl ServerBoxApp {
             .and_then(|_| config::sync_cfg_from_profile(&self.paths, &self.profile))
         {
             Ok(()) => {
-                self.saved_profile = self.profile.clone();
                 self.sync_profile_from_cfg();
                 self.refresh_config_files();
-                if self.snapshot.created {
+                let recreate_needed = !self.snapshot.created
+                    || old.container_name != self.profile.container_name
+                    || old.port != self.profile.port
+                    || old.tickrate != self.profile.tickrate
+                    || old.map != self.profile.map
+                    || old.game_mode != self.profile.game_mode
+                    || old.difficulty != self.profile.difficulty
+                    || old.max_players != self.profile.max_players
+                    || old.extra_args != self.profile.extra_args
+                    || old.rcon_password != self.profile.rcon_password
+                    || old.steam_group != self.profile.steam_group
+                    || old.disk_gb != self.profile.disk_gb
+                    || old_image != self.config.image;
+                let docker_update_needed = old.memory_mb != self.profile.memory_mb
+                    || old.cpu_cores != self.profile.cpu_cores;
+                let live_rcon_needed = old.hostname != self.profile.hostname
+                    || old.motd_enabled != self.profile.motd_enabled;
+                self.saved_profile = self.profile.clone();
+                if self.snapshot.created && recreate_needed {
                     self.recreate_docker_container();
+                } else if self.snapshot.created && docker_update_needed {
+                    self.apply_resources_live();
+                    if live_rcon_needed {
+                        self.apply_live_rcon();
+                    }
+                } else if self.snapshot.created && live_rcon_needed {
+                    self.apply_live_rcon();
                 } else {
                     self.status = "Settings saved".to_string();
                 }
@@ -1379,7 +1492,6 @@ impl ServerBoxApp {
             p.container_name != s.container_name
                 || p.rcon_password != s.rcon_password
                 || p.steam_group != s.steam_group
-                || p.gslt_token != s.gslt_token
                 || p.motd_enabled != s.motd_enabled
                 || p.port != s.port,
         );
@@ -2039,44 +2151,7 @@ impl ServerBoxApp {
                         ui.add_space(12.0);
                     }
                 });
-                ui.add_space(14.0);
-                ui.label("Image and monitoring");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let pull = ui.add_enabled(!self.pull_active, egui::Button::new("Pull image"));
-                    if pull
-                        .on_hover_text("Download or update the server image")
-                        .clicked()
-                    {
-                        let Ok(docker) = DockerClient::connect() else {
-                            self.status = "Docker is not running".to_string();
-                            return;
-                        };
-                        let image = self.image.clone();
-                        let tx = self.tx.clone();
-                        self.pull_active = true;
-                        self.pull_current = 0;
-                        self.pull_total = 0;
-                        self.pull_last_bytes = None;
-                        self.dispatch("pull", async move {
-                            docker
-                                .pull_image(&image, |line| {
-                                    let _ = tx.send(format!("[pull] {line}"));
-                                })
-                                .await?;
-                            Ok(format!("image ready: {image}"))
-                        });
-                    }
-                    ui.add_space(12.0);
-                    if ui
-                        .button("Refresh stats")
-                        .on_hover_text("Recheck Docker, players and resources")
-                        .clicked()
-                    {
-                        self.check_docker();
-                        self.refresh_snapshot();
-                    }
-                });
+
                 if self.pull_active || self.pull_total > 0 {
                     ui.add_space(8.0);
                     let fraction = if self.pull_total == 0 {
@@ -2211,20 +2286,6 @@ impl ServerBoxApp {
                     help(
                         ui,
                         "Numeric ID of your Steam group. Links the server to the group in the browser. Non-members can still join unless exclusivity is enabled in server.cfg.",
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label("GSLT token");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.gslt_token)
-                            .password(true)
-                            .hint_text("Optional — leave empty for anonymous")
-                            .desired_width(260.0),
-                    );
-                    help(
-                        ui,
-                        "Optional Steam Game Server Login Token. Not required for L4D2, but logging the server into Steam can help if clients are rejected with \"No Steam logon\". It does not fix connecting twice with the same Steam account — that is a Steam client limit.",
                     );
                 });
                 ui.add_space(10.0);
