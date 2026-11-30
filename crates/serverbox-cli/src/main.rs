@@ -243,6 +243,22 @@ async fn main() -> Result<()> {
             let docker = docker_client()?;
             let id = docker.create_server(&profile, &paths).await?;
             println!("created container {id}");
+            docker.start(&profile.container_name).await?;
+            println!("starting server and initializing RCON...");
+            if let Err(error) = rcon::initialize_after_start(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                &profile.map,
+                &profile.hostname,
+                &profile.steam_group,
+                profile.motd_enabled,
+            )
+            .await
+            {
+                eprintln!("Warning: server initialization failed: {error}");
+            }
+            println!("server ready");
         }
         Commands::Start => {
             docker_client()?.start(&profile.container_name).await?;

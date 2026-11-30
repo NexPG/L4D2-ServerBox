@@ -410,6 +410,24 @@ pub fn launch_desktop() -> Result<()> {
     Ok(())
 }
 
+/// Parse the last SteamCMD download progress line from container logs.
+/// Example: `Downloading update (575 of 42,739 KB)...`
+pub fn steamcmd_progress(logs: &str) -> Option<(u64, u64)> {
+    for line in logs.lines().rev() {
+        let start = line.find("Downloading update (")? + "Downloading update (".len();
+        let rest = &line[start..];
+        let end = rest.find(" KB)")?;
+        let pair = &rest[..end];
+        let (current, total) = pair.split_once(" of ")?;
+        let current = current.replace(',', "").trim().parse::<u64>().ok()?;
+        let total = total.replace(',', "").trim().parse::<u64>().ok()?;
+        if total > 0 {
+            return Some((current, total));
+        }
+    }
+    None
+}
+
 /// Ensure a path is usable as a Docker bind source before creating a server.
 pub fn validate_bind_source(path: &Path) -> Result<()> {
     if !path.exists() {
@@ -419,4 +437,19 @@ pub fn validate_bind_source(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_steamcmd_progress() {
+        let logs = "line\nDownloading update (575 of 42,739 KB)...\nother\nDownloading update (1234 of 42,739 KB)...";
+        assert_eq!(steamcmd_progress(logs), Some((1234, 42739)));
+        assert_eq!(
+            steamcmd_progress("Success! App '222860' fully installed."),
+            None
+        );
+    }
 }

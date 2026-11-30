@@ -45,6 +45,7 @@ struct Snapshot {
     created: bool,
     resources: ResourceStats,
     query: QueryStatus,
+    install: Option<(u64, u64)>,
 }
 
 struct ServerBoxApp {
@@ -373,11 +374,21 @@ impl ServerBoxApp {
                     Ok(address) => status::query(address).await,
                     Err(_) => QueryStatus::default(),
                 };
+                let install = if created {
+                    docker
+                        .logs(&name, 40)
+                        .await
+                        .ok()
+                        .and_then(|logs| docker::steamcmd_progress(&logs))
+                } else {
+                    None
+                };
                 Snapshot {
                     state,
                     created,
                     resources,
                     query,
+                    install,
                 }
             })
             .await
@@ -468,7 +479,11 @@ impl ServerBoxApp {
         });
     }
 
-    fn create_docker_container(&self) {
+    fn create_docker_container(&mut self) {
+        self.pending_action = Some("create".to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
         let Ok(docker) = DockerClient::connect() else {
             let _ = self
                 .tx
@@ -1514,77 +1529,18 @@ impl ServerBoxApp {
 
     fn cpu_graph(&self, ui: &mut egui::Ui) {
         let size = egui::vec2(120.0, 28.0);
-        let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let painter = ui.painter_at(outer);
-        let rect = outer.shrink2(egui::vec2(26.0, 12.0));
-        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 24, 28));
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
         painter.rect_stroke(
             rect,
             4.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)),
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 72, 84)),
             egui::StrokeKind::Inside,
         );
-
-        let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
-        let max_value = self
-            .cpu_history
-            .iter()
-            .copied()
-            .fold(100.0f32, f32::max)
-            .max(100.0);
-        for step in 0..=2 {
-            let fraction = step as f32 / 2.0;
-            let y = rect.max.y - fraction * rect.height();
-            painter.line_segment(
-                [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 60),
-                ),
-            );
-            painter.text(
-                egui::pos2(rect.min.x - 4.0, y),
-                egui::Align2::RIGHT_CENTER,
-                format!("{:.0}%", max_value * fraction),
-                font.clone(),
-                egui::Color32::GRAY,
-            );
-        }
-        let seconds = self.cpu_history.len().saturating_mul(5);
-        for step in 0..=2 {
-            let fraction = step as f32 / 2.0;
-            let x = rect.min.x + fraction * rect.width();
-            painter.line_segment(
-                [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 40),
-                ),
-            );
-            let label = if step == 2 {
-                "now".to_string()
-            } else {
-                format!("-{}s", seconds)
-            };
-            painter.text(
-                egui::pos2(x, rect.max.y + 8.0),
-                egui::Align2::CENTER_CENTER,
-                label,
-                font.clone(),
-                egui::Color32::GRAY,
-            );
-        }
-        painter.text(
-            egui::pos2(outer.min.x + 2.0, outer.min.y + 6.0),
-            egui::Align2::LEFT_TOP,
-            "CPU",
-            font.clone(),
-            egui::Color32::from_rgb(90, 190, 255),
-        );
-
         if self.cpu_history.len() < 2 {
             return;
         }
+        let max = self.cpu_history.iter().copied().fold(1.0f32, f32::max);
         let points: Vec<egui::Pos2> = self
             .cpu_history
             .iter()
@@ -1592,7 +1548,7 @@ impl ServerBoxApp {
             .map(|(index, value)| {
                 let x =
                     rect.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * rect.width();
-                let y = rect.max.y - (value / max_value).clamp(0.0, 1.0) * rect.height();
+                let y = rect.max.y - (value / max) * rect.height();
                 egui::pos2(x, y)
             })
             .collect();
@@ -1673,9 +1629,23 @@ impl ServerBoxApp {
                         .map(|v| format!("{v:.0}"))
                         .unwrap_or_else(|| "n/a".to_string())
                 ));
+                ui.add_space(12.0);
+                self.cpu_graph(ui);
             });
-            ui.add_space(6.0);
-            self.cpu_graph(ui);
+            if let Some((current, total)) = self.snapshot.install
+                && current < total
+            {
+                ui.add_space(6.0);
+                let width = (ui.available_width() - 12.0).max(200.0);
+                ui.add_sized(
+                    [width, 18.0],
+                    egui::ProgressBar::new(current as f32 / total as f32).text(format!(
+                        "Installing server: {} / {} MB",
+                        current / 1000,
+                        total / 1000
+                    )),
+                );
+            }
         });
 
         ui.add_space(12.0);
@@ -2012,6 +1982,18 @@ impl ServerBoxApp {
                         }
                     });
                     ui.add_space(8.0);
+                    if let Some(action) = &self.pending_action {
+                        let text = match action.as_str() {
+                            "create" => "Creating container and installing the server...",
+                            "remove" => "Removing container...",
+                            "start" => "Starting...",
+                            "stop" => "Stopping...",
+                            "restart" => "Restarting...",
+                            _ => "Working...",
+                        };
+                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
+                        ui.add_space(6.0);
+                    }
                     ui.horizontal(|ui| {
                         let create = ui.add_enabled(
                             !self.snapshot.created,
@@ -2041,6 +2023,12 @@ impl ServerBoxApp {
 
     fn addons_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Addons");
+        ui.label(
+            egui::RichText::new(
+                "Server addons are stored in this profile's folder on this PC, not inside the Docker container — they remain here after Remove container.",
+            )
+            .small(),
+        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
