@@ -517,11 +517,12 @@ async fn main() -> Result<()> {
             println!("{tickrate} tick preset applied — recreate the container to apply");
         }
         Commands::Install100TickComponents => {
-            let report =
-                serverbox_core::tickrate::install_100tick_components(&paths, &profile.id, |msg| {
-                    println!("{msg}")
-                })
-                .await?;
+            let report = serverbox_core::tickrate::install_100tick_components(
+                &paths,
+                &profile.id,
+                |done, total, msg| println!("[{done}/{total}] {msg}"),
+            )
+            .await?;
             println!(
                 "installed: {}, {}, {}, {}",
                 report.metamod, report.sourcemod, report.tickrate_enabler, report.tickrate_fixes

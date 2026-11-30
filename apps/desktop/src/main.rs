@@ -119,6 +119,10 @@ struct ServerBoxApp {
     sync_total: usize,
     syncing: bool,
     addons_restart_notice: bool,
+    install_100tick_active: bool,
+    install_100tick_done: usize,
+    install_100tick_total: usize,
+    install_100tick_status: String,
 
     new_hostname: String,
 
@@ -268,6 +272,10 @@ impl ServerBoxApp {
             sync_total: 0,
             syncing: false,
             addons_restart_notice: false,
+            install_100tick_active: false,
+            install_100tick_done: 0,
+            install_100tick_total: 0,
+            install_100tick_status: String::new(),
             new_hostname: String::new(),
             saved_profile: profile.clone(),
             config_files: Vec::new(),
@@ -697,12 +705,34 @@ impl ServerBoxApp {
                     self.refresh_campaigns();
                 }
             }
-            self.status = message.clone();
+            if let Some(body) = message.strip_prefix("[tickrate-progress] ") {
+                if let Some((counts, text)) = body.split_once(' ')
+                    && let Some((done, total)) = counts.split_once('/')
+                    && let (Ok(done), Ok(total)) = (done.parse::<usize>(), total.parse::<usize>())
+                {
+                    self.install_100tick_done = done;
+                    self.install_100tick_total = total;
+                    self.install_100tick_status = text.to_string();
+                    self.install_100tick_active = true;
+                }
+                self.status = format!("[tickrate] {body}");
+            } else {
+                self.status = message.clone();
+            }
             if message.starts_with("[sync]")
                 || message.starts_with("[install]")
                 || message.starts_with("[copy]")
+                || message.starts_with("[tickrate]")
             {
                 refresh = true;
+            }
+            if message.starts_with("[tickrate] ")
+                && (message.contains("installed") || message.contains("Error:"))
+            {
+                self.install_100tick_active = false;
+                if message.contains("installed") {
+                    self.install_100tick_done = self.install_100tick_total;
+                }
             }
             if let Some(body) = message.strip_prefix("[docker] OK ") {
                 self.docker_ok = true;
@@ -1073,15 +1103,22 @@ impl ServerBoxApp {
     }
 
     fn install_100tick_components(&mut self) {
+        if self.install_100tick_active {
+            return;
+        }
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         let paths = self.paths.clone();
         let profile_id = self.profile.id.clone();
+        self.install_100tick_active = true;
+        self.install_100tick_done = 0;
+        self.install_100tick_total = 6;
+        self.install_100tick_status = "Starting...".to_string();
         self.status = "Installing 100 tick components...".to_string();
         self.runtime.spawn(async move {
             let ptx = tx.clone();
-            let report = move |msg: String| {
-                let _ = ptx.send(format!("[tickrate] {msg}"));
+            let report = move |done: usize, total: usize, msg: String| {
+                let _ = ptx.send(format!("[tickrate-progress] {done}/{total} {msg}"));
             };
             let message = match serverbox_core::tickrate::install_100tick_components(
                 &paths,
@@ -1101,6 +1138,27 @@ impl ServerBoxApp {
                 ctx.request_repaint();
             }
         });
+    }
+
+    fn setup_100tick_ideal(&mut self) {
+        if !self.dirty.is_empty() {
+            self.save_profile();
+            if self.status.starts_with("Error:") {
+                return;
+            }
+            self.dirty.clear();
+        }
+        self.apply_tickrate_preset(100);
+        if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
+            return;
+        }
+        if !serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id) {
+            self.install_100tick_components();
+        } else {
+            self.status =
+                "100 tick preset applied. Components already installed — restart server to apply."
+                    .to_string();
+        }
     }
 
     fn refresh_config_files(&mut self) {
@@ -2553,27 +2611,29 @@ impl ServerBoxApp {
                 self.apply_tickrate_preset(30);
             }
             ui.add_space(8.0);
-            if ui.button("Preset: 100 tick (competitive)").clicked() {
-                self.apply_tickrate_preset(100);
+            let setup_btn = ui.add_enabled(
+                !self.install_100tick_active,
+                egui::Button::new("Setup 100 tick (ideal)"),
+            ).on_hover_text("Applies 100 tick config + -tickrate 100 launch arg and installs required components (MetaMod, SourceMod, TickrateEnabler, TickrateFixes)");
+            if setup_btn.clicked() {
+                self.setup_100tick_ideal();
+            }
+            let installed = serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id);
+            if installed && !self.install_100tick_active {
+                ui.label(egui::RichText::new("All components installed").color(egui::Color32::from_rgb(120, 200, 120)));
             }
         });
-        ui.label(
-            egui::RichText::new(
-                "100 tick preset is based on L4D2 Competitive Rework rates. True 100 tick needs MetaMod:Source, SourceMod and a tickrate enabler extension; the preset writes plain and sm_cvar lines so cvars apply when those components are installed. Expect ~3x CPU and recreate the container.",
-            )
-            .small(),
-        );
-        ui.add_space(6.0);
-        if ui
-            .button("Install 100 tick components (MetaMod + SourceMod + TickrateEnabler)")
-            .on_hover_text("Downloads and installs Linux MM:S, SourceMod and TickrateEnabler into this server's addons/cfg folders")
-            .clicked()
-        {
-            self.install_100tick_components();
+        if self.install_100tick_active || self.install_100tick_total > 0 {
+            let total = self.install_100tick_total.max(1);
+            let done = self.install_100tick_done.min(total);
+            ui.add(
+                egui::ProgressBar::new(done as f32 / total as f32)
+                    .text(format!("{done}/{total} {}", self.install_100tick_status)),
+            );
         }
         ui.label(
             egui::RichText::new(
-                "Installs into the server's addons/cfg bind mounts. Restart the server after installation. TickrateEnabler unlocks -tickrate 100; SourceMod enables sm_cvar and plugin fixes.",
+                "100 tick preset is based on L4D2 Competitive Rework rates. Setup applies config, adds -tickrate 100, and installs MetaMod/SourceMod/TickrateEnabler/TickrateFixes if missing. Restart the server to apply.",
             )
             .small(),
         );

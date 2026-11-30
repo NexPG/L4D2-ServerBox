@@ -563,8 +563,29 @@ const TICK_PRESET_CVARS: &[&str] = &[
 /// 100 tick also needs a tickrate enabler (TickrateEnabler MM:S extension)
 /// and SourceMod for hidden cvars; the preset writes both plain and
 /// `sm_cvar` lines so it works as soon as those are installed.
+fn set_tickrate_arg(extra_args: &str, tick: u8) -> String {
+    let mut parts: Vec<String> = extra_args.split_whitespace().map(str::to_string).collect();
+    let mut i = 0;
+    while i < parts.len() {
+        if parts[i] == "-tickrate" {
+            parts.remove(i);
+            if i < parts.len() && parts[i].parse::<u16>().is_ok() {
+                parts.remove(i);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    if tick == 100 {
+        parts.push("-tickrate".to_string());
+        parts.push("100".to_string());
+    }
+    parts.join(" ")
+}
+
 pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8) -> Result<()> {
     profile.tickrate = tick;
+    profile.extra_args = set_tickrate_arg(&profile.extra_args, tick);
     let path = paths.cfg_dir(&profile.id).join("server.cfg");
     let text = if path.exists() {
         read_text(&path)?
@@ -576,6 +597,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
         let trimmed = line.trim_start();
         if trimmed.starts_with("// 100 tick preset")
             || trimmed.starts_with("// Needs TickrateEnabler")
+            || trimmed.eq_ignore_ascii_case("exec generalfixes.cfg")
         {
             return false;
         }
@@ -621,6 +643,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
         }
         // tick_door_speed is provided by TickrateFixes.smx (SourceMod plugin).
         lines.push("sm_cvar tick_door_speed 1.3".to_string());
+        lines.push("exec generalfixes.cfg".to_string());
     }
     write_text(&path, &format!("{}\n", lines.join("\n")))
 }

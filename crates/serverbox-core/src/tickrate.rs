@@ -103,13 +103,63 @@ fn install_from_extracted(extracted: &Path, addons_dir: &Path, cfg_dir: &Path) -
     Ok(())
 }
 
-/// Install MetaMod:Source, SourceMod, and TickrateEnabler into the server's
-/// bind-mounted addons/cfg directories. This enables true 100-tick operation
-/// on the left4devops/l4d2 Linux container.
+fn install_cr_general_fixes(extracted: &Path, addons_dir: &Path, cfg_dir: &Path) -> Result<()> {
+    // CR tarball may extract as ./addons or addons; normalize.
+    let root = if extracted.join("addons").exists() {
+        extracted.to_path_buf()
+    } else if extracted.join(".").join("addons").exists() {
+        extracted.join(".")
+    } else {
+        extracted.to_path_buf()
+    };
+    let cr_addons = root.join("addons");
+    let cr_cfg = root.join("cfg");
+
+    if cr_addons.exists() {
+        for entry in std::fs::read_dir(&cr_addons)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Skip stripper configs (competitive); keep metamod/sourcemod/l4dtoolz/tickrate.
+            if name == "stripper" {
+                continue;
+            }
+            let target = addons_dir.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_dir_contents(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+
+    if cr_cfg.exists() {
+        for entry in std::fs::read_dir(&cr_cfg)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // Keep our server.cfg/profile-managed config; skip competitive-only cfg trees.
+            if name == "server.cfg" || name == "cfgogl" || name == "stripper" {
+                continue;
+            }
+            let target = cfg_dir.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_dir_contents(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Install the full 100-tick component set into the server's bind-mounted
+/// addons/cfg directories: MetaMod:Source, SourceMod, TickrateEnabler/l4dtoolz,
+/// and L4D2 Competitive Rework general fixes (plugins, gamedata, extensions, cfg).
 pub async fn install_100tick_components(
     paths: &AppPaths,
     profile_id: &str,
-    report: impl Fn(String) + Send + 'static,
+    report: impl Fn(usize, usize, String) + Send + 'static,
 ) -> Result<InstallReport> {
     let addons_dir = paths.addons_dir(profile_id);
     let cfg_dir = paths.cfg_dir(profile_id);
@@ -121,35 +171,48 @@ pub async fn install_100tick_components(
     tokio::fs::create_dir_all(&tmp).await?;
 
     let result = async {
-        report("Resolving MetaMod:Source version...".to_string());
+        let total = 6usize;
+        let mut step = 0usize;
+        let mut progress = |msg: String| {
+            step += 1;
+            report(step, total, msg);
+        };
+
+        progress("Downloading Competitive Rework general fixes...".to_string());
+        let cr_url = "https://github.com/SirPlease/L4D2-Competitive-Rework/releases/download/v1.0.0/L4D2-Competitive-Rework-v1.0.0-linux.tar.gz";
+        let cr_archive = tmp.join("cr.tar.gz");
+        download_to(cr_url, &cr_archive).await?;
+        let cr_out = tmp.join("cr");
+        extract_archive(&cr_archive, &cr_out)?;
+        install_cr_general_fixes(&cr_out, &addons_dir, &cfg_dir)?;
+
+        progress("Resolving MetaMod:Source version...".to_string());
         let mms_file = fetch_text("https://mms.alliedmods.net/mmsdrop/1.12/mmsource-latest-linux")
             .await?
             .trim()
             .to_string();
         let mms_url = format!("https://mms.alliedmods.net/mmsdrop/1.12/{mms_file}");
-        report(format!("Downloading {mms_file}..."));
+        progress(format!("Downloading {mms_file}..."));
         let mms_archive = tmp.join(&mms_file);
         download_to(&mms_url, &mms_archive).await?;
         let mms_out = tmp.join("mms");
         extract_archive(&mms_archive, &mms_out)?;
         install_from_extracted(&mms_out, &addons_dir, &cfg_dir)?;
-        report("MetaMod:Source installed.".to_string());
 
-        report("Resolving SourceMod version...".to_string());
+        progress("Resolving SourceMod version...".to_string());
         let sm_file = fetch_text("https://sm.alliedmods.net/smdrop/1.12/sourcemod-latest-linux")
             .await?
             .trim()
             .to_string();
         let sm_url = format!("https://sm.alliedmods.net/smdrop/1.12/{sm_file}");
-        report(format!("Downloading {sm_file}..."));
+        progress(format!("Downloading {sm_file}..."));
         let sm_archive = tmp.join(&sm_file);
         download_to(&sm_url, &sm_archive).await?;
         let sm_out = tmp.join("sm");
         extract_archive(&sm_archive, &sm_out)?;
         install_from_extracted(&sm_out, &addons_dir, &cfg_dir)?;
-        report("SourceMod installed.".to_string());
 
-        report("Downloading TickrateEnabler...".to_string());
+        progress("Downloading TickrateEnabler...".to_string());
         let tick_file = "Tickrate-Enabler-l4d2-linux-42db945.zip".to_string();
         let tick_url = format!(
             "https://github.com/accelerator74/Tickrate-Enabler/releases/download/build/{tick_file}"
@@ -159,26 +222,39 @@ pub async fn install_100tick_components(
         let tick_out = tmp.join("tick");
         extract_archive(&tick_archive, &tick_out)?;
         install_from_extracted(&tick_out, &addons_dir, &cfg_dir)?;
-        report("TickrateEnabler installed.".to_string());
 
-        report("Downloading TickrateFixes.smx...".to_string());
-        let fixes_url = "https://raw.githubusercontent.com/SirPlease/L4D2-Competitive-Rework/master/addons/sourcemod/plugins/fixes/TickrateFixes.smx";
-        let fixes_dest = addons_dir.join("sourcemod").join("plugins").join("TickrateFixes.smx");
-        if let Some(parent) = fixes_dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        download_to(fixes_url, &fixes_dest).await?;
-        report("TickrateFixes.smx installed.".to_string());
+        progress("100 tick components installed.".to_string());
 
         Ok(InstallReport {
             metamod: mms_file,
             sourcemod: sm_file,
             tickrate_enabler: tick_file,
-            tickrate_fixes: "TickrateFixes.smx".to_string(),
+            tickrate_fixes: "CR generalfixes.cfg".to_string(),
         })
     }
     .await;
 
     let _ = tokio::fs::remove_dir_all(&tmp).await;
     result
+}
+
+/// Check whether the core 100-tick components are present in the server's addons.
+pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
+    let addons = paths.addons_dir(profile_id);
+    let cfg = paths.cfg_dir(profile_id);
+    let has_mm = addons.join("metamod.vdf").exists() || addons.join("metamod_x64.vdf").exists();
+    let has_sm = addons.join("sourcemod").join("bin").exists();
+    let has_tick = addons.join("tickrate_enabler.vdf").exists()
+        || addons.join("l4dtoolz").join("l4dtoolz_mm.so").exists()
+        || addons
+            .join("tickrate_enabler")
+            .join("tickrate_enabler.so")
+            .exists();
+    let has_fixes = cfg.join("generalfixes.cfg").exists()
+        || addons
+            .join("sourcemod")
+            .join("plugins")
+            .join("TickrateFixes.smx")
+            .exists();
+    has_mm && has_sm && has_tick && has_fixes
 }
