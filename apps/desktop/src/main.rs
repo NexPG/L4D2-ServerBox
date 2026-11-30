@@ -1527,13 +1527,15 @@ impl ServerBoxApp {
         });
     }
 
-    fn cpu_graph(&self, ui: &mut egui::Ui) {
-        let size = egui::vec2(180.0, 56.0);
-        let (outer, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    fn cpu_graph(&self, ui: &mut egui::Ui, outer: egui::Rect) {
         let painter = ui.painter_at(outer);
-        let rect = outer.shrink2(egui::vec2(30.0, 14.0));
+        let left = outer.min.x + 38.0;
+        let right = outer.max.x - 6.0;
+        let top = outer.min.y + 10.0;
+        let bottom = outer.max.y - 14.0;
+        let plot = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
         painter.rect_stroke(
-            rect,
+            plot,
             3.0,
             egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 72, 84)),
             egui::StrokeKind::Inside,
@@ -1546,33 +1548,36 @@ impl ServerBoxApp {
             .copied()
             .fold(100.0f32, f32::max)
             .max(100.0);
-        for fraction in [0.0, 0.5, 1.0] {
-            let y = rect.max.y - fraction * rect.height();
+        for (label, y) in [
+            ("100%", plot.min.y),
+            ("50%", plot.center().y),
+            ("0%", plot.max.y),
+        ] {
             painter.line_segment(
-                [egui::pos2(rect.min.x, y), egui::pos2(rect.max.x, y)],
+                [egui::pos2(plot.min.x, y), egui::pos2(plot.max.x, y)],
                 egui::Stroke::new(
                     1.0,
                     egui::Color32::from_rgba_unmultiplied(120, 140, 160, 70),
                 ),
             );
             painter.text(
-                egui::pos2(rect.min.x - 3.0, y),
+                egui::pos2(plot.min.x - 3.0, y),
                 egui::Align2::RIGHT_CENTER,
-                format!("{:.0}%", max * fraction),
+                label,
                 font.clone(),
                 egui::Color32::GRAY,
             );
         }
         let seconds = self.cpu_history.len().saturating_mul(5);
         painter.text(
-            egui::pos2(rect.min.x, rect.max.y + 7.0),
+            egui::pos2(plot.min.x, plot.max.y + 7.0),
             egui::Align2::LEFT_CENTER,
             format!("-{seconds}s"),
             font.clone(),
             egui::Color32::GRAY,
         );
         painter.text(
-            egui::pos2(rect.max.x, rect.max.y + 7.0),
+            egui::pos2(plot.max.x, plot.max.y + 7.0),
             egui::Align2::RIGHT_CENTER,
             "now",
             font.clone(),
@@ -1588,8 +1593,8 @@ impl ServerBoxApp {
             .enumerate()
             .map(|(index, value)| {
                 let x =
-                    rect.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * rect.width();
-                let y = rect.max.y - (value / max).clamp(0.0, 1.0) * rect.height();
+                    plot.min.x + index as f32 / (self.cpu_history.len() - 1) as f32 * plot.width();
+                let y = plot.max.y - (value / max).clamp(0.0, 1.0) * plot.height();
                 egui::pos2(x, y)
             })
             .collect();
@@ -1606,73 +1611,85 @@ impl ServerBoxApp {
 
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label("Docker");
-                if self.docker_ok {
-                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "OK");
-                } else {
-                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "OFFLINE");
-                    if ui.button("Launch Docker Desktop").clicked() {
-                        match docker::launch_desktop() {
-                            Ok(()) => self.status = "Docker Desktop is starting...".to_string(),
-                            Err(error) => self.status = format!("Error: {error}"),
+                let top = ui.cursor().min.y + 8.0;
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Docker");
+                        if self.docker_ok {
+                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "OK");
+                        } else {
+                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "OFFLINE");
+                            if ui.button("Launch Docker Desktop").clicked() {
+                                match docker::launch_desktop() {
+                                    Ok(()) => {
+                                        self.status = "Docker Desktop is starting...".to_string()
+                                    }
+                                    Err(error) => self.status = format!("Error: {error}"),
+                                }
+                            }
+                            if ui.button("Retry").clicked() {
+                                self.check_docker();
+                            }
                         }
-                    }
-                    if ui.button("Retry").clicked() {
-                        self.check_docker();
-                    }
-                }
-                ui.add_space(16.0);
-                ui.label("Server");
-                if !self.docker_ok {
-                    ui.colored_label(egui::Color32::GRAY, "UNKNOWN — start Docker to check");
-                } else if !self.snapshot.created {
-                    ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
-                } else if self.snapshot.state == "running" {
-                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "RUNNING");
-                } else {
-                    ui.colored_label(egui::Color32::from_rgb(255, 190, 90), "STOPPED");
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "Map: {}",
-                    self.snapshot
-                        .query
-                        .map
-                        .as_deref()
-                        .unwrap_or(&self.profile.map)
-                ));
-                ui.add_space(12.0);
-                ui.label(format!(
-                    "Players: {}/{}",
-                    self.snapshot.query.players.unwrap_or(0),
-                    self.snapshot
-                        .query
-                        .max_players
-                        .unwrap_or(self.profile.max_players)
-                ));
-                ui.add_space(12.0);
-                ui.label(format!(
-                    "CPU: ~{}%",
-                    self.snapshot
-                        .resources
-                        .cpu_percent
-                        .map(|v| format!("{v:.0}"))
-                        .unwrap_or_else(|| "n/a".to_string())
-                ));
-                ui.add_space(12.0);
-                ui.label(format!(
-                    "RAM: {} MB",
-                    self.snapshot
-                        .resources
-                        .memory_mb
-                        .map(|v| format!("{v:.0}"))
-                        .unwrap_or_else(|| "n/a".to_string())
-                ));
-                ui.add_space(12.0);
-                ui.add_space(-18.0);
-                self.cpu_graph(ui);
+                        ui.add_space(16.0);
+                        ui.label("Server");
+                        if !self.docker_ok {
+                            ui.colored_label(
+                                egui::Color32::GRAY,
+                                "UNKNOWN — start Docker to check",
+                            );
+                        } else if !self.snapshot.created {
+                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
+                        } else if self.snapshot.state == "running" {
+                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "RUNNING");
+                        } else {
+                            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), "STOPPED");
+                        }
+                    });
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Map: {}",
+                            self.snapshot
+                                .query
+                                .map
+                                .as_deref()
+                                .unwrap_or(&self.profile.map)
+                        ));
+                        ui.add_space(12.0);
+                        ui.label(format!(
+                            "Players: {}/{}",
+                            self.snapshot.query.players.unwrap_or(0),
+                            self.snapshot
+                                .query
+                                .max_players
+                                .unwrap_or(self.profile.max_players)
+                        ));
+                        ui.add_space(12.0);
+                        ui.label(format!(
+                            "CPU: ~{}%",
+                            self.snapshot
+                                .resources
+                                .cpu_percent
+                                .map(|v| format!("{v:.0}"))
+                                .unwrap_or_else(|| "n/a".to_string())
+                        ));
+                        ui.add_space(12.0);
+                        ui.label(format!(
+                            "RAM: {} MB",
+                            self.snapshot
+                                .resources
+                                .memory_mb
+                                .map(|v| format!("{v:.0}"))
+                                .unwrap_or_else(|| "n/a".to_string())
+                        ));
+                    });
+                });
+                let graph_x = ui.cursor().min.x + 12.0;
+                let graph =
+                    egui::Rect::from_min_size(egui::pos2(graph_x, top), egui::vec2(180.0, 48.0));
+                self.cpu_graph(ui, graph);
+                ui.allocate_rect(graph, egui::Sense::hover());
             });
             if let Some((current, total)) = self.snapshot.install
                 && current < total
