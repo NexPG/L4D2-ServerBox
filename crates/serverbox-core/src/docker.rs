@@ -894,11 +894,13 @@ mod tests {
 
     #[test]
     fn extra_args_carry_tickrate_and_never_exec() {
-        let mut profile = ServerProfile::default();
-        profile.tickrate = 100;
-        profile.max_players = 4;
-        profile.difficulty = "normal".to_string();
-        profile.extra_args = "+sv_lan 0".to_string();
+        let profile = ServerProfile {
+            tickrate: 100,
+            max_players: 4,
+            difficulty: "normal".to_string(),
+            extra_args: "+sv_lan 0".to_string(),
+            ..Default::default()
+        };
         let extra = extra_args_for(&profile);
         assert!(extra.contains("-tickrate 100"));
         assert!(extra.contains("+maxplayers 4"));
