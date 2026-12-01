@@ -274,18 +274,16 @@ pub async fn initialize_after_start(
                 last_error = error.to_string();
                 continue;
             }
-            let mut commands = vec![
+            let commands = vec![
                 format!("hostname \"{hostname}\""),
                 // Direct connects from the in-game console are blocked by default.
                 "sv_allow_lobby_connect_only 0".to_string(),
                 "sv_lan 0".to_string(),
                 format!("motd_enabled {}", u8::from(motd_enabled)),
+                // Empty or 0 disables the group; sent live so startup never
+                // depends on Steam matchmaking.
+                steam_group_command(steam_group),
             ];
-            if let Ok(group) = steam_group.trim().parse::<u64>()
-                && group > 0
-            {
-                commands.push(format!("sv_steamgroup {group}"));
-            }
             let mut ok = true;
             for cmd in commands {
                 match command(address, port, password, &cmd).await {
@@ -371,9 +369,27 @@ pub fn live_commands() -> &'static [&'static str] {
     ]
 }
 
+/// Live RCON command for the Steam group. An empty value or `0` disables it,
+/// which is the default: a group makes the server depend on Steam matchmaking.
+pub fn steam_group_command(group: &str) -> String {
+    match group.trim().parse::<u64>() {
+        Ok(id) if id > 0 => format!("sv_steamgroup {id}"),
+        _ => "sv_steamgroup 0".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steam_group_command_disables_on_empty_or_zero() {
+        assert_eq!(steam_group_command(""), "sv_steamgroup 0");
+        assert_eq!(steam_group_command("   "), "sv_steamgroup 0");
+        assert_eq!(steam_group_command("0"), "sv_steamgroup 0");
+        assert_eq!(steam_group_command("44934457"), "sv_steamgroup 44934457");
+        assert_eq!(steam_group_command(" 44934457 "), "sv_steamgroup 44934457");
+    }
 
     #[test]
     fn netcon_password_is_fixed() {

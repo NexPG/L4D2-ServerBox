@@ -170,6 +170,13 @@ $cases = @(
         Replace = 'lines.push("sv_consistency 1".to_string());'
         Test = 'config::tests::consistency_is_disabled_by_default_and_migrated'
         Why = 'consistency checking kicks players who use custom addons'
+    },
+    @{
+        File = 'crates/serverbox-core/src/rcon.rs'
+        Find = '_ => "sv_steamgroup 0".to_string(),'
+        Replace = '_ => "sv_steamgroup 1".to_string(),'
+        Test = 'rcon::tests::steam_group_command_disables_on_empty_or_zero'
+        Why = 'an empty Steam group field must disable the group'
     }
 )
 

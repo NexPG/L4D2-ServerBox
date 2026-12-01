@@ -2779,7 +2779,7 @@ impl ServerBoxApp {
                 ui.heading("Internet access");
                 ui.label(
                     egui::RichText::new(format!(
-                        "Friends connect to your public IP:{port}. Forward UDP and TCP {port} on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Changes are applied automatically.",
+                        "Friends connect to your public IP:{port}. Forward UDP and TCP {port} on your router and allow it in Windows Firewall. A Steam group is optional — leave it empty to disable — and the server stays visible on the LAN either way.",
                         port = self.profile.port
                     ))
                     .small(),
@@ -2789,11 +2789,12 @@ impl ServerBoxApp {
                     ui.label("Steam group ID");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile.steam_group)
-                            .desired_width(260.0),
+                            .desired_width(260.0)
+                            .hint_text("optional, leave empty to disable"),
                     );
                     help(
                         ui,
-                        "Numeric ID of your Steam group. Links the server to the group in the browser. Non-members can still join unless exclusivity is enabled in server.cfg.",
+                        "Optional. Numeric ID of your Steam group; it is applied live after the server starts and only affects browser/group listing. Leave it empty (or 0) to disable — the server works without it and is still visible on the LAN.",
                     );
                 });
                 ui.add_space(10.0);
