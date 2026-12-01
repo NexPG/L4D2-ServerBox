@@ -160,6 +160,7 @@ struct ServerBoxApp {
     textures: HashMap<String, egui::TextureHandle>,
     no_texture: HashSet<String>,
     snapshot: Snapshot,
+    snapshot_ready: bool,
     cpu_history: VecDeque<(Instant, f32)>,
     last_snapshot: Instant,
 }
@@ -324,6 +325,7 @@ impl ServerBoxApp {
             textures: HashMap::new(),
             no_texture: HashSet::new(),
             snapshot: Snapshot::default(),
+            snapshot_ready: false,
             cpu_history: VecDeque::new(),
             last_snapshot: Instant::now() - Duration::from_secs(5),
         };
@@ -1098,6 +1100,7 @@ impl ServerBoxApp {
         }
         while let Ok(snapshot) = self.srx.try_recv() {
             self.snapshot = snapshot;
+            self.snapshot_ready = true;
             if self.snapshot.created
                 && self.pending_action.is_none()
                 && !self.port_recreate_attempted
@@ -1308,7 +1311,6 @@ impl ServerBoxApp {
         self.textures.clear();
         self.no_texture.clear();
         self.load_addon_titles();
-        self.preload_addon_art();
     }
 
     fn refresh_server_addons(&mut self) {
@@ -1332,7 +1334,6 @@ impl ServerBoxApp {
         }
         self.last_addons_refresh = Instant::now();
         self.load_addon_titles();
-        self.preload_addon_art();
     }
 
     /// Parse the Workshop VPK headers off the UI thread. A large addon set
@@ -2121,10 +2122,142 @@ impl ServerBoxApp {
         ));
     }
 
+    /// One plain-language card at the top of the Overview: what is happening,
+    /// the address players use, and the single action a user needs next.
+    fn connection_card(&mut self, ui: &mut egui::Ui) {
+        let running = self.snapshot.state == "running";
+        let created = self.snapshot.created;
+        let (title, subtitle, color) = if !self.docker_ok {
+            (
+                "Docker is not running".to_string(),
+                "Start Docker Desktop once. ServerBox keeps everything else ready.".to_string(),
+                egui::Color32::from_rgb(255, 110, 110),
+            )
+        } else if !self.snapshot_ready {
+            (
+                "Checking the server...".to_string(),
+                "This takes a second on the first paint.".to_string(),
+                egui::Color32::GRAY,
+            )
+        } else if !created {
+            (
+                "Server is not set up yet".to_string(),
+                "One click creates the container with the 100 tick setup already applied."
+                    .to_string(),
+                egui::Color32::from_rgb(255, 190, 90),
+            )
+        } else if running {
+            (
+                "Server is running — ready to play".to_string(),
+                format!(
+                    "Map {} • {}/{} players • {} tick",
+                    self.snapshot
+                        .query
+                        .map
+                        .as_deref()
+                        .unwrap_or(&self.profile.map),
+                    self.snapshot.query.players.unwrap_or(0),
+                    self.snapshot
+                        .query
+                        .max_players
+                        .unwrap_or(self.profile.max_players),
+                    self.profile.tickrate
+                ),
+                egui::Color32::from_rgb(80, 220, 120),
+            )
+        } else {
+            (
+                "Server is stopped".to_string(),
+                "Start it to play. The map, 100 tick and player count are already saved."
+                    .to_string(),
+                egui::Color32::from_rgb(255, 190, 90),
+            )
+        };
+
+        egui::Frame::group(ui.style())
+            .inner_margin(16.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new(title).size(20.0).strong().color(color));
+                        ui.label(egui::RichText::new(subtitle).small());
+                        if running {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
+                                        .monospace()
+                                        .size(16.0),
+                                );
+                                if ui.button("Copy connect address").clicked() {
+                                    let endpoint = copy_endpoint(&self.ip, self.profile.port);
+                                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                        let _ = clipboard.set_text(endpoint.clone());
+                                    }
+                                    ui.ctx().copy_text(endpoint);
+                                    self.copy_toast = Some(Instant::now());
+                                }
+                                if self
+                                    .copy_toast
+                                    .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                                {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(80, 220, 120),
+                                        "Copied",
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !self.docker_ok {
+                            if ui.button("Retry").clicked() {
+                                self.check_docker();
+                            }
+                            if ui.button("Start Docker Desktop").clicked() {
+                                match docker::launch_desktop() {
+                                    Ok(()) => {
+                                        self.status = "Docker Desktop is starting...".to_string()
+                                    }
+                                    Err(error) => self.status = format!("Error: {error}"),
+                                }
+                            }
+                        } else if !created {
+                            if ui
+                                .button(egui::RichText::new("Set up server").strong())
+                                .clicked()
+                            {
+                                self.tab = Tab::Containers;
+                            }
+                        } else if running {
+                            if ui.button("Stop").clicked() {
+                                self.docker_action("stop", "stop");
+                            }
+                        } else if ui
+                            .button(egui::RichText::new("Start server").strong())
+                            .clicked()
+                        {
+                            self.docker_action("start", "start");
+                        }
+                        if let Some(action) = &self.pending_action {
+                            let text = match action.as_str() {
+                                "stop" => "Stopping...",
+                                "start" => "Starting...",
+                                _ => "Working...",
+                            };
+                            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
+                        }
+                    });
+                });
+            });
+    }
+
     fn dashboard(&mut self, ui: &mut egui::Ui) {
         ui.set_width(ui.available_width());
         ui.heading(format!("Server: {}", self.profile.hostname));
         ui.add_space(8.0);
+        self.connection_card(ui);
+        ui.add_space(12.0);
 
         ui.group(|ui| {
             ui.horizontal(|ui| {
@@ -2584,16 +2717,8 @@ impl ServerBoxApp {
         ui.heading("Addons");
         ui.label(
             egui::RichText::new(
-                "Server addons are stored in this profile's folder on this PC, not inside the Docker container — they remain here after Remove container.",
-            )
-            .small(),
-        );
-        ui.label(
-            egui::RichText::new(
-                "Workshop VPKs without maps are client-only (skins, HUD, models). They are marked below and skipped on the dedicated server; only map/campaign VPKs are copied.",
-            )
-            .small()
-            .color(egui::Color32::from_rgb(255, 190, 120)),
+                "The server only needs map and campaign packs. Everything else (skins, HUD, models, sounds) stays in your game and is never copied — that is what keeps the server stable.",
+            ),
         );
         ui.add_space(6.0);
 
@@ -2624,10 +2749,14 @@ impl ServerBoxApp {
             let server = self.paths.addons_dir(&self.profile.id);
             let backups = self.paths.backups_dir(&self.profile.id);
             let ptx = self.ptx.clone();
-            let sync = ui.add_enabled(
-                !self.local_addons.is_empty() && !self.syncing,
-                egui::Button::new("Sync all from game"),
-            );
+            let sync = ui
+                .add_enabled(
+                    !self.local_addons.is_empty() && !self.syncing,
+                    egui::Button::new("Copy maps from my game").min_size(egui::vec2(0.0, 28.0)),
+                )
+                .on_hover_text(
+                    "Copies only map and campaign packs. Visual addons stay in your game.",
+                );
             if sync.clicked() {
                 self.syncing = true;
                 self.sync_done = 0;
@@ -2642,13 +2771,44 @@ impl ServerBoxApp {
             }
         });
 
-        if self.art_total > 0 {
-            ui.add(
-                egui::ProgressBar::new(self.art_loaded as f32 / self.art_total as f32).text(
-                    format!("Loading addon art {}/{}", self.art_loaded, self.art_total),
-                ),
+        // Plain summary of what the server has, without opening Advanced.
+        let mut map_packs: Vec<String> = self
+            .server_addons
+            .iter()
+            .filter(|entry| !self.server_client_only.contains(&entry.path))
+            .map(|entry| title_for(&entry.path, &self.addon_titles))
+            .collect();
+        map_packs.sort();
+        ui.add_space(6.0);
+        if map_packs.is_empty() {
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 190, 90),
+                "No map packs on the server yet. Click \"Copy maps from my game\".",
             );
-            ui.ctx().request_repaint();
+        } else {
+            let shown: Vec<String> = map_packs.iter().take(3).cloned().collect();
+            let extra = map_packs.len().saturating_sub(shown.len());
+            let mut text = format!("On the server: {}", shown.join(", "));
+            if extra > 0 {
+                text.push_str(&format!(" and {extra} more"));
+            }
+            ui.label(
+                egui::RichText::new(text)
+                    .small()
+                    .color(egui::Color32::from_rgb(80, 220, 120)),
+            );
+        }
+        if !self.game_path_is_valid() && !self.local_game_path.trim().is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 110, 110),
+                    "Left 4 Dead 2 folder not found.",
+                );
+                if ui.button("Auto-detect").clicked() {
+                    self.detect_game();
+                }
+            });
         }
 
         let dropped: Vec<PathBuf> = ui
@@ -2666,6 +2826,18 @@ impl ServerBoxApp {
             self.install_paths(dropped);
         }
 
+        ui.add_space(8.0);
+        let advanced = egui::CollapsingHeader::new("Advanced: manage every addon file")
+            .default_open(false)
+            .show(ui, |ui| {
+        if self.art_total > 0 {
+            ui.add(
+                egui::ProgressBar::new(self.art_loaded as f32 / self.art_total as f32).text(
+                    format!("Loading addon art {}/{}", self.art_loaded, self.art_total),
+                ),
+            );
+            ui.ctx().request_repaint();
+        }
         ui.columns(2, |columns| {
             columns[0].group(|ui| {
                 ui.label("Local game folder");
@@ -2873,6 +3045,10 @@ impl ServerBoxApp {
                 }
             });
         });
+            });
+        if advanced.header_response.clicked() {
+            self.preload_addon_art();
+        }
 
         if !self.local_client_only_scanned && !self.local_addons.is_empty() {
             ui.add_space(8.0);
@@ -2885,16 +3061,15 @@ impl ServerBoxApp {
         if !self.local_client_only.is_empty() {
             ui.add_space(10.0);
             ui.separator();
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 190, 120),
-                format!(
-                    "Client-only Workshop addons ({}): kept for the game client, not loaded on the dedicated server",
-                    self.local_client_only.len()
-                ),
-            );
+            egui::CollapsingHeader::new(format!(
+                "{} addons stay in your game (not copied to the server)",
+                self.local_client_only.len()
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Your game client still uses these. A dedicated server only needs map/campaign VPKs; loading client-only skins, HUD or model VPKs can crash it. Map/campaign addons remain loaded.",
+                    "Your game client uses them normally. A dedicated server only needs map and campaign packs; loading skins, HUD or model addons there can crash it.",
                 )
                 .small(),
             );
@@ -2902,23 +3077,24 @@ impl ServerBoxApp {
             paths.sort();
             egui::ScrollArea::vertical()
                 .id_salt("client_only_addons")
-                .max_height(160.0)
+                .max_height(220.0)
                 .show(ui, |ui| {
                     for path in paths {
                         let title = title_for(&path, &self.addon_titles);
                         ui.label(format!("- {title} ({path})"));
                     }
                 });
+            });
         }
         if self.snapshot.crash {
             ui.add_space(10.0);
             ui.colored_label(
                 egui::Color32::from_rgb(255, 110, 110),
-                "The server crashed while loading addons.",
+                "The server stopped unexpectedly.",
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "Last map: {}. Client-only VPKs are listed above. If the crash persists, disable the last map/campaign addon in the server column and restart.",
+                    "Last map: {}. Visual addons are not the cause because they never reach the server. Open Advanced and disable the map pack you added last, then start the server again.",
                     self.snapshot
                         .query
                         .map

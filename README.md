@@ -23,7 +23,7 @@
 
 - **One server in one container.** Profiles are named sets of config and launch arguments, not multiple containers.
 - **Full Docker lifecycle** — pull, create, start, stop, restart, remove, live RAM/CPU limits and progress indicators.
-- **Addon sync** from your installed game: copy selected, delete selected, sync all, real Workshop titles and artwork, progress bar for 400+ addons.
+- **Addon sync** from your installed game: one click copies only map and campaign packs, everything visual stays in your game, with real Workshop titles, artwork, progress and an advanced per-file view.
 - **MOTD editor** with HTML preview, uploaded images and an enable/disable switch stored in `server.cfg`.
 - **Two-way config sync** — values you change in the GUI are written to `server.cfg`, and edits made in the text file appear in the GUI.
 - **RCON console** with history and self-healing authentication; A2S status (map, players, CPU, RAM).
@@ -34,7 +34,7 @@
 
 ### Overview
 
-Server health at a glance: Docker status, container state, map, players, CPU/RAM with a compact graph, IP/port and lifecycle buttons. Quick settings edit the most-used values; changes are saved explicitly.
+Server health at a glance: a status card at the top says whether the server is running, shows the connect address with one-click copy, and offers the single next action (start, stop, set up, or start Docker). Below it: map, players, CPU/RAM with a compact graph, and quick settings for the most-used values.
 
 ![Overview](docs/screenshots/overview.png)
 
@@ -46,7 +46,9 @@ Container settings, RAM/CPU/disk limits, RCON password (with hold-to-reveal), St
 
 ### Addons
 
-Two synchronized lists: addons in your local game and addons on the server. Select and copy/delete, or sync everything. Workshop titles, preview images, a progress bar and a restart reminder are shown. Server addon files live on this PC, so they remain after the container is removed.
+The server never receives your whole Workshop library. Only **map and campaign packs** are copied — the VPKs that actually contain a `maps/*.bsp`. Everything else (skins, HUD, models, sounds, weapon scripts) stays in your game and is listed under "N addons stay in your game". This is the recommended split for L4D2: a dedicated server does not need cosmetic content, and a large client library mounted on `srcds` makes it unstable.
+
+One big **Copy maps from my game** button does the right thing, the page shows which map packs are on the server, and all raw file management (per-file copy, delete, enable/disable) lives under **Advanced**. If a second `.vpk` is dropped onto the page or picked with **Choose .vpk file**, it is installed and enabled immediately.
 
 ![Addons](docs/screenshots/addons.png)
 
