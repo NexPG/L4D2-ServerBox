@@ -329,6 +329,7 @@ async fn main() -> Result<()> {
             let docker = docker_client()?;
             ensure_100tick_components(&profile, &paths).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
+            docker.restart(&profile.container_name).await?;
             let report = docker
                 .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
                 .await?;

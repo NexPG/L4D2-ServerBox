@@ -557,6 +557,9 @@ impl ServerBoxApp {
             let mut note = String::new();
             match action {
                 "start" | "restart" => {
+                    if action == "restart" {
+                        docker.restart(&name).await?;
+                    }
                     let ptx = tx.clone();
                     let report = docker
                         .ensure_online(&profile, &paths, docker::ONLINE_TIMEOUT, move |msg| {
