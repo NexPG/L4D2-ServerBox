@@ -957,6 +957,39 @@ mod tests {
     }
 
     #[test]
+    fn tick_preset_preserves_custom_cvars_and_avoids_duplicates() {
+        let dir = temp_dir("tick_custom");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        let path = paths.cfg_dir(&profile.id).join("server.cfg");
+        let mut text = read_text(&path).unwrap();
+        text.push_str("\ntf_custom_cvar 42\n// my own comment\n");
+        write_text(&path, &text).unwrap();
+
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+
+        let text = read_text(&path).unwrap();
+        assert!(
+            text.contains("tf_custom_cvar 42"),
+            "custom cvars must survive"
+        );
+        assert!(text.contains("// my own comment"));
+        let plain = text
+            .lines()
+            .filter(|line| line.trim() == "sv_maxcmdrate 100")
+            .count();
+        let via_sm = text
+            .lines()
+            .filter(|line| line.trim() == "sm_cvar sv_maxcmdrate 100")
+            .count();
+        assert_eq!(plain, 1, "applying the preset twice must not duplicate it");
+        assert_eq!(via_sm, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tick_preset_restores_missing_block_for_100tick_profile() {
         let dir = temp_dir("tick_restore");
         let paths = AppPaths { root: dir.clone() };

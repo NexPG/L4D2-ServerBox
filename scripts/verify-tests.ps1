@@ -142,6 +142,13 @@ $cases = @(
         Replace = '"-tickrate 30 +maxplayers {} +z_difficulty {}"'
         Test = 'docker::tests::extra_args_carry_tickrate_and_never_exec'
         Why = 'the entrypoint must receive the profile tickrate'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'key.starts_with(preset)'
+        Replace = 'false'
+        Test = 'config::tests::tick_preset_preserves_custom_cvars_and_avoids_duplicates'
+        Why = 're-applying the tick preset must replace its lines, not duplicate them'
     }
 )
 
