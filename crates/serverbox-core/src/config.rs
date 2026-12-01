@@ -854,6 +854,44 @@ mod tests {
     }
 
     #[test]
+    fn tick_preset_restores_missing_block_for_100tick_profile() {
+        let dir = temp_dir("tick_restore");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        // Simulate a 100-tick profile whose server.cfg lost the tick block.
+        profile.tickrate = 100;
+        profile.extra_args = set_tickrate_arg(&profile.extra_args, 100);
+        write_text(
+            &paths.cfg_dir(&profile.id).join("server.cfg"),
+            &default_server_cfg(&profile),
+        )
+        .unwrap();
+        let before = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(!before.contains("sm_cvar nb_update_frequency 0.01"));
+
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        let after = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(after.contains("// 100 tick preset"));
+        assert!(after.contains("sm_cvar nb_update_frequency 0.01"));
+        assert!(after.contains("exec generalfixes.cfg"));
+        assert_eq!(profile.tickrate, 100);
+        assert!(profile.extra_args.contains("-tickrate 100"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn set_tickrate_arg_replaces_existing_flag() {
+        assert_eq!(
+            set_tickrate_arg("-foo 1 -tickrate 30 -bar", 100),
+            "-foo 1 -bar -tickrate 100"
+        );
+        assert_eq!(set_tickrate_arg("-tickrate 100 -foo", 30), "-foo");
+        assert_eq!(set_tickrate_arg("", 100), "-tickrate 100");
+    }
+
+    #[test]
     fn motd_images_upload_list_delete() {
         let dir = temp_dir("motd_images");
         let paths = AppPaths { root: dir.clone() };

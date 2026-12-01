@@ -164,7 +164,7 @@ impl ServerBoxApp {
         let paths = AppPaths::discover()?;
         let mut config = paths.load_config()?;
         let profiles = paths.profiles()?;
-        let profile = profiles.first().cloned().unwrap_or_default();
+        let mut profile = profiles.first().cloned().unwrap_or_default();
         let (tx, rx) = channel();
         let (ptx, prx) = channel();
         let (stx, srx) = channel();
@@ -182,6 +182,8 @@ impl ServerBoxApp {
         }
         config::ensure_default_cfg(&paths, &profile)?;
         config::ensure_managed_cfg_lines(&paths, &profile)?;
+        let tick = profile.tickrate;
+        config::apply_tick_preset(&paths, &mut profile, tick)?;
         config::ensure_default_motd(&paths, &profile)?;
         let profile = match config::apply_cfg_to_profile(&paths, &profile) {
             Ok(profile) => profile,
@@ -695,7 +697,7 @@ impl ServerBoxApp {
     }
 
     fn switch_server(&mut self, id: &str) {
-        let profile = match self.paths.load_profile(id) {
+        let mut profile = match self.paths.load_profile(id) {
             Ok(profile) => profile,
             Err(error) => {
                 self.report_error("cannot load profile", error);
@@ -707,6 +709,10 @@ impl ServerBoxApp {
         }
         if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &profile) {
             self.report_error("cannot restore server.cfg settings", error);
+        }
+        let tick = profile.tickrate;
+        if let Err(error) = config::apply_tick_preset(&self.paths, &mut profile, tick) {
+            self.report_error("cannot apply tick preset", error);
         }
         let profile = match config::apply_cfg_to_profile(&self.paths, &profile) {
             Ok(profile) => profile,
@@ -818,11 +824,9 @@ impl ServerBoxApp {
             Ok(()) => {
                 if old.tickrate != self.profile.tickrate {
                     let tick = self.profile.tickrate;
-                    if let Err(error) = config::apply_tick_preset(
-                        &self.paths,
-                        &mut self.profile,
-                        tick,
-                    ) {
+                    if let Err(error) =
+                        config::apply_tick_preset(&self.paths, &mut self.profile, tick)
+                    {
                         self.report_error("cannot apply tick preset", error);
                         return;
                     }
@@ -1320,6 +1324,12 @@ impl ServerBoxApp {
     fn refresh_config_files(&mut self) {
         if let Err(error) = config::ensure_managed_cfg_lines(&self.paths, &self.profile) {
             self.report_error("cannot restore server.cfg settings", error);
+        }
+        let tick = self.profile.tickrate;
+        if let Err(error) =
+            config::apply_tick_preset(&self.paths, &mut self.profile, tick)
+        {
+            self.report_error("cannot apply tick preset", error);
         }
         match self.paths.cfg_files(&self.profile.id) {
             Ok(files) => self.config_files = files,
