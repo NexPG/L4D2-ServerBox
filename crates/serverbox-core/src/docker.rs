@@ -691,6 +691,25 @@ impl DockerClient {
     }
 }
 
+/// Remove a user-supplied `-tickrate N` pair so the profile value is the only
+/// one passed to the entrypoint.
+fn without_tickrate_arg(args: &str) -> String {
+    let mut kept = Vec::new();
+    let mut skip_next = false;
+    for token in args.split_whitespace() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "-tickrate" {
+            skip_next = true;
+            continue;
+        }
+        kept.push(token);
+    }
+    kept.join(" ")
+}
+
 /// EXTRA_ARGS for the image entrypoint.
 ///
 /// The entrypoint appends this **before** `-game left4dead2`, so it must not
@@ -701,9 +720,10 @@ pub fn extra_args_for(profile: &ServerProfile) -> String {
         "-tickrate {} +maxplayers {} +z_difficulty {}",
         profile.tickrate, profile.max_players, profile.difficulty
     );
-    if !profile.extra_args.trim().is_empty() {
+    let user = without_tickrate_arg(profile.extra_args.trim());
+    if !user.is_empty() {
         extra.push(' ');
-        extra.push_str(profile.extra_args.trim());
+        extra.push_str(&user);
     }
     extra
 }
@@ -895,11 +915,16 @@ mod tests {
             tickrate: 100,
             max_players: 4,
             difficulty: "normal".to_string(),
-            extra_args: "+sv_lan 0".to_string(),
+            extra_args: "-tickrate 30 +sv_lan 0".to_string(),
             ..Default::default()
         };
         let extra = extra_args_for(&profile);
         assert!(extra.contains("-tickrate 100"));
+        assert!(
+            !extra.contains("-tickrate 30"),
+            "a stale tickrate in extra args must be replaced, not duplicated"
+        );
+        assert_eq!(extra.matches("-tickrate").count(), 1);
         assert!(extra.contains("+maxplayers 4"));
         assert!(extra.contains("+z_difficulty normal"));
         assert!(extra.contains("+sv_lan 0"));
