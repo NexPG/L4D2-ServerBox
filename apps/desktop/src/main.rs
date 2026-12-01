@@ -815,6 +815,18 @@ impl ServerBoxApp {
         let old_image = self.config.image.clone();
         self.config.image = self.image.clone();
         self.config.local_game_path = Some(PathBuf::from(self.local_game_path.trim()));
+        if self.dirty.contains("config") && !self.config_selected.is_empty() {
+            let path = self
+                .paths
+                .cfg_dir(&self.profile.id)
+                .join(&self.config_selected);
+            if let Err(error) = config::write_text(&path, &self.config_text) {
+                self.status = format!("Error: {error}");
+                return;
+            }
+            self.saved_config_text = self.config_text.clone();
+            self.dirty.remove("config");
+        }
         match self
             .paths
             .save_profile(&self.profile)
