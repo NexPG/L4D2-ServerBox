@@ -451,6 +451,7 @@ pub fn validate_bind_source(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_steamcmd_progress() {
@@ -460,5 +461,28 @@ mod tests {
             steamcmd_progress("Success! App '222860' fully installed."),
             None
         );
+    }
+
+    #[test]
+    fn validate_bind_source_rejects_missing_path() {
+        let missing = PathBuf::from("Z:/definitely-missing-l4d2sb-path");
+        let err = validate_bind_source(&missing).unwrap_err().to_string();
+        assert!(err.contains("path does not exist"));
+    }
+
+    #[test]
+    fn container_brief_display_includes_name_state_and_image() {
+        let brief = ContainerBrief {
+            id: "1".to_string(),
+            name: "srv".to_string(),
+            image: "img".to_string(),
+            state: "running".to_string(),
+            status: "Up".to_string(),
+            profile: "default".to_string(),
+        };
+        let text = brief.to_string();
+        assert!(text.contains("srv"));
+        assert!(text.contains("running"));
+        assert!(text.contains("img"));
     }
 }

@@ -114,6 +114,8 @@ fn install_cr_general_fixes(extracted: &Path, addons_dir: &Path, cfg_dir: &Path)
     };
     let cr_addons = root.join("addons");
     let cr_cfg = root.join("cfg");
+    std::fs::create_dir_all(addons_dir)?;
+    std::fs::create_dir_all(cfg_dir)?;
 
     if cr_addons.exists() {
         for entry in std::fs::read_dir(&cr_addons)? {
@@ -257,4 +259,99 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
             .join("TickrateFixes.smx")
             .exists();
     has_mm && has_sm && has_tick && has_fixes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_paths(name: &str) -> AppPaths {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("l4d2sb-{name}-{nanos}"));
+        fs::create_dir_all(&root).unwrap();
+        AppPaths { root }
+    }
+
+    #[test]
+    fn detects_100tick_installation_from_required_components() {
+        let paths = temp_paths("tick-detect");
+        let id = "default";
+        let addons = paths.addons_dir(id);
+        let cfg = paths.cfg_dir(id);
+        fs::create_dir_all(addons.join("sourcemod/bin")).unwrap();
+        fs::create_dir_all(addons.join("l4dtoolz")).unwrap();
+        fs::write(addons.join("metamod.vdf"), "").unwrap();
+        fs::write(addons.join("l4dtoolz/l4dtoolz_mm.so"), "").unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
+        assert!(is_100tick_installed(&paths, id));
+
+        fs::remove_file(cfg.join("generalfixes.cfg")).unwrap();
+        assert!(!is_100tick_installed(&paths, id));
+        let _ = fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn install_from_extracted_copies_addons_and_cfg() {
+        let tmp = std::env::temp_dir().join(format!(
+            "l4d2sb-tick-copy-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let extracted = tmp.join("extracted");
+        let addons = tmp.join("addons");
+        let cfg = tmp.join("cfg");
+        fs::create_dir_all(extracted.join("addons/sourcemod/plugins")).unwrap();
+        fs::create_dir_all(extracted.join("cfg/sourcemod")).unwrap();
+        fs::write(extracted.join("addons/sourcemod/plugins/a.smx"), "x").unwrap();
+        fs::write(extracted.join("cfg/sourcemod/core.cfg"), "y").unwrap();
+
+        install_from_extracted(&extracted, &addons, &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(addons.join("sourcemod/plugins/a.smx")).unwrap(),
+            "x"
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join("sourcemod/core.cfg")).unwrap(),
+            "y"
+        );
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn install_cr_general_fixes_skips_competitive_cfg_trees() {
+        let tmp = std::env::temp_dir().join(format!(
+            "l4d2sb-tick-cr-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let extracted = tmp.join("cr");
+        let addons = tmp.join("addons");
+        let cfg = tmp.join("cfg");
+        fs::create_dir_all(extracted.join("addons/sourcemod/plugins")).unwrap();
+        fs::create_dir_all(extracted.join("addons/stripper/maps")).unwrap();
+        fs::create_dir_all(extracted.join("cfg/cfgogl")).unwrap();
+        fs::write(extracted.join("addons/sourcemod/plugins/fix.smx"), "ok").unwrap();
+        fs::write(extracted.join("addons/stripper/maps/a.cfg"), "no").unwrap();
+        fs::write(extracted.join("cfg/cfgogl/mode.cfg"), "no").unwrap();
+        fs::write(extracted.join("cfg/generalfixes.cfg"), "exec").unwrap();
+        fs::write(extracted.join("cfg/server.cfg"), "bad").unwrap();
+
+        install_cr_general_fixes(&extracted, &addons, &cfg).unwrap();
+        assert!(addons.join("sourcemod/plugins/fix.smx").exists());
+        assert!(!addons.join("stripper/maps/a.cfg").exists());
+        assert!(cfg.join("generalfixes.cfg").exists());
+        assert!(!cfg.join("cfgogl/mode.cfg").exists());
+        assert!(!cfg.join("server.cfg").exists());
+        let _ = fs::remove_dir_all(tmp);
+    }
 }

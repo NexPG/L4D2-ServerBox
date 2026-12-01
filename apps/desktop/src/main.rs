@@ -2043,7 +2043,7 @@ impl ServerBoxApp {
         ui.add_space(12.0);
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("IP: {}", self.ip));
+                ui.label(format!("LAN IP: {}", self.ip));
                 ui.add_space(8.0);
                 ui.label(format!("Port: {}", self.profile.port));
                 if ui
@@ -2056,8 +2056,8 @@ impl ServerBoxApp {
                 }
                 ui.add_space(6.0);
                 if ui
-                    .button("Copy")
-                    .on_hover_text("Copy IP:port to clipboard")
+                    .button("Copy LAN")
+                    .on_hover_text("Copy LAN IP:port to clipboard")
                     .clicked()
                 {
                     let endpoint = copy_endpoint(&self.ip, self.profile.port);
@@ -2067,6 +2067,18 @@ impl ServerBoxApp {
                     ui.ctx().copy_text(endpoint);
                     self.copy_toast = Some(Instant::now());
                 }
+                let localhost = copy_endpoint("127.0.0.1", self.profile.port);
+                if ui
+                    .button("Copy localhost")
+                    .on_hover_text("Copy 127.0.0.1:port for connecting from this same PC")
+                    .clicked()
+                {
+                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                        let _ = clipboard.set_text(localhost.clone());
+                    }
+                    ui.ctx().copy_text(localhost);
+                    self.copy_toast = Some(Instant::now());
+                }
                 if self
                     .copy_toast
                     .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
@@ -2074,6 +2086,13 @@ impl ServerBoxApp {
                     ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "Copied");
                 }
             });
+            ui.label(
+                egui::RichText::new(
+                    "Same PC: use 127.0.0.1. LAN/VPN: use LAN IP and allow 27015 TCP/UDP in Windows Firewall.",
+                )
+                .small()
+                .color(egui::Color32::from_rgb(255, 190, 120)),
+            );
         });
 
         ui.add_space(16.0);

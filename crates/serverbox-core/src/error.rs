@@ -37,3 +37,29 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn display_formats_user_visible_messages() {
+        assert_eq!(Error::Config("bad".into()).to_string(), "config error: bad");
+        assert_eq!(Error::Addons("bad".into()).to_string(), "addon error: bad");
+        assert_eq!(
+            Error::Pull("bad".into()).to_string(),
+            "image pull failed: bad"
+        );
+        assert_eq!(Error::Rcon("bad".into()).to_string(), "rcon error: bad");
+        assert_eq!(
+            Error::Steam("bad".into()).to_string(),
+            "steam api error: bad"
+        );
+        assert_eq!(Error::NotFound("x".into()).to_string(), "not found: x");
+        assert_eq!(
+            Error::InvalidInput("x".into()).to_string(),
+            "invalid input: x"
+        );
+        assert_eq!(Error::Other("x".into()).to_string(), "x");
+    }
+}

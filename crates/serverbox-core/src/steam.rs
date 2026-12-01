@@ -85,3 +85,21 @@ pub async fn published_titles_with_retry(ids: &[u64]) -> (HashMap<u64, String>, 
     }
     (resolved, pending)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn published_titles_empty_input_is_ok() {
+        let titles = published_titles(&[]).await.unwrap();
+        assert!(titles.is_empty());
+    }
+
+    #[tokio::test]
+    async fn published_titles_with_retry_empty_input_is_ok() {
+        let (resolved, pending) = published_titles_with_retry(&[]).await;
+        assert!(resolved.is_empty());
+        assert!(pending.is_empty());
+    }
+}

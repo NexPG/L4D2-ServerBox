@@ -74,3 +74,49 @@ impl JobManager {
         self.jobs.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{JobManager, JobState};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn records_successful_job() {
+        let jobs = JobManager::default();
+        jobs.spawn("test", async { Ok("done".to_string()) });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = jobs.snapshot();
+            if let Some(job) = snapshot.iter().find(|j| j.label == "test")
+                && job.state == JobState::Done
+            {
+                assert_eq!(job.detail, "done");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "job did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn records_failed_job() {
+        let jobs = JobManager::default();
+        jobs.spawn("fail", async {
+            Err(crate::error::Error::Other("boom".into()))
+        });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshot = jobs.snapshot();
+            if let Some(job) = snapshot.iter().find(|j| j.label == "fail")
+                && let JobState::Failed(msg) = &job.state
+            {
+                assert_eq!(msg, "boom");
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "job did not finish");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}

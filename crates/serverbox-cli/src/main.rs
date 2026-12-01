@@ -600,3 +600,26 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn parses_status_command_with_profile() {
+        let cli = Cli::try_parse_from(["serverbox-cli", "--profile", "p1", "status"]).unwrap();
+        assert_eq!(cli.profile, "p1");
+        assert!(matches!(cli.command, Commands::Status));
+    }
+
+    #[test]
+    fn parses_server_set_port() {
+        let cli =
+            Cli::try_parse_from(["serverbox-cli", "server-set-port", "--port", "27016"]).unwrap();
+        match cli.command {
+            Commands::ServerSetPort { port } => assert_eq!(port, 27016),
+            _ => panic!("wrong command"),
+        }
+    }
+}

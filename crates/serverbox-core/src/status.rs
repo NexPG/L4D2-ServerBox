@@ -37,3 +37,17 @@ pub async fn query(address: SocketAddr) -> QueryStatus {
     .await
     .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::QueryStatus;
+
+    #[test]
+    fn default_query_status_is_empty() {
+        let status = QueryStatus::default();
+        assert!(status.map.is_none());
+        assert!(status.players.is_none());
+        assert!(status.max_players.is_none());
+        assert!(status.hostname.is_none());
+    }
+}

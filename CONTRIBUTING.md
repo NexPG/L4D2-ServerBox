@@ -79,10 +79,15 @@ follow Conventional Commits. Rebase feature branches onto `main` before PR.
 - TypeScript: Prettier + ESLint must pass (`npm run lint`, `npm run format:check`).
 - Tests: `cargo test --workspace` must pass.
 - Never commit secrets, real RCON passwords, Steam tokens, or personal paths.
-- Keep the developer diary out of git — it is ignored intentionally.
+- Keep the developer diary out of git - it is ignored intentionally.
+
+## Testing rules (mandatory)
+
+- **Everything must be covered by autotests.** New behavior and bug fixes must ship with tests; existing untested behavior should get tests when touched.
+- **Autotests must be working and correct.** A test is considered working and correct only when it has been proven to fail for the right reason (red/green). A test that can never fail, or that always passes regardless of behavior, is not a working test and must not be kept.
+- **Prefer meaningful assertions.** Tests must assert observable behavior, outputs, state changes, or errors. Do not write placeholder, tautological, or snapshot-only tests that cannot catch regressions.
+- **Keep tests deterministic.** Avoid timing flakiness, external network dependencies, and machine-specific assumptions unless explicitly isolated and justified. Use fixtures, temp dirs, and mocks/fakes where appropriate.
+- **Prove regressions.** When fixing a bug, add or adjust a test that fails before the fix and passes after it.
 
 ## Pull requests
-
-1. Describe what changed and why; link the related issue.
-2. Include a manual test checklist for UI-facing changes.
 3. Keep commits clean — squash fixup commits before requesting review.
