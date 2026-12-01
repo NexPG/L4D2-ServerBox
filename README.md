@@ -102,16 +102,30 @@ If a client is rejected with **No Steam logon**, the most common cause is testin
 
 ### Why the ping is ~13 ms on the same PC
 
-The number is not the network. Measured on the reference PC through the same Docker-published port:
+Three different numbers are easy to confuse:
+
+| Where | What it measures | Local value |
+|---|---|---|
+| **Listen server** (host in game) | nothing — client and server are the same process | **0 ms** |
+| **Server browser / Steam** | raw network reachability of the server | ~0–1 ms |
+| **In-game `net_graph` / scoreboard** | round trip of game packets to a separate server process | ~10–13 ms at 100 tick |
+
+A dedicated server is always a separate process, even on your own PC, so the game measures a real round trip. Valve's networking documentation is explicit: the server simulates in ticks and **"the snapshot update rate is limited by the server tickrate, a server can't send more than one update per tick"**, and latency is "the time between the client sending a user command, the server responding to it, and the client receiving the server's response". That round trip therefore cannot be shorter than roughly one tick:
+
+- 30 tick (L4D2 default): ~33 ms floor
+- 100 tick (this preset): ~10 ms floor
+- 128 tick: ~7.8 ms floor
+
+So ~13 ms is about 1.3 ticks, which is the expected floor for a 100 tick server — a nearby rented 100 tick server shows the same order of magnitude in `net_graph`, while its **browser** ping can still read 2–5 ms. A listen server shows 0 only because there is no network hop at all; no dedicated server, local or remote, can display 0.
+
+Measured on the reference PC through the same Docker-published port:
 
 | path | average | minimum |
 |---|---|---|
-| local UDP echo (host ↔ container) | 0.7 ms | 0.5 ms |
+| local UDP echo host ↔ container | 0.7 ms | 0.5 ms |
 | A2S query to the game server | 19.8 ms | 14.1 ms |
 
-The UDP path through Docker costs well under a millisecond, so the extra time is on the **server side**: an A2S reply is two network trips and each one waits for the next `srcds` frame. With `fps_max 150` (one frame every 6.7 ms) and `sv_tickrate 100` (10 ms), the counter settles around 1–2 frames — the ~13 ms you see. A rented server next door has the same 10 ms tick, but its real RTT (20–40 ms) is large enough to hide the quantisation, so the number looks "real".
-
-Nothing is misconfigured: hit registration and physics are tick-bound (10 ms) on any 100 tick server, and the local network is already under 1 ms. Raising `fps_max` would shave the *displayed* number slightly at the cost of CPU and timing stability, so the preset keeps the community-recommended `fps_max 150`. Play on the local server behaves as if the ping were ~0: the real path is sub-millisecond.
+The network path is sub-millisecond; the rest is the server's tick/frame handling. Raising `fps_max` or the tickrate only shaves the displayed number slightly at a CPU cost. Gameplay is tick-bound either way, and real local latency is under 1 ms.
 
 The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
 
