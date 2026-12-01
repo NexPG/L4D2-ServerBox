@@ -815,7 +815,9 @@ impl ServerBoxApp {
         let old_image = self.config.image.clone();
         self.config.image = self.image.clone();
         self.config.local_game_path = Some(PathBuf::from(self.local_game_path.trim()));
-        if self.dirty.contains("config") && !self.config_selected.is_empty() {
+        let config_was_dirty = self.dirty.contains("config") && !self.config_selected.is_empty();
+        let stashed_saved_config = self.saved_config_text.clone();
+        if config_was_dirty {
             let path = self
                 .paths
                 .cfg_dir(&self.profile.id)
@@ -824,8 +826,6 @@ impl ServerBoxApp {
                 self.status = format!("Error: {error}");
                 return;
             }
-            self.saved_config_text = self.config_text.clone();
-            self.dirty.remove("config");
         }
         match self
             .paths
@@ -889,6 +889,9 @@ impl ServerBoxApp {
                     self.apply_live_rcon();
                 } else {
                     self.status = "Settings saved".to_string();
+                }
+                if config_was_dirty {
+                    self.saved_config_text = stashed_saved_config;
                 }
             }
             Err(error) => self.status = format!("Error: {error}"),
