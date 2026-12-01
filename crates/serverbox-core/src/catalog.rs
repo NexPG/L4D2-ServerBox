@@ -344,16 +344,26 @@ pub fn available_maps(game_root: Option<&Path>) -> Vec<String> {
     maps
 }
 
-fn maps_in_vpk(path: &Path) -> Vec<String> {
+/// What a VPK contains that matters for a dedicated server.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VpkContents {
+    /// Map names found under `maps/` (`bsp` entries).
+    pub maps: Vec<String>,
+    /// True when the VPK ships VScript files (`scripts/**/*.nut`).
+    pub has_scripts: bool,
+}
+
+/// Parse a VPK directory once and report maps and VScripts.
+pub fn vpk_contents(path: &Path) -> VpkContents {
     let Ok(mut file) = fs::File::open(path) else {
-        return Vec::new();
+        return VpkContents::default();
     };
     let mut header = [0u8; 28];
     let Ok(read) = file.read(&mut header) else {
-        return Vec::new();
+        return VpkContents::default();
     };
     if read < 12 {
-        return Vec::new();
+        return VpkContents::default();
     }
     let signature = u32::from_le_bytes(header[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
@@ -361,16 +371,17 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
     // VPK v1 has a 12-byte header; v2 has a 28-byte header. L4D2 workshop
     // VPKs are commonly v2, so both must be parsed.
     if signature != 0x55aa1234 || !(version == 1 || version == 2) || directory_size < 12 {
-        return Vec::new();
+        return VpkContents::default();
     }
     let directory_offset = if version == 1 { 12 } else { 28 };
     // The directory is a sequence of null-separated strings followed by binary
     // metadata. Empty ext/path entries are omitted entirely, so parse the
-    // strings in order and remember the last `bsp` / `maps` pair.
+    // strings in order and remember the last `bsp`/`maps` or `nut`/`scripts`
+    // pair.
     let mut data = vec![0u8; directory_size];
     if file.seek(SeekFrom::Start(directory_offset)).is_err() || file.read_exact(&mut data).is_err()
     {
-        return Vec::new();
+        return VpkContents::default();
     }
     let strings: Vec<&str> = data
         .split(|byte| *byte == 0)
@@ -385,7 +396,7 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
 
     let mut extension = String::new();
     let mut folder = String::new();
-    let mut maps = Vec::new();
+    let mut contents = VpkContents::default();
     for text in strings {
         let lower = text.to_ascii_lowercase();
         if lower == "bsp" || lower == "nav" || lower == "txt" || lower == "nut" || lower == "vpk" {
@@ -394,13 +405,25 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
             folder = lower;
         } else if extension == "bsp" && folder == "maps" {
             let name = text.to_string();
-            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !maps.contains(&name)
+            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && !contents.maps.contains(&name)
             {
-                maps.push(name);
+                contents.maps.push(name);
             }
+        } else if extension == "nut" && folder.starts_with("scripts") {
+            contents.has_scripts = true;
         }
     }
-    maps
+    contents
+}
+
+fn maps_in_vpk(path: &Path) -> Vec<String> {
+    vpk_contents(path).maps
+}
+
+/// True when the VPK ships VScripts, which a dedicated server can run.
+pub fn vpk_has_scripts(path: &Path) -> bool {
+    vpk_contents(path).has_scripts
 }
 
 /// True when a VPK provides at least one map. Client-only mods (skins, HUD,
@@ -603,6 +626,34 @@ mod tests {
         std::fs::write(&client_vpk, &bytes).unwrap();
         assert!(maps_in_vpk(&client_vpk).is_empty());
         assert!(!vpk_server_compatible(&client_vpk));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpk_v2_scripts_are_detected() {
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_nut_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script_vpk = dir.join("gameplay.vpk");
+        let directory = b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(directory);
+        std::fs::write(&script_vpk, &bytes).unwrap();
+
+        let contents = vpk_contents(&script_vpk);
+        assert!(contents.maps.is_empty());
+        assert!(
+            contents.has_scripts,
+            "scripts/**/*.nut means the server can run this addon"
+        );
+        assert!(vpk_has_scripts(&script_vpk));
+        assert!(!vpk_server_compatible(&script_vpk));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

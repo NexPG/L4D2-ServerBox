@@ -14,6 +14,7 @@ use serverbox_core::addons::{self, AddonEntry};
 use serverbox_core::catalog::{self, Campaign};
 use serverbox_core::config::{self, AppConfig, AppPaths, ServerProfile};
 use serverbox_core::docker::{self, DockerClient, ResourceStats};
+use serverbox_core::net;
 use serverbox_core::status::{self, QueryStatus};
 use serverbox_core::{Error, Result, rcon, steam};
 
@@ -115,10 +116,13 @@ struct ServerBoxApp {
     server_addons: Vec<AddonEntry>,
     local_client_only: HashSet<String>,
     server_client_only: HashSet<String>,
+    local_scripts: HashSet<String>,
+    server_scripts: HashSet<String>,
     local_client_only_scanned: bool,
     server_client_only_scanned: bool,
     map_pack_titles: Vec<String>,
     campaign_scan_done: bool,
+    vpn_adapters: Vec<String>,
     addon_titles: HashMap<String, String>,
     selected_game: HashSet<String>,
     selected_server: HashSet<String>,
@@ -286,10 +290,13 @@ impl ServerBoxApp {
             server_addons: Vec::new(),
             local_client_only: HashSet::new(),
             server_client_only: HashSet::new(),
+            local_scripts: HashSet::new(),
+            server_scripts: HashSet::new(),
             local_client_only_scanned: false,
             server_client_only_scanned: false,
             map_pack_titles: Vec::new(),
             campaign_scan_done: false,
+            vpn_adapters: net::active_vpn_adapters(),
             addon_titles: HashMap::new(),
             selected_game: HashSet::new(),
             selected_server: HashSet::new(),
@@ -1048,6 +1055,22 @@ impl ServerBoxApp {
                 self.server_client_only_scanned = true;
                 continue;
             }
+            if let Some(body) = message.strip_prefix("[script-local] ") {
+                self.local_scripts = body
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                continue;
+            }
+            if let Some(body) = message.strip_prefix("[script-server] ") {
+                self.server_scripts = body
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                continue;
+            }
             if let Some((label, _)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
                 && self.pending_action.as_deref() == Some(label)
             {
@@ -1419,6 +1442,7 @@ impl ServerBoxApp {
             Ok(addons) => {
                 self.local_addons = addons;
                 self.local_client_only.clear();
+                self.local_scripts.clear();
                 self.local_client_only_scanned = false;
                 self.spawn_client_only_scan(path, true);
             }
@@ -1444,6 +1468,7 @@ impl ServerBoxApp {
             Ok(addons) => {
                 self.server_addons = addons;
                 self.server_client_only.clear();
+                self.server_scripts.clear();
                 self.server_client_only_scanned = false;
                 self.spawn_client_only_scan(server_dir.clone(), false);
             }
@@ -1467,7 +1492,7 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         self.runtime.spawn(async move {
-            let paths = tokio::task::spawn_blocking(move || {
+            let (cosmetic, scripts) = tokio::task::spawn_blocking(move || {
                 let dir = if local {
                     addons::addons_dir_for_game_root(&base)
                 } else {
@@ -1479,20 +1504,26 @@ impl ServerBoxApp {
                     addons::server_addons(&base)
                 }
                 .unwrap_or_default();
-                entries
-                    .iter()
-                    .filter(|entry| addons::is_client_only(&dir, &entry.path))
-                    .map(|entry| entry.path.clone())
-                    .collect::<Vec<_>>()
+                let mut cosmetic = Vec::new();
+                let mut scripts = Vec::new();
+                for entry in &entries {
+                    match addons::addon_kind(&dir, &entry.path) {
+                        addons::AddonKind::Cosmetic => cosmetic.push(entry.path.clone()),
+                        addons::AddonKind::Script => scripts.push(entry.path.clone()),
+                        addons::AddonKind::Map => {}
+                    }
+                }
+                (cosmetic, scripts)
             })
             .await
             .unwrap_or_default();
-            let prefix = if local {
-                "[client-only-local] "
+            let (cosmetic_prefix, script_prefix) = if local {
+                ("[client-only-local] ", "[script-local] ")
             } else {
-                "[client-only-server] "
+                ("[client-only-server] ", "[script-server] ")
             };
-            let _ = tx.send(format!("{prefix}{}", paths.join("\n")));
+            let _ = tx.send(format!("{cosmetic_prefix}{}", cosmetic.join("\n")));
+            let _ = tx.send(format!("{script_prefix}{}", scripts.join("\n")));
             if let Some(ctx) = repaint {
                 ctx.request_repaint();
             }
@@ -2363,7 +2394,9 @@ impl ServerBoxApp {
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.docker_ok {
+                        if !self.snapshot_ready {
+                            ui.colored_label(egui::Color32::GRAY, "Checking...");
+                        } else if !self.docker_ok {
                             if ui.button("Retry").clicked() {
                                 self.check_docker();
                             }
@@ -2412,44 +2445,83 @@ impl ServerBoxApp {
         self.connection_card(ui);
         ui.add_space(12.0);
 
+        // Lifecycle buttons live directly under the status card, where the
+        // user looks first.
+        egui::Frame::group(ui.style())
+            .inner_margin(12.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if !self.docker_ok {
+                        ui.colored_label(egui::Color32::GRAY, "Start Docker to control the server");
+                    } else {
+                        let running = self.snapshot.state == "running";
+                        let created = self.snapshot.created;
+                        let start = ui.add_enabled(created && !running, egui::Button::new("start"));
+                        if start.on_hover_text("Start a stopped container").clicked() {
+                            self.docker_action("start", "start");
+                        }
+                        ui.add_space(12.0);
+                        let stop = ui.add_enabled(running, egui::Button::new("stop"));
+                        if stop.on_hover_text("Stop a running container").clicked() {
+                            self.docker_action("stop", "stop");
+                        }
+                        ui.add_space(12.0);
+                        let restart = ui.add_enabled(running, egui::Button::new("restart"));
+                        if restart
+                            .on_hover_text("Restart a running container")
+                            .clicked()
+                        {
+                            self.docker_action("restart", "restart");
+                        }
+                        ui.add_space(12.0);
+                    }
+                    if let Some(action) = &self.pending_action {
+                        let text = match action.as_str() {
+                            "stop" => "Stopping...",
+                            "start" => "Starting...",
+                            "restart" => "Restarting...",
+                            "remove" => "Removing...",
+                            "create" => "Creating...",
+                            _ => "Working...",
+                        };
+                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
+                    }
+                });
+                if self.pull_active || self.pull_total > 0 {
+                    ui.add_space(8.0);
+                    let fraction = if self.pull_total == 0 {
+                        0.0
+                    } else {
+                        self.pull_current as f32 / self.pull_total as f32
+                    };
+                    let text = format!(
+                        "{} MB / {} MB {}",
+                        self.pull_current / 1_000_000,
+                        self.pull_total / 1_000_000,
+                        self.pull_speed
+                    );
+                    ui.add(egui::ProgressBar::new(fraction).text(text));
+                }
+                if !self.vpn_adapters.is_empty()
+                    && self.snapshot.state == "running"
+                    && self.snapshot.query.map.is_none()
+                {
+                    ui.add_space(6.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 190, 90),
+                        format!(
+                            "VPN is on ({}). Steam may not initialize while it is active: the game client needs UDP to Steam. Turn the VPN off, or add Docker/Steam to its split tunneling.",
+                            self.vpn_adapters.join(", ")
+                        ),
+                    );
+                }
+            });
+        ui.add_space(12.0);
+
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 let top = ui.cursor().min.y + 8.0;
                 ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Docker");
-                        if self.docker_ok {
-                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "OK");
-                        } else {
-                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "OFFLINE");
-                            if ui.button("Launch Docker Desktop").clicked() {
-                                match docker::launch_desktop() {
-                                    Ok(()) => {
-                                        self.status = "Docker Desktop is starting...".to_string()
-                                    }
-                                    Err(error) => self.status = format!("Error: {error}"),
-                                }
-                            }
-                            if ui.button("Retry").clicked() {
-                                self.check_docker();
-                            }
-                        }
-                        ui.add_space(16.0);
-                        ui.label("Server");
-                        if !self.docker_ok {
-                            ui.colored_label(
-                                egui::Color32::GRAY,
-                                "UNKNOWN — start Docker to check",
-                            );
-                        } else if !self.snapshot.created {
-                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
-                        } else if self.snapshot.state == "running" {
-                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "RUNNING");
-                        } else {
-                            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), "STOPPED");
-                        }
-                    });
-                    ui.add_space(20.0);
                     ui.horizontal(|ui| {
                         ui.label(format!(
                             "Map: {}",
@@ -2580,7 +2652,8 @@ impl ServerBoxApp {
                 self.mode_difficulty_row(ui);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    ui.label("Players");
+                    ui.label("Max players")
+                        .on_hover_text("Maximum number of players on this server");
                     if ui
                         .add(egui::TextEdit::singleline(&mut self.players_edit).desired_width(80.0))
                         .changed()
@@ -2598,71 +2671,6 @@ impl ServerBoxApp {
                     self.mark_saved("quick");
                 }
                 self.saved_check(ui, "quick");
-            });
-
-        ui.add_space(16.0);
-        ui.heading("Actions");
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Server lifecycle");
-                    if let Some(action) = &self.pending_action {
-                        let text = match action.as_str() {
-                            "stop" => "Stopping...",
-                            "start" => "Starting...",
-                            "restart" => "Restarting...",
-                            "remove" => "Removing...",
-                            "create" => "Creating...",
-                            _ => "Working...",
-                        };
-                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if !self.docker_ok {
-                        ui.colored_label(egui::Color32::GRAY, "Start Docker to control the server");
-                    } else {
-                        let running = self.snapshot.state == "running";
-                        let created = self.snapshot.created;
-                        let start = ui.add_enabled(created && !running, egui::Button::new("start"));
-                        if start.on_hover_text("Start a stopped container").clicked() {
-                            self.docker_action("start", "start");
-                        }
-                        ui.add_space(12.0);
-                        let stop = ui.add_enabled(running, egui::Button::new("stop"));
-                        if stop.on_hover_text("Stop a running container").clicked() {
-                            self.docker_action("stop", "stop");
-                        }
-                        ui.add_space(12.0);
-                        let restart = ui.add_enabled(running, egui::Button::new("restart"));
-                        if restart
-                            .on_hover_text("Restart a running container")
-                            .clicked()
-                        {
-                            self.docker_action("restart", "restart");
-                        }
-                        ui.add_space(12.0);
-                    }
-                });
-
-                if self.pull_active || self.pull_total > 0 {
-                    ui.add_space(8.0);
-                    let fraction = if self.pull_total == 0 {
-                        0.0
-                    } else {
-                        self.pull_current as f32 / self.pull_total as f32
-                    };
-                    let text = format!(
-                        "{} MB / {} MB {}",
-                        self.pull_current / 1_000_000,
-                        self.pull_total / 1_000_000,
-                        self.pull_speed
-                    );
-                    ui.add(egui::ProgressBar::new(fraction).text(text));
-                }
             });
     }
 
@@ -2870,7 +2878,7 @@ impl ServerBoxApp {
         ui.heading("Addons");
         ui.label(
             egui::RichText::new(
-                "One click copies your whole addon library to the server, exactly like your game. Addons without maps (skins, HUD, models, sounds) are optional for a server and only cost some memory, so they are copied too.",
+                "The server needs map packs and VScript addons (they change game logic), and one click copies your whole library anyway. Only pure cosmetic addons are optional: they are labelled \"no maps\" and merely cost some memory.",
             ),
         );
         ui.add_space(6.0);
@@ -2944,7 +2952,12 @@ impl ServerBoxApp {
                 .color(egui::Color32::GRAY),
             );
         } else {
-            let cosmetic = self.server_addons.len().saturating_sub(map_packs.len());
+            let scripts = self.server_scripts.len();
+            let cosmetic = self
+                .server_addons
+                .len()
+                .saturating_sub(map_packs.len())
+                .saturating_sub(scripts);
             let mut text = format!("On the server: {} addons", self.server_addons.len());
             if map_packs.is_empty() {
                 text.push_str(" (no map packs yet)");
@@ -2955,6 +2968,9 @@ impl ServerBoxApp {
                 if extra > 0 {
                     text.push_str(&format!(" and {extra} more"));
                 }
+            }
+            if scripts > 0 {
+                text.push_str(&format!(" • {scripts} script addons"));
             }
             if cosmetic > 0 {
                 text.push_str(&format!(" • {cosmetic} cosmetic"));
@@ -3092,13 +3108,22 @@ impl ServerBoxApp {
                                     self.toggle_game(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
+                                if self.local_scripts.contains(&entry.path) {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(120, 190, 255),
+                                        "scripts",
+                                    )
+                                    .on_hover_text(
+                                        "This addon ships VScripts, which the server can run.",
+                                    );
+                                }
                                 if self.local_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
                                         "no maps",
                                     )
                                     .on_hover_text(
-                                        "Cosmetic addon: it has no maps, so the server does not need it, but it is copied and works.",
+                                        "Cosmetic addon: no maps and no scripts, so the server does not need it, but it is copied and works.",
                                     );
                                 }
                                 let title = title_for(&entry.path, &game_titles);
@@ -3177,13 +3202,22 @@ impl ServerBoxApp {
                                     self.toggle_server(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
+                                if self.server_scripts.contains(&entry.path) {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(120, 190, 255),
+                                        "scripts",
+                                    )
+                                    .on_hover_text(
+                                        "This addon ships VScripts. The server runs them, so it is useful server-side.",
+                                    );
+                                }
                                 if self.server_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
                                         "no maps",
                                     )
                                     .on_hover_text(
-                                        "Cosmetic addon: it has no maps. The server loads it anyway; it only costs extra memory.",
+                                        "Cosmetic addon: no maps and no scripts. The server loads it anyway; it only costs extra memory.",
                                     );
                                 }
                                 let title = title_for(&entry.path, &server_titles);

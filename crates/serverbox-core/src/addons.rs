@@ -39,6 +39,39 @@ impl std::fmt::Display for SyncReport {
 /// True when a VPK contains no map (`maps/*.bsp`), i.e. it is a cosmetic mod
 /// (skins, HUD, models, sounds). Informational only: `srcds` mounts every VPK
 /// in the addons folder, so this is used for labels and advice, not filtering.
+/// What a server addon provides. Maps and VScripts are both useful for a
+/// dedicated server; only pure cosmetic content is optional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddonKind {
+    /// Contains at least one map (`maps/*.bsp`).
+    Map,
+    /// Contains VScripts (`scripts/**/*.nut`) that the server can run.
+    Script,
+    /// Neither: skins, HUD, models, sounds.
+    Cosmetic,
+}
+
+/// Classify an installed addon by its contents.
+pub fn addon_kind(addons_dir: &Path, relative: &str) -> AddonKind {
+    let Ok(path) = safe_target(addons_dir, relative) else {
+        return AddonKind::Cosmetic;
+    };
+    if !path.is_file() {
+        return AddonKind::Cosmetic;
+    }
+    let contents = crate::catalog::vpk_contents(&path);
+    if !contents.maps.is_empty() {
+        AddonKind::Map
+    } else if contents.has_scripts {
+        AddonKind::Script
+    } else {
+        AddonKind::Cosmetic
+    }
+}
+
+/// A Workshop VPK without maps and without VScripts is cosmetic (skins, HUD,
+/// models, sounds). Informational only: `srcds` mounts every VPK, so this is
+/// used for labels and advice, not filtering.
 pub fn is_client_only(addons_dir: &Path, relative: &str) -> bool {
     if !relative
         .replace('\\', "/")
@@ -47,10 +80,7 @@ pub fn is_client_only(addons_dir: &Path, relative: &str) -> bool {
     {
         return false;
     }
-    let Ok(path) = safe_target(addons_dir, relative) else {
-        return false;
-    };
-    path.is_file() && !crate::catalog::vpk_server_compatible(&path)
+    addon_kind(addons_dir, relative) == AddonKind::Cosmetic
 }
 
 /// Parse `addonlist.txt`. Line order is kept because it defines load priority.
@@ -777,7 +807,56 @@ mod tests {
     }
 
     #[test]
-    fn installs_and_toggles_addons() {
+    fn addon_kind_separates_maps_scripts_and_cosmetics() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-kind-{stamp}"));
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        write_test_vpk(
+            &server.join("workshop/100.vpk"),
+            2,
+            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\0\0\0\0",
+        );
+        write_test_vpk(
+            &server.join("workshop/200.vpk"),
+            2,
+            b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0",
+        );
+        write_test_vpk(
+            &server.join("workshop/300.vpk"),
+            2,
+            b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0",
+        );
+
+        assert_eq!(
+            addon_kind(&server, "workshop/100.vpk"),
+            AddonKind::Map,
+            "a VPK with maps is a map/campaign addon"
+        );
+        assert_eq!(
+            addon_kind(&server, "workshop/200.vpk"),
+            AddonKind::Script,
+            "VScript addons are useful on a dedicated server"
+        );
+        assert_eq!(
+            addon_kind(&server, "workshop/300.vpk"),
+            AddonKind::Cosmetic,
+            "no maps and no scripts is cosmetic"
+        );
+        assert!(!is_client_only(&server, "workshop/100.vpk"));
+        assert!(
+            !is_client_only(&server, "workshop/200.vpk"),
+            "script addons must not be treated as client-only"
+        );
+        assert!(is_client_only(&server, "workshop/300.vpk"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn installing_adds_and_toggles() {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

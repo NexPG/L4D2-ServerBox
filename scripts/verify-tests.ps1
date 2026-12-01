@@ -107,6 +107,20 @@ $cases = @(
         Replace = '&& true'
         Test = 'docker::tests::detects_a_steam_initialization_stall'
         Why = 'a server that reached VAC/map is not in a Steam stall'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'contents.has_scripts = true;'
+        Replace = 'contents.has_scripts = false;'
+        Test = 'catalog::tests::vpk_v2_scripts_are_detected'
+        Why = 'VScript addons must be classified as useful for the server'
+    },
+    @{
+        File = 'crates/serverbox-core/src/net.rs'
+        Find = '["vpn", "wireguard", "tun", "tap", "wintun", "openvpn"]'
+        Replace = '["no-vpn-detection"]'
+        Test = 'net::tests::detects_vpn_adapters_only'
+        Why = 'an active VPN must be detected so the app can warn about Steam'
     }
 )
 

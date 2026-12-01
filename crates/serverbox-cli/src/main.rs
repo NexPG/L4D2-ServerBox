@@ -475,7 +475,11 @@ async fn main() -> Result<()> {
         Commands::AddonList => {
             let dir = paths.addons_dir(&profile.id);
             for entry in addons::server_addons(&dir)? {
-                let client_only = addons::is_client_only(&dir, &entry.path);
+                let tag = match addons::addon_kind(&dir, &entry.path) {
+                    addons::AddonKind::Map => " [map]",
+                    addons::AddonKind::Script => " [scripts]",
+                    addons::AddonKind::Cosmetic => " [cosmetic]",
+                };
                 println!(
                     "{} {}{}",
                     if entry.enabled {
@@ -484,7 +488,7 @@ async fn main() -> Result<()> {
                         "disabled"
                     },
                     entry.path,
-                    if client_only { " [no maps]" } else { "" }
+                    tag
                 );
             }
         }
