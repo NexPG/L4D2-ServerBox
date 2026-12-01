@@ -659,6 +659,21 @@ impl DockerClient {
                 report.online = true;
                 return Ok(report);
             }
+            // If the engine is stuck in Steam initialization, restarting only
+            // burns another (rate-limited) Steam login. Wait and retry instead.
+            if let Ok(logs) = self.logs(name, 200).await
+                && is_steam_stall(&logs)
+            {
+                report.steam_waits += 1;
+                if report.steam_waits > STEAM_WAIT_ROUNDS {
+                    return Ok(report);
+                }
+                progress(format!(
+                    "Steam is not answering yet, waiting and retrying automatically ({}/{})",
+                    report.steam_waits, STEAM_WAIT_ROUNDS
+                ));
+                continue;
+            }
             match next_online_step(report.restarts, report.recreates) {
                 OnlineStep::Restart => {
                     report.restarts += 1;
@@ -749,6 +764,10 @@ pub fn launch_desktop() -> Result<()> {
 /// How long to wait for the game to answer A2S before a recovery step.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// How many extra readiness windows to wait through while Steam is not
+/// answering before giving up. Each round is `ONLINE_TIMEOUT` long.
+pub const STEAM_WAIT_ROUNDS: u8 = 6;
+
 /// Recovery step after the server did not answer within the readiness timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnlineStep {
@@ -766,6 +785,8 @@ pub struct OnlineReport {
     pub online: bool,
     pub restarts: u8,
     pub recreates: u8,
+    /// Rounds spent waiting for Steam to answer (no restart, just patience).
+    pub steam_waits: u8,
 }
 
 impl std::fmt::Display for OnlineReport {
@@ -779,10 +800,25 @@ impl std::fmt::Display for OnlineReport {
                     "server ready after {r} restart and {c} automatic container recreate"
                 ),
             }
+        } else if self.steam_waits > 0 {
+            write!(
+                f,
+                "server did not start: Steam is not answering (waited {} rounds)",
+                self.steam_waits
+            )
         } else {
             write!(f, "server did not start")
         }
     }
+}
+
+/// True while `srcds` is stuck in Steam initialization and has not reached the
+/// game. Restarting does not help in that state (it only adds another Steam
+/// login attempt); waiting does. See `ensure_online`.
+pub fn is_steam_stall(logs: &str) -> bool {
+    logs.contains("SteamAPI_Init")
+        && !logs.contains("VAC secure mode")
+        && !logs.contains("Loading map")
 }
 
 /// Choose the next recovery step after a failed readiness wait.
@@ -864,6 +900,23 @@ mod tests {
     }
 
     #[test]
+    fn detects_a_steam_initialization_stall() {
+        let stalled = "Game_srv.so loaded for \"Left 4 Dead 2\"\n\
+                       [S_API] SteamAPI_Init(): Loaded '/home/louis/.steam/sdk32/steamclient.so' OK.\n\
+                       [S_API FAIL] SteamAPI_Init() failed; create pipe failed.";
+        assert!(is_steam_stall(stalled));
+
+        let ready = "SteamAPI_Init(): OK\nVAC secure mode is activated.";
+        assert!(!is_steam_stall(ready));
+
+        let loading = "SteamAPI_Init(): OK\nLoading map c1m1_hotel";
+        assert!(!is_steam_stall(loading));
+
+        // No Steam log at all: not a Steam stall, use the normal recovery.
+        assert!(!is_steam_stall("Server is hibernating"));
+    }
+
+    #[test]
     fn online_report_mentions_what_was_recovered() {
         let plain = OnlineReport {
             online: true,
@@ -874,16 +927,24 @@ mod tests {
             online: true,
             restarts: 1,
             recreates: 0,
+            steam_waits: 0,
         };
         assert!(restarted.to_string().contains("automatic restart"));
         let recreated = OnlineReport {
             online: true,
             restarts: 1,
             recreates: 1,
+            steam_waits: 0,
         };
         assert!(recreated.to_string().contains("recreate"));
         let failed = OnlineReport::default();
         assert_eq!(failed.to_string(), "server did not start");
+        let steam = OnlineReport {
+            online: false,
+            steam_waits: 4,
+            ..Default::default()
+        };
+        assert!(steam.to_string().contains("Steam is not answering"));
     }
 
     #[test]

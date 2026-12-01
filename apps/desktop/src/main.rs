@@ -520,6 +520,25 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         self.dispatch(label, async move {
             if matches!(action, "start" | "restart") {
+                // One button: if the 100 tick components are missing, install
+                // them before starting instead of asking the user to do it.
+                if profile.tickrate == 100
+                    && !serverbox_core::tickrate::is_100tick_installed(&paths, &profile.id)
+                {
+                    let ptx = tx.clone();
+                    let _ = ptx.send(format!(
+                        "[{label}] 100 tick components are missing, installing automatically..."
+                    ));
+                    serverbox_core::tickrate::install_100tick_components(
+                        &paths,
+                        &profile.id,
+                        move |done, total, msg| {
+                            let _ = ptx.send(format!("[{label}] {done}/{total} {msg}"));
+                        },
+                    )
+                    .await?;
+                    let _ = tx.send(format!("[{label}] 100 tick components installed"));
+                }
                 if full_addons {
                     docker
                         .sync_full_addons_for_profile(&profile, &paths)
@@ -583,6 +602,23 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         let image = self.image.clone();
         self.dispatch("create", async move {
+            if profile.tickrate == 100
+                && !serverbox_core::tickrate::is_100tick_installed(&paths, &profile.id)
+            {
+                let ptx = tx.clone();
+                let _ = ptx.send(
+                    "[create] 100 tick components are missing, installing automatically..."
+                        .to_string(),
+                );
+                serverbox_core::tickrate::install_100tick_components(
+                    &paths,
+                    &profile.id,
+                    move |done, total, msg| {
+                        let _ = ptx.send(format!("[create] {done}/{total} {msg}"));
+                    },
+                )
+                .await?;
+            }
             let mut create_result = docker.create_server(&profile, &paths).await;
             if let Err(ref e) = create_result {
                 let msg = e.to_string().to_lowercase();

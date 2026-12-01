@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths};
 use serverbox_core::docker::{DockerClient, ONLINE_TIMEOUT};
-use serverbox_core::{Error, Result, addons, catalog, rcon, status, steam};
+use serverbox_core::{Error, Result, addons, catalog, rcon, status, steam, tickrate};
 
 #[derive(Parser)]
 #[command(name = "serverbox-cli", about = "L4D2 ServerBox core utility")]
@@ -184,6 +184,23 @@ fn docker_client() -> Result<DockerClient> {
     })
 }
 
+/// One command does everything: install the 100 tick components when they are
+/// missing instead of telling the user to run a separate command.
+async fn ensure_100tick_components(
+    profile: &serverbox_core::config::ServerProfile,
+    paths: &AppPaths,
+) -> Result<()> {
+    if profile.tickrate == 100 && !tickrate::is_100tick_installed(paths, &profile.id) {
+        println!("100 tick components are missing, installing automatically...");
+        tickrate::install_100tick_components(paths, &profile.id, |done, total, msg| {
+            println!("  {done}/{total} {msg}");
+        })
+        .await?;
+        println!("100 tick components installed");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter("warn").init();
@@ -239,6 +256,7 @@ async fn main() -> Result<()> {
         }
         Commands::Create => {
             let docker = docker_client()?;
+            ensure_100tick_components(&profile, &paths).await?;
             let id = docker.create_server(&profile, &paths).await?;
             println!("created container {id}");
             let report = docker
@@ -272,6 +290,7 @@ async fn main() -> Result<()> {
         }
         Commands::Start => {
             let docker = docker_client()?;
+            ensure_100tick_components(&profile, &paths).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
             let report = docker
                 .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
@@ -308,6 +327,7 @@ async fn main() -> Result<()> {
         }
         Commands::Restart => {
             let docker = docker_client()?;
+            ensure_100tick_components(&profile, &paths).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
             let report = docker
                 .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))

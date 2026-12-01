@@ -100,6 +100,13 @@ $cases = @(
         Replace = '} else if false {'
         Test = 'docker::tests::recovery_restarts_then_recreates_then_gives_up'
         Why = 'a still-hung startup must be recreated automatically'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '&& !logs.contains("VAC secure mode")'
+        Replace = '&& true'
+        Test = 'docker::tests::detects_a_steam_initialization_stall'
+        Why = 'a server that reached VAC/map is not in a Steam stall'
     }
 )
 
