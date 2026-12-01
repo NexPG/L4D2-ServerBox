@@ -1318,6 +1318,12 @@ impl ServerBoxApp {
     fn stage_tickrate_preset(&mut self, tick: u8) {
         self.profile.tickrate = tick;
         self.profile.extra_args = config::set_tickrate_arg(&self.profile.extra_args, tick);
+        let tick = self.profile.tickrate;
+        if let Err(error) = config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
+            self.report_error("cannot apply tick preset", error);
+            return;
+        }
+        self.refresh_config_files();
         self.status = format!("{tick} tick preset staged - click Save to apply");
     }
 
@@ -1326,9 +1332,7 @@ impl ServerBoxApp {
             self.report_error("cannot restore server.cfg settings", error);
         }
         let tick = self.profile.tickrate;
-        if let Err(error) =
-            config::apply_tick_preset(&self.paths, &mut self.profile, tick)
-        {
+        if let Err(error) = config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
             self.report_error("cannot apply tick preset", error);
         }
         match self.paths.cfg_files(&self.profile.id) {
