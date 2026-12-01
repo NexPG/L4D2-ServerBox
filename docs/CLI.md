@@ -124,8 +124,7 @@ For friends to join from outside your LAN:
 1. Forward **UDP 27015** (and TCP 27015 for the browser) on your router to this
    PC, and allow it in Windows Firewall.
 2. Set your **Steam group ID** in the Server tab to link the server to your
-   group. L4D2 does not use the Source `sv_setsteamaccount` GSLT flow in the same
-   way as some other Source games; direct IP joins and `sv_steamgroup` work without it.
+   group. Direct IP joins and `sv_steamgroup` work without extra Steam login setup.
 3. Recreate the container after changing group/port. Netcon stays bound to
    `127.0.0.1` and is never exposed.
 

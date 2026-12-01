@@ -55,9 +55,6 @@ instance.
 - L4D2 competitive rework addon discussion: <https://github.com/SirPlease/L4D2-Competitive-Rework/issues/665>
 - Left4DevOps image issues: <https://github.com/Left4DevOps/l4d2-docker/issues/18>
 - Hidden `sv_hibernate_when_empty` cvar requires `sm_cvar`: <https://forums.alliedmods.net/archive/index.php/t-239158.html>
-- GSLT is game-specific: L4D2 is **not** in LinuxGSM's "games using GSLT" list,
-  and the l4d2-docker image links Steam groups with `sv_steamgroup` alone:
-  <https://docs.linuxgsm.com/steamcmd/gslt>, <https://github.com/Left4DevOps/l4d2-docker>
 - L4D2 MOTD has no single fixed width (it scales with client resolution, ~2:1
   ratio) and needs **http(s) image URLs**, not local files:
   <https://wiki.myarena.ru/index.php/MOTD_%D0%BE%D0%BA%D0%BD%D0%BE_(%D0%9F%D1%80%D0%B8%D0%B2%D0%B5%D1%82%D1%81%D1%82%D0%B2%D0%B8%D0%B5_%D1%81%D0%B5%D1%80%D0%B2%D0%B5%D1%80%D0%B0)>,

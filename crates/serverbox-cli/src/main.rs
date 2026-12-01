@@ -260,7 +260,6 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
-                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await
@@ -278,7 +277,6 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
-                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await
@@ -300,7 +298,6 @@ async fn main() -> Result<()> {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
-                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await

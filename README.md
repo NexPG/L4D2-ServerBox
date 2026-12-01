@@ -94,7 +94,7 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
 
-If a client is rejected with **No Steam logon**, the most common cause is testing from the same Steam account that is already signed in to the game on the same machine (Steam session limit). Test with a different account or ask a friend to join. L4D2 does not use the Source `sv_setsteamaccount` GSLT flow in the same way as some other Source games; we do not expose a GSLT setting.
+If a client is rejected with **No Steam logon**, the most common cause is testing from the same Steam account that is already signed in to the game on the same machine (Steam session limit). Test with a different account or ask a friend to join. Also confirm `sv_lan 0` and `sv_allow_lobby_connect_only 0` are set (ServerBox manages them).
 
 The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, Accelerator74 TickrateEnabler, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. Restart the server to apply. Expect roughly 3× the CPU of 30 tick.
 

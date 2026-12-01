@@ -133,7 +133,6 @@ async fn wait_for_map(address: &str, port: u16, password: &str, map: &str) -> Re
 /// 1. set `rcon_password` through netcon (the image ignores its own env var),
 /// 2. load the configured map and wait for it (L4D2 otherwise stays hibernating),
 /// 3. apply hostname/connection settings after the map has finished loading.
-#[allow(clippy::too_many_arguments)]
 pub async fn initialize_after_start(
     address: &str,
     port: u16,
@@ -141,7 +140,6 @@ pub async fn initialize_after_start(
     map: &str,
     hostname: &str,
     steam_group: &str,
-    gslt_token: &str,
     motd_enabled: bool,
 ) -> Result<()> {
     if password.is_empty() {
@@ -150,12 +148,21 @@ pub async fn initialize_after_start(
     let mut last_error = String::new();
     for _ in 0..120 {
         if bootstrap_netcon(password).await.is_ok() {
+            let mut map_error: Option<String> = None;
             let map_result = command(address, port, password, &format!("map {map}")).await;
             match map_result {
                 Ok(response) if response_is_error(&response) => {
+                    let lower = response.to_ascii_lowercase();
+                    let permanent = lower.contains("couldn't find map")
+                        || lower.contains("can't find map")
+                        || lower.contains("invalid map");
                     last_error = format!("map {map}: {response}");
-                    sleep(Duration::from_secs(2)).await;
-                    continue;
+                    if permanent {
+                        map_error = Some(last_error.clone());
+                    } else {
+                        sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {
@@ -164,7 +171,9 @@ pub async fn initialize_after_start(
                     continue;
                 }
             }
-            if let Err(error) = wait_for_map(address, port, password, map).await {
+            if map_error.is_none()
+                && let Err(error) = wait_for_map(address, port, password, map).await
+            {
                 last_error = error.to_string();
                 continue;
             }
@@ -179,10 +188,6 @@ pub async fn initialize_after_start(
                 && group > 0
             {
                 commands.push(format!("sv_steamgroup {group}"));
-            }
-            let gslt = gslt_token.trim();
-            if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
-                commands.push(format!("sv_setsteamaccount {gslt}"));
             }
             let mut ok = true;
             for cmd in commands {
@@ -210,13 +215,15 @@ pub async fn initialize_after_start(
                     .await
                     .unwrap_or_default()
                     .to_ascii_lowercase();
-                if lobby.contains("= \"0\"") && status.contains(&map.to_ascii_lowercase()) {
+                let map_loaded = status.contains(&map.to_ascii_lowercase());
+                if lobby.contains("= \"0\"") && (map_loaded || map_error.is_some()) {
+                    if let Some(err) = map_error {
+                        return Err(Error::Rcon(format!("settings applied, but {err}")));
+                    }
                     return Ok(());
                 }
-                last_error = format!(
-                    "verification failed (lobby={lobby:?}, map_loaded={})",
-                    status.contains(&map.to_ascii_lowercase())
-                );
+                last_error =
+                    format!("verification failed (lobby={lobby:?}, map_loaded={map_loaded})");
             }
         } else {
             last_error = "netcon not ready".to_string();

@@ -52,9 +52,6 @@ pub struct ServerProfile {
     pub rcon_password: String,
     /// Steam group ID the server is linked to (0 = none).
     pub steam_group: String,
-    /// Optional Steam Game Server Login Token. Not required for L4D2, but
-    /// logging the server into Steam can prevent "No Steam logon" issues.
-    pub gslt_token: String,
     /// Show the message of the day when a player connects (`motd_enabled`).
     pub motd_enabled: bool,
     pub extra_args: String,
@@ -77,7 +74,6 @@ impl Default for ServerProfile {
             disk_gb: 30,
             rcon_password: String::new(),
             steam_group: String::new(),
-            gslt_token: String::new(),
             motd_enabled: true,
             extra_args: String::new(),
         }
@@ -332,10 +328,6 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
     {
         cfg.push_str(&format!("sv_steamgroup {group}\n"));
     }
-    let gslt = profile.gslt_token.trim();
-    if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
-        cfg.push_str(&format!("sv_setsteamaccount \"{gslt}\"\n"));
-    }
     cfg
 }
 
@@ -369,7 +361,6 @@ pub fn apply_cfg_to_profile(paths: &AppPaths, profile: &ServerProfile) -> Result
             "z_difficulty" => result.difficulty = value.to_string(),
             "motd_enabled" => result.motd_enabled = value.parse::<u8>().unwrap_or(1) != 0,
             "sv_steamgroup" => result.steam_group = value.to_string(),
-            "sv_setsteamaccount" => result.gslt_token = value.to_string(),
             _ => {}
         }
     }
@@ -415,13 +406,6 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
         "motd_enabled",
         Some(if profile.motd_enabled { "1" } else { "0" }),
     );
-    let gslt = profile.gslt_token.trim();
-    let gslt_value = if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
-        Some(format!("\"{gslt}\""))
-    } else {
-        None
-    };
-    text = set_cfg_value(&text, "sv_setsteamaccount", gslt_value.as_deref());
     let group = profile
         .steam_group
         .trim()
@@ -448,7 +432,7 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
     } else {
         String::new()
     };
-    let mut entries: Vec<(&str, String)> = vec![
+    let entries: Vec<(&str, String)> = vec![
         (
             "hostname",
             format!("\"{}\"", profile.hostname.replace('"', "\\\"")),
@@ -482,10 +466,6 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
         ("sv_downloadurl", "\"\"".to_string()),
         ("sv_steamgroup", profile.steam_group.trim().to_string()),
     ];
-    let gslt = profile.gslt_token.trim();
-    if !gslt.is_empty() && !gslt.chars().any(char::is_whitespace) {
-        entries.push(("sv_setsteamaccount", format!("\"{gslt}\"")));
-    }
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut changed = false;
     for (key, value) in entries {
@@ -822,7 +802,6 @@ mod tests {
         let cfg = default_server_cfg(&profile);
         assert!(cfg.contains("sv_steamgroup 103582791429521412"));
         assert!(cfg.contains("motd_enabled 0"));
-        assert!(!cfg.contains("sv_setsteamaccount"));
         assert!(!cfg.contains("sv_hibernate_when_empty"));
 
         let plain = default_server_cfg(&ServerProfile::default());

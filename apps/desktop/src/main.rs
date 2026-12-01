@@ -438,6 +438,10 @@ impl ServerBoxApp {
     }
 
     fn docker_action(&mut self, label: &'static str, action: &'static str) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
         self.pending_action = Some(action.to_string());
         if let Some(ctx) = &self.repaint {
             ctx.request_repaint();
@@ -454,7 +458,6 @@ impl ServerBoxApp {
         let map = self.profile.map.clone();
         let hostname = self.profile.hostname.clone();
         let steam_group = self.profile.steam_group.clone();
-        let gslt_token = self.profile.gslt_token.clone();
         let motd_enabled = self.profile.motd_enabled;
         self.dispatch(label, async move {
             match action {
@@ -473,7 +476,6 @@ impl ServerBoxApp {
                     &map,
                     &hostname,
                     &steam_group,
-                    &gslt_token,
                     motd_enabled,
                 )
                 .await
@@ -485,6 +487,10 @@ impl ServerBoxApp {
     }
 
     fn create_docker_container(&mut self) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
         self.pending_action = Some("create".to_string());
         if let Some(ctx) = &self.repaint {
             ctx.request_repaint();
@@ -523,7 +529,6 @@ impl ServerBoxApp {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
-                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await;
@@ -592,6 +597,10 @@ impl ServerBoxApp {
     }
 
     fn recreate_docker_container(&mut self) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
         self.pending_action = Some("recreate".to_string());
         if let Some(ctx) = &self.repaint {
             ctx.request_repaint();
@@ -634,7 +643,6 @@ impl ServerBoxApp {
                 &profile.map,
                 &profile.hostname,
                 &profile.steam_group,
-                &profile.gslt_token,
                 profile.motd_enabled,
             )
             .await;
@@ -828,7 +836,18 @@ impl ServerBoxApp {
                 let live_rcon_needed = old.hostname != self.profile.hostname
                     || old.motd_enabled != self.profile.motd_enabled;
                 self.saved_profile = self.profile.clone();
-                if self.snapshot.created && recreate_needed {
+                let needs_100tick_install = self.profile.tickrate == 100
+                    && !serverbox_core::tickrate::is_100tick_installed(
+                        &self.paths,
+                        &self.profile.id,
+                    );
+                if needs_100tick_install {
+                    self.install_100tick_then_apply = self.snapshot.created;
+                    self.install_100tick_components();
+                    if !self.snapshot.created {
+                        self.status = "Settings saved. 100 tick components installed.".to_string();
+                    }
+                } else if self.snapshot.created && recreate_needed {
                     self.recreate_docker_container();
                 } else if self.snapshot.created && docker_update_needed {
                     self.apply_resources_live();
@@ -1298,39 +1317,13 @@ impl ServerBoxApp {
         });
     }
 
-    fn setup_100tick_ideal(&mut self) {
-        if !self.dirty.is_empty() {
-            self.save_profile();
-            if self.status.starts_with("Error:") {
-                return;
-            }
-            self.dirty.clear();
-        }
-        self.apply_tickrate_preset(100);
+    fn stage_tickrate_preset(&mut self, tick: u8) {
+        self.apply_tickrate_preset(tick);
         if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
             return;
         }
-        self.install_100tick_then_apply = true;
-        if !serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id) {
-            self.install_100tick_components();
-        } else {
-            self.recreate_docker_container();
-        }
-    }
-
-    fn setup_30tick_casual(&mut self) {
-        if !self.dirty.is_empty() {
-            self.save_profile();
-            if self.status.starts_with("Error:") {
-                return;
-            }
-            self.dirty.clear();
-        }
-        self.apply_tickrate_preset(30);
-        if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
-            return;
-        }
-        self.recreate_docker_container();
+        self.dirty.insert("tickrate_preset".to_string());
+        self.status = format!("{tick} tick preset staged — click Save to apply");
     }
 
     fn refresh_config_files(&mut self) {
@@ -2702,22 +2695,29 @@ impl ServerBoxApp {
         ui.add_space(10.0);
         ui.heading("Quick presets");
         ui.horizontal(|ui| {
-            let setup30 = ui.button("Setup 30 tick (casual)")
-                .on_hover_text("Applies 30 tick config, removes -tickrate 100, then recreates and starts the container automatically.");
+            let setup30 = ui
+                .button("Stage 30 tick (casual)")
+                .on_hover_text("Stages 30 tick config and removes -tickrate 100. Click Save to apply.");
             if setup30.clicked() {
-                self.setup_30tick_casual();
+                self.stage_tickrate_preset(30);
             }
             ui.add_space(8.0);
-            let setup_btn = ui.add_enabled(
-                !self.install_100tick_active,
-                egui::Button::new("Setup 100 tick (ideal)"),
-            ).on_hover_text("Applies 100 tick config + -tickrate 100 launch arg and installs required components (MetaMod, SourceMod, TickrateEnabler, CR general fixes)");
+            let setup_btn = ui
+                .add_enabled(
+                    !self.install_100tick_active,
+                    egui::Button::new("Stage 100 tick (ideal)"),
+                )
+                .on_hover_text("Stages 100 tick config + -tickrate 100. Click Save to apply; required components are installed automatically when needed.");
             if setup_btn.clicked() {
-                self.setup_100tick_ideal();
+                self.stage_tickrate_preset(100);
             }
-            let installed = serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id);
+            let installed =
+                serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id);
             if installed && !self.install_100tick_active {
-                ui.label(egui::RichText::new("All components installed").color(egui::Color32::from_rgb(120, 200, 120)));
+                ui.label(
+                    egui::RichText::new("All components installed")
+                        .color(egui::Color32::from_rgb(120, 200, 120)),
+                );
             }
         });
         if self.install_100tick_active {
