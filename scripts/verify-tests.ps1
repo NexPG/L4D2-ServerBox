@@ -86,6 +86,20 @@ $cases = @(
         Replace = '(stem.to_string(), true)'
         Test = 'addons::tests::disabling_renames_the_file_so_the_engine_cannot_mount_it'
         Why = 'a .vpk.disabled file must be reported as disabled, not mounted'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'if restarts < 1 {'
+        Replace = 'if false {'
+        Test = 'docker::tests::recovery_restarts_then_recreates_then_gives_up'
+        Why = 'a hung startup must be restarted automatically before recreating'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '} else if recreates < 1 {'
+        Replace = '} else if false {'
+        Test = 'docker::tests::recovery_restarts_then_recreates_then_gives_up'
+        Why = 'a still-hung startup must be recreated automatically'
     }
 )
 

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths};
-use serverbox_core::docker::DockerClient;
+use serverbox_core::docker::{DockerClient, ONLINE_TIMEOUT};
 use serverbox_core::{Error, Result, addons, catalog, rcon, status, steam};
 
 #[derive(Parser)]
@@ -241,45 +241,66 @@ async fn main() -> Result<()> {
             let docker = docker_client()?;
             let id = docker.create_server(&profile, &paths).await?;
             println!("created container {id}");
-            docker.start(&profile.container_name).await?;
-            println!("starting server and initializing RCON...");
-            if let Err(error) = rcon::initialize_after_start(
-                "127.0.0.1",
-                profile.port,
-                &profile.rcon_password,
-                &profile.map,
-                &profile.hostname,
-                &profile.steam_group,
-                profile.motd_enabled,
-                profile.max_players,
-                profile.tickrate,
-            )
-            .await
+            let report = docker
+                .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
+                .await?;
+            println!("{report}");
+            if report.online
+                && let Err(error) = rcon::initialize_after_start(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &profile.map,
+                    &profile.hostname,
+                    &profile.steam_group,
+                    profile.motd_enabled,
+                    profile.max_players,
+                    profile.tickrate,
+                )
+                .await
             {
                 eprintln!("Warning: server initialization failed: {error}");
             }
-            println!("server ready");
+            if report.online {
+                println!("server ready");
+            } else {
+                eprintln!(
+                    "Server did not start. Check that Steam is reachable, then start it again."
+                );
+                std::process::exit(1);
+            }
         }
         Commands::Start => {
             let docker = docker_client()?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
-            docker.start(&profile.container_name).await?;
-            if let Err(error) = rcon::initialize_after_start(
-                "127.0.0.1",
-                profile.port,
-                &profile.rcon_password,
-                &profile.map,
-                &profile.hostname,
-                &profile.steam_group,
-                profile.motd_enabled,
-                profile.max_players,
-                profile.tickrate,
-            )
-            .await
+            let report = docker
+                .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
+                .await?;
+            println!("{report}");
+            if report.online
+                && let Err(error) = rcon::initialize_after_start(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &profile.map,
+                    &profile.hostname,
+                    &profile.steam_group,
+                    profile.motd_enabled,
+                    profile.max_players,
+                    profile.tickrate,
+                )
+                .await
             {
                 eprintln!("Warning: server started but initialization failed: {error}");
             }
-            println!("started {}", profile.container_name);
+            if report.online {
+                println!("started {}", profile.container_name);
+            } else {
+                eprintln!(
+                    "Server did not start. Check that Steam is reachable, then start it again."
+                );
+                std::process::exit(1);
+            }
         }
         Commands::Stop => {
             docker_client()?.stop(&profile.container_name).await?;
@@ -288,23 +309,34 @@ async fn main() -> Result<()> {
         Commands::Restart => {
             let docker = docker_client()?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
-            docker.restart(&profile.container_name).await?;
-            if let Err(error) = rcon::initialize_after_start(
-                "127.0.0.1",
-                profile.port,
-                &profile.rcon_password,
-                &profile.map,
-                &profile.hostname,
-                &profile.steam_group,
-                profile.motd_enabled,
-                profile.max_players,
-                profile.tickrate,
-            )
-            .await
+            let report = docker
+                .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
+                .await?;
+            println!("{report}");
+            if report.online
+                && let Err(error) = rcon::initialize_after_start(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &profile.map,
+                    &profile.hostname,
+                    &profile.steam_group,
+                    profile.motd_enabled,
+                    profile.max_players,
+                    profile.tickrate,
+                )
+                .await
             {
                 eprintln!("Warning: server restart initialization failed: {error}");
             }
-            println!("restarted {}", profile.container_name);
+            if report.online {
+                println!("restarted {}", profile.container_name);
+            } else {
+                eprintln!(
+                    "Server did not start. Check that Steam is reachable, then start it again."
+                );
+                std::process::exit(1);
+            }
         }
         Commands::Remove => {
             docker_client()?.remove(&profile.container_name).await?;

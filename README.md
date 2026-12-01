@@ -100,7 +100,29 @@ The L4D2 client always binds UDP 27015 for its own listen socket, even when it i
 
 If a client is rejected with **No Steam logon**, the most common cause is testing from the same Steam account that is already signed in to the game on the same machine (Steam session limit). Test with a different account or ask a friend to join. Also confirm `sv_lan 0` and `sv_allow_lobby_connect_only 0` are set (ServerBox manages them).
 
+### Why the ping is ~13 ms on the same PC
+
+Connecting to your own server through Docker Desktop goes through its port proxy (the WSL2 VM), and that proxy adds roughly 12–15 ms even for a packet that never leaves the machine. Measured with a direct A2S round trip on the reference PC: **0.1–1.7 ms for a local UDP echo, 14–20 ms through the published port**. A rented server next door has no such proxy, which is why it shows 0–5 ms.
+
+This is added latency of the Docker network layer, not of the game: hit registration, movement and physics run on the server and are unaffected, and 13 ms is below one client interpolation step at 100 tick.
+
+To remove it, switch WSL2 to mirrored networking (Windows 11, Docker Desktop 4.26+):
+
+1. Create or edit `%UserProfile%\.wslconfig` and add:
+
+   ```ini
+   [wsl2]
+   networkingMode=mirrored
+   ```
+
+2. Run `wsl --shutdown`, then restart Docker Desktop and start the server again.
+3. Check the round trip shown on the Overview card. If the network is mirrored, published ports are reached directly and the number drops to about 1 ms.
+
+If mirrored mode is not available, the 10–15 ms overhead stays; it does not change gameplay.
+
 The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
+
+The 100 tick preset follows the settings published by the L4D2 competitive community and the Tickrate Enabler documentation: `sv_minrate`/`sv_maxrate` **100000**, `sv_minupdaterate`/`sv_maxupdaterate`/`sv_mincmdrate`/`sv_maxcmdrate` **100**, `net_splitpacket_maxrate` **100000** (= tickrate × 1000), `fps_max` **150**, `nb_update_frequency` **0.01**, `sv_client_min_interp_ratio`/`sv_client_max_interp_ratio` **0**, `sv_maxunlag` **0.35**, and `tick_door_speed 1.3` from the CR tickrate fixes. Doors and boomer vomit are the two known tickrate-sensitive behaviours; the door speed fix ships in the CR plugin set and `l4d2_vomit_fix` is installed with the components, so movement, horde logic and physics keep their intended timing at 100 tick.
 
 ## License
 

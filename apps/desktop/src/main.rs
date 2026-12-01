@@ -56,6 +56,8 @@ struct Snapshot {
     install: Option<(u64, u64)>,
     published_port: Option<u16>,
     crash: bool,
+    /// A2S round trip to the local server, in milliseconds.
+    ping_ms: Option<u32>,
 }
 
 struct ServerBoxApp {
@@ -422,8 +424,17 @@ impl ServerBoxApp {
                 } else {
                     ResourceStats::default()
                 };
+                let mut ping_ms: Option<u32> = None;
                 let query = match format!("127.0.0.1:{port}").parse() {
-                    Ok(address) => status::query(address).await,
+                    Ok(address) => {
+                        let started = Instant::now();
+                        let query = status::query(address).await;
+                        ping_ms = query
+                            .map
+                            .is_some()
+                            .then(|| started.elapsed().as_millis() as u32);
+                        query
+                    }
                     Err(_) => QueryStatus::default(),
                 };
                 let logs = if created {
@@ -450,6 +461,7 @@ impl ServerBoxApp {
                     install,
                     published_port,
                     crash,
+                    ping_ms,
                 }
             })
             .await
@@ -505,6 +517,7 @@ impl ServerBoxApp {
         let profile = self.profile.clone();
         let paths = self.paths.clone();
         let full_addons = self.addons_restart_notice;
+        let tx = self.tx.clone();
         self.dispatch(label, async move {
             if matches!(action, "start" | "restart") {
                 if full_addons {
@@ -515,31 +528,38 @@ impl ServerBoxApp {
                     docker.sync_addons_for_profile(&profile, &paths).await?;
                 }
             }
+            let mut note = String::new();
             match action {
-                "start" => docker.start(&name).await?,
+                "start" | "restart" => {
+                    let ptx = tx.clone();
+                    let report = docker
+                        .ensure_online(&profile, &paths, docker::ONLINE_TIMEOUT, move |msg| {
+                            let _ = ptx.send(format!("[{label}] {msg}"));
+                        })
+                        .await?;
+                    note = format!(" ({report})");
+                    if report.online
+                        && let Err(error) = rcon::initialize_after_start(
+                            "127.0.0.1",
+                            port,
+                            &password,
+                            &map,
+                            &hostname,
+                            &steam_group,
+                            motd_enabled,
+                            max_players,
+                            profile.tickrate,
+                        )
+                        .await
+                    {
+                        note = format!(" ({report}, initialization failed: {error})");
+                    }
+                }
                 "stop" => docker.stop(&name).await?,
-                "restart" => docker.restart(&name).await?,
                 "remove" => docker.remove(&name).await?,
                 _ => unreachable!(),
             }
-            let mut init_error = String::new();
-            if matches!(action, "start" | "restart")
-                && let Err(error) = rcon::initialize_after_start(
-                    "127.0.0.1",
-                    port,
-                    &password,
-                    &map,
-                    &hostname,
-                    &steam_group,
-                    motd_enabled,
-                    max_players,
-                    profile.tickrate,
-                )
-                .await
-            {
-                init_error = format!(" (initialization failed: {error})");
-            }
-            Ok(format!("{action} completed for {name}{init_error}"))
+            Ok(format!("{action} completed for {name}{note}"))
         });
     }
 
@@ -578,25 +598,31 @@ impl ServerBoxApp {
                 }
             }
             let id = create_result?;
-            docker.start(&profile.container_name).await?;
-            let init = rcon::initialize_after_start(
-                "127.0.0.1",
-                profile.port,
-                &profile.rcon_password,
-                &profile.map,
-                &profile.hostname,
-                &profile.steam_group,
-                profile.motd_enabled,
-                profile.max_players,
-                profile.tickrate,
-            )
-            .await;
-            match init {
-                Ok(()) => Ok(format!("created container {id}")),
-                Err(error) => Ok(format!(
-                    "created container {id} (initialization failed: {error})"
-                )),
+            let ptx = tx.clone();
+            let report = docker
+                .ensure_online(&profile, &paths, docker::ONLINE_TIMEOUT, move |msg| {
+                    let _ = ptx.send(format!("[create] {msg}"));
+                })
+                .await?;
+            if report.online
+                && let Err(error) = rcon::initialize_after_start(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &profile.map,
+                    &profile.hostname,
+                    &profile.steam_group,
+                    profile.motd_enabled,
+                    profile.max_players,
+                    profile.tickrate,
+                )
+                .await
+            {
+                return Ok(format!(
+                    "created container {id} ({report}, initialization failed: {error})"
+                ));
             }
+            Ok(format!("created container {id} ({report})"))
         });
     }
 
@@ -2209,6 +2235,12 @@ impl ServerBoxApp {
                     .to_string(),
                 egui::Color32::from_rgb(255, 190, 90),
             )
+        } else if running && self.snapshot.query.map.is_none() {
+            (
+                "Server is starting…".to_string(),
+                "Waiting for the game to answer. The first start can take a minute.".to_string(),
+                egui::Color32::from_rgb(255, 190, 90),
+            )
         } else if running {
             (
                 "Server is running — ready to play".to_string(),
@@ -2270,6 +2302,24 @@ impl ServerBoxApp {
                                     );
                                 }
                             });
+                            if let Some(ping) = self.snapshot.ping_ms {
+                                let text = if ping > 5 {
+                                    format!(
+                                        "Local round trip: {ping} ms — Docker Desktop's port proxy adds the rest. Gameplay and physics are not affected; see README for the ~1 ms setup."
+                                    )
+                                } else {
+                                    format!("Local round trip: {ping} ms (direct, no proxy)")
+                                };
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .small()
+                                        .color(if ping > 5 {
+                                            egui::Color32::from_rgb(255, 190, 120)
+                                        } else {
+                                            egui::Color32::from_rgb(80, 220, 120)
+                                        }),
+                                );
+                            }
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

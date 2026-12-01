@@ -429,7 +429,8 @@ impl DockerClient {
             "0.0.0.0".to_string(),
             "-port".to_string(),
             profile.port.to_string(),
-            format!("-tickrate {}", profile.tickrate),
+            "-tickrate".to_string(),
+            profile.tickrate.to_string(),
             "-netconport".to_string(),
             crate::rcon::NETCON_PORT.to_string(),
             "-netconpassword".to_string(),
@@ -629,6 +630,55 @@ impl DockerClient {
         Ok(state)
     }
 
+    /// Bring the server online and recover automatically if it never answers.
+    ///
+    /// A container can stay "running" while `srcds` hangs during Steam
+    /// initialization (stale Steam pipe/registry inside the container). A
+    /// restart clears most cases; recreating the container clears the rest.
+    /// Both are tried automatically so the user never has to do it.
+    pub async fn ensure_online(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        ready_timeout: Duration,
+        mut progress: impl FnMut(String),
+    ) -> Result<OnlineReport> {
+        let name = &profile.container_name;
+        if !self.exists(name).await {
+            progress("creating the container".to_string());
+            self.create_server(profile, paths).await?;
+            self.start(name).await?;
+        } else if self.state(name).await?.as_str() != "running" {
+            progress("starting the container".to_string());
+            self.start(name).await?;
+        }
+
+        let mut report = OnlineReport::default();
+        loop {
+            if wait_until_online(profile.port, ready_timeout).await {
+                report.online = true;
+                return Ok(report);
+            }
+            match next_online_step(report.restarts, report.recreates) {
+                OnlineStep::Restart => {
+                    report.restarts += 1;
+                    progress("server is not answering yet, restarting automatically".to_string());
+                    self.restart(name).await?;
+                }
+                OnlineStep::Recreate => {
+                    report.recreates += 1;
+                    progress(
+                        "restart did not help, recreating the container automatically".to_string(),
+                    );
+                    self.remove(name).await?;
+                    self.create_server(profile, paths).await?;
+                    self.start(name).await?;
+                }
+                OnlineStep::GiveUp => return Ok(report),
+            }
+        }
+    }
+
     pub async fn logs(&self, name: &str, tail: usize) -> Result<String> {
         let options = LogsOptionsBuilder::default()
             .stdout(true)
@@ -696,6 +746,69 @@ pub fn launch_desktop() -> Result<()> {
     Ok(())
 }
 
+/// How long to wait for the game to answer A2S before a recovery step.
+pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// Recovery step after the server did not answer within the readiness timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnlineStep {
+    /// Restart the container (clears most Steam-init hangs).
+    Restart,
+    /// Delete and recreate the container (clears stale writable-layer state).
+    Recreate,
+    /// Give up and report the failure to the user.
+    GiveUp,
+}
+
+/// What the automatic recovery did before the server came online.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnlineReport {
+    pub online: bool,
+    pub restarts: u8,
+    pub recreates: u8,
+}
+
+impl std::fmt::Display for OnlineReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.online {
+            match (self.restarts, self.recreates) {
+                (0, 0) => write!(f, "server ready"),
+                (r, 0) => write!(f, "server ready after {r} automatic restart"),
+                (r, c) => write!(
+                    f,
+                    "server ready after {r} restart and {c} automatic container recreate"
+                ),
+            }
+        } else {
+            write!(f, "server did not start")
+        }
+    }
+}
+
+/// Choose the next recovery step after a failed readiness wait.
+pub fn next_online_step(restarts: u8, recreates: u8) -> OnlineStep {
+    if restarts < 1 {
+        OnlineStep::Restart
+    } else if recreates < 1 {
+        OnlineStep::Recreate
+    } else {
+        OnlineStep::GiveUp
+    }
+}
+
+/// Poll A2S until the game answers or the timeout expires.
+pub async fn wait_until_online(port: u16, timeout: Duration) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if crate::status::query(address).await.map.is_some() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    false
+}
+
 /// Parse the last SteamCMD download progress line from container logs.
 /// Example: `Downloading update (575 of 42,739 KB)...`
 pub fn steamcmd_progress(logs: &str) -> Option<(u64, u64)> {
@@ -738,6 +851,39 @@ mod tests {
             steamcmd_progress("Success! App '222860' fully installed."),
             None
         );
+    }
+
+    #[test]
+    fn recovery_restarts_then_recreates_then_gives_up() {
+        // A hung container that never answers must be restarted once, then
+        // recreated once, and only then reported as failed.
+        assert_eq!(next_online_step(0, 0), OnlineStep::Restart);
+        assert_eq!(next_online_step(1, 0), OnlineStep::Recreate);
+        assert_eq!(next_online_step(1, 1), OnlineStep::GiveUp);
+        assert_eq!(next_online_step(3, 2), OnlineStep::GiveUp);
+    }
+
+    #[test]
+    fn online_report_mentions_what_was_recovered() {
+        let plain = OnlineReport {
+            online: true,
+            ..Default::default()
+        };
+        assert_eq!(plain.to_string(), "server ready");
+        let restarted = OnlineReport {
+            online: true,
+            restarts: 1,
+            recreates: 0,
+        };
+        assert!(restarted.to_string().contains("automatic restart"));
+        let recreated = OnlineReport {
+            online: true,
+            restarts: 1,
+            recreates: 1,
+        };
+        assert!(recreated.to_string().contains("recreate"));
+        let failed = OnlineReport::default();
+        assert_eq!(failed.to_string(), "server did not start");
     }
 
     #[test]
