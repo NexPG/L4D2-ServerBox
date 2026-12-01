@@ -103,6 +103,8 @@ struct ServerBoxApp {
     server_addons: Vec<AddonEntry>,
     local_client_only: HashSet<String>,
     server_client_only: HashSet<String>,
+    local_client_only_scanned: bool,
+    server_client_only_scanned: bool,
     addon_titles: HashMap<String, String>,
     selected_game: HashSet<String>,
     selected_server: HashSet<String>,
@@ -266,6 +268,8 @@ impl ServerBoxApp {
             server_addons: Vec::new(),
             local_client_only: HashSet::new(),
             server_client_only: HashSet::new(),
+            local_client_only_scanned: false,
+            server_client_only_scanned: false,
             addon_titles: HashMap::new(),
             selected_game: HashSet::new(),
             selected_server: HashSet::new(),
@@ -945,6 +949,24 @@ impl ServerBoxApp {
     fn drain_messages(&mut self) {
         let mut refresh = false;
         while let Ok(message) = self.rx.try_recv() {
+            if let Some(body) = message.strip_prefix("[client-only-local] ") {
+                self.local_client_only = body
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                self.local_client_only_scanned = true;
+                continue;
+            }
+            if let Some(body) = message.strip_prefix("[client-only-server] ") {
+                self.server_client_only = body
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                self.server_client_only_scanned = true;
+                continue;
+            }
             if let Some((label, _)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
                 && self.pending_action.as_deref() == Some(label)
             {
@@ -1045,7 +1067,9 @@ impl ServerBoxApp {
         if progress_changed && let Some(ctx) = &self.repaint {
             ctx.request_repaint();
         }
-        while let Ok((key, rgba, width, height)) = self.arx.try_recv() {
+        let art_batch: Vec<_> = self.arx.try_iter().take(self.texture_budget).collect();
+        let art_batch_len = art_batch.len();
+        for (key, rgba, width, height) in art_batch {
             self.art_loaded += 1;
             if self.art_loaded >= self.art_total {
                 self.art_total = 0;
@@ -1066,6 +1090,11 @@ impl ServerBoxApp {
                 );
                 self.textures.insert(key, texture);
             }
+        }
+        if art_batch_len > 0
+            && let Some(ctx) = &self.repaint
+        {
+            ctx.request_repaint();
         }
         while let Ok(snapshot) = self.srx.try_recv() {
             self.snapshot = snapshot;
@@ -1123,9 +1152,14 @@ impl ServerBoxApp {
         let server_dir = self.paths.addons_dir(&self.profile.id);
         let game_root = self.game_root().map(Path::to_path_buf);
         let mut jobs: Vec<(String, PathBuf)> = Vec::new();
+        // The same addon usually appears in both columns; load its art once.
+        let mut queued: HashSet<String> = HashSet::new();
         for entry in self.local_addons.iter().chain(self.server_addons.iter()) {
             let key = format!("addon:{}", entry.path);
-            if self.textures.contains_key(&key) || self.no_texture.contains(&key) {
+            if self.textures.contains_key(&key)
+                || self.no_texture.contains(&key)
+                || !queued.insert(key.clone())
+            {
                 continue;
             }
             let paths = addons::addon_preview_paths(game_root.as_deref(), &server_dir, &entry.path);
@@ -1208,13 +1242,15 @@ impl ServerBoxApp {
             self.saved_profile.map = normalized;
         }
         let selected_map = self.profile.map.clone();
-        // Only addons installed on the server provide maps to the list.
-        let addon_dirs = vec![self.paths.addons_dir(&self.profile.id)];
-        self.map_images = catalog::map_preview_images(&addon_dirs);
+        // Only enabled server addons provide maps to the list. Scanning every
+        // unlisted client VPK (hundreds) on the UI thread used to freeze startup.
+        let server_dir = self.paths.addons_dir(&self.profile.id);
+        let vpks = addons::enabled_vpk_paths(&server_dir);
+        self.map_images = catalog::map_preview_images_for_vpks(&vpks);
         self.textures.retain(|key, _| !key.starts_with("map:"));
         self.no_texture.retain(|key| !key.starts_with("map:"));
         self.campaigns = catalog::campaigns_for_mode(
-            catalog::campaigns_from_addons(&addon_dirs, None, &self.addon_titles),
+            catalog::campaigns_from_vpks(&vpks, None, &self.addon_titles),
             &self.profile.game_mode,
         );
         let available = self
@@ -1253,20 +1289,20 @@ impl ServerBoxApp {
         let path = PathBuf::from(self.local_game_path.trim());
         match addons::local_addons(&path) {
             Ok(addons) => {
-                let addons_dir = addons::addons_dir_for_game_root(&path);
-                self.local_client_only = addons
-                    .iter()
-                    .filter(|entry| addons::is_client_only(&addons_dir, &entry.path))
-                    .map(|entry| entry.path.clone())
-                    .collect();
                 self.local_addons = addons;
+                self.local_client_only.clear();
+                self.local_client_only_scanned = false;
+                self.spawn_client_only_scan(path, true);
             }
             Err(error) if !self.local_game_path.trim().is_empty() => {
                 self.report_error("cannot read local addons", error);
+                self.local_client_only.clear();
+                self.local_client_only_scanned = true;
             }
             Err(_) => {
                 self.local_addons.clear();
                 self.local_client_only.clear();
+                self.local_client_only_scanned = true;
             }
         }
         self.textures.clear();
@@ -1279,14 +1315,16 @@ impl ServerBoxApp {
         let server_dir = self.paths.addons_dir(&self.profile.id);
         match addons::server_addons(&server_dir) {
             Ok(addons) => {
-                self.server_client_only = addons
-                    .iter()
-                    .filter(|entry| addons::is_client_only(&server_dir, &entry.path))
-                    .map(|entry| entry.path.clone())
-                    .collect();
                 self.server_addons = addons;
+                self.server_client_only.clear();
+                self.server_client_only_scanned = false;
+                self.spawn_client_only_scan(server_dir.clone(), false);
             }
-            Err(error) => self.report_error("cannot read server addons", error),
+            Err(error) => {
+                self.report_error("cannot read server addons", error);
+                self.server_client_only.clear();
+                self.server_client_only_scanned = true;
+            }
         }
         match addons::sync_diff(Path::new(self.local_game_path.trim()), &server_dir) {
             Ok(diff) => self.sync_diff = Some(diff),
@@ -1295,6 +1333,44 @@ impl ServerBoxApp {
         self.last_addons_refresh = Instant::now();
         self.load_addon_titles();
         self.preload_addon_art();
+    }
+
+    /// Parse the Workshop VPK headers off the UI thread. A large addon set
+    /// (hundreds of VPKs) otherwise blocks the Addons tab for many seconds.
+    fn spawn_client_only_scan(&self, base: PathBuf, local: bool) {
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        self.runtime.spawn(async move {
+            let paths = tokio::task::spawn_blocking(move || {
+                let dir = if local {
+                    addons::addons_dir_for_game_root(&base)
+                } else {
+                    base.clone()
+                };
+                let entries = if local {
+                    addons::local_addons(&base)
+                } else {
+                    addons::server_addons(&base)
+                }
+                .unwrap_or_default();
+                entries
+                    .iter()
+                    .filter(|entry| addons::is_client_only(&dir, &entry.path))
+                    .map(|entry| entry.path.clone())
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let prefix = if local {
+                "[client-only-local] "
+            } else {
+                "[client-only-server] "
+            };
+            let _ = tx.send(format!("{prefix}{}", paths.join("\n")));
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn load_addon_titles(&mut self) {
@@ -2496,6 +2572,15 @@ impl ServerBoxApp {
     }
 
     fn addons_tab(&mut self, ui: &mut egui::Ui) {
+        // The page is taller than most windows once both addon lists and the
+        // client-only warning list are shown, so keep it scrollable.
+        egui::ScrollArea::vertical()
+            .id_salt("addons_page")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.addons_page(ui));
+    }
+
+    fn addons_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("Addons");
         ui.label(
             egui::RichText::new(
@@ -2668,9 +2753,6 @@ impl ServerBoxApp {
                                     self.toggle_game(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
-                                let title = title_for(&entry.path, &game_titles);
-                                ui.add(egui::Label::new(title).truncate())
-                                    .on_hover_text(entry.path.as_str());
                                 if self.local_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
@@ -2680,6 +2762,9 @@ impl ServerBoxApp {
                                         "This Workshop VPK has no maps. It is client-side and is skipped on the dedicated server.",
                                     );
                                 }
+                                let title = title_for(&entry.path, &game_titles);
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(entry.path.as_str());
                             });
                         }
                     },
@@ -2753,9 +2838,6 @@ impl ServerBoxApp {
                                     self.toggle_server(&entry.path, selected);
                                 }
                                 self.addon_icon(ui, &entry.path);
-                                let title = title_for(&entry.path, &server_titles);
-                                ui.add(egui::Label::new(title).truncate())
-                                    .on_hover_text(entry.path.as_str());
                                 if self.server_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
@@ -2765,6 +2847,9 @@ impl ServerBoxApp {
                                         "This Workshop VPK has no maps. It is client-side and should not be loaded on the dedicated server.",
                                     );
                                 }
+                                let title = title_for(&entry.path, &server_titles);
+                                ui.add(egui::Label::new(title).truncate())
+                                    .on_hover_text(entry.path.as_str());
                             });
                         }
                     },
@@ -2789,6 +2874,14 @@ impl ServerBoxApp {
             });
         });
 
+        if !self.local_client_only_scanned && !self.local_addons.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Scanning Workshop VPKs for client-only addons...")
+                    .small()
+                    .color(egui::Color32::GRAY),
+            );
+        }
         if !self.local_client_only.is_empty() {
             ui.add_space(10.0);
             ui.separator();

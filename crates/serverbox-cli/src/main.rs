@@ -1,7 +1,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths};
@@ -21,22 +21,12 @@ struct Cli {
     command: Commands,
 }
 
-fn addons_ids(dir: &Path) -> Vec<u64> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .flat_map(|entry| {
-            let path = entry.path();
-            if path.is_dir() {
-                return addons_ids(&path);
-            }
+fn addons_ids(vpks: &[PathBuf]) -> Vec<u64> {
+    vpks.iter()
+        .filter_map(|path| {
             path.file_stem()
                 .and_then(|name| name.to_str())
                 .and_then(|name| name.parse::<u64>().ok())
-                .into_iter()
-                .collect()
         })
         .collect()
 }
@@ -396,15 +386,15 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Campaigns => {
-            let addons = vec![paths.addons_dir(&profile.id)];
+            let server_addons = paths.addons_dir(&profile.id);
+            let vpks = addons::enabled_vpk_paths(&server_addons);
             let mut titles = paths.load_titles();
             let cached: Vec<u64> = titles
                 .keys()
                 .filter_map(|id| id.parse::<u64>().ok())
                 .collect();
-            let ids: Vec<u64> = addons
-                .iter()
-                .flat_map(|dir| addons_ids(dir))
+            let ids: Vec<u64> = addons_ids(&vpks)
+                .into_iter()
                 .filter(|id| !cached.contains(id))
                 .collect();
             let (fresh, _) = steam::published_titles_with_retry(&ids).await;
@@ -414,7 +404,7 @@ async fn main() -> Result<()> {
             if !fresh.is_empty() {
                 paths.save_titles(&titles)?;
             }
-            for campaign in catalog::campaigns_from_addons(&addons, None, &titles) {
+            for campaign in catalog::campaigns_from_vpks(&vpks, None, &titles) {
                 println!("{} [{}]", campaign.title, campaign.id);
                 for chapter in campaign.chapters {
                     println!("  {} — {}", chapter.map, chapter.label);

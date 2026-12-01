@@ -411,17 +411,22 @@ pub fn vpk_server_compatible(path: &Path) -> bool {
 
 /// Map name -> preview image copied next to the addon VPK on the server.
 pub fn map_preview_images(addon_dirs: &[PathBuf]) -> HashMap<String, PathBuf> {
+    let vpks: Vec<PathBuf> = addon_dirs.iter().flat_map(|dir| vpk_files(dir)).collect();
+    map_preview_images_for_vpks(&vpks)
+}
+
+/// Same as [`map_preview_images`] but for an explicit VPK list (enabled
+/// server addons only), avoiding a scan of every unlisted client VPK.
+pub fn map_preview_images_for_vpks(vpks: &[PathBuf]) -> HashMap<String, PathBuf> {
     let mut result = HashMap::new();
-    for dir in addon_dirs {
-        for vpk in vpk_files(dir) {
-            let image = ["jpg", "jpeg", "png"]
-                .iter()
-                .map(|ext| vpk.with_extension(ext))
-                .find(|path| path.is_file());
-            if let Some(image) = image {
-                for map in maps_in_vpk(&vpk) {
-                    result.insert(map, image.clone());
-                }
+    for vpk in vpks {
+        let image = ["jpg", "jpeg", "png"]
+            .iter()
+            .map(|ext| vpk.with_extension(ext))
+            .find(|path| path.is_file());
+        if let Some(image) = image {
+            for map in maps_in_vpk(vpk) {
+                result.insert(map, image.clone());
             }
         }
     }
@@ -463,18 +468,27 @@ pub fn campaigns_from_addons(
     game_root: Option<&Path>,
     titles: &HashMap<String, String>,
 ) -> Vec<Campaign> {
+    let vpks: Vec<PathBuf> = addon_dirs.iter().flat_map(|dir| vpk_files(dir)).collect();
+    campaigns_from_vpks(&vpks, game_root, titles)
+}
+
+/// Official campaigns plus custom campaigns from an explicit VPK list. The
+/// GUI passes only enabled server addons, so unlisted client VPKs are not read.
+pub fn campaigns_from_vpks(
+    vpks: &[PathBuf],
+    game_root: Option<&Path>,
+    titles: &HashMap<String, String>,
+) -> Vec<Campaign> {
     let mut result = campaigns();
     let mut custom: Vec<(String, String)> = Vec::new();
-    for dir in addon_dirs {
-        for vpk in vpk_files(dir) {
-            let label = vpk
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("Custom Maps")
-                .replace('_', " ");
-            for map in maps_in_vpk(&vpk) {
-                custom.push((map, label.clone()));
-            }
+    for vpk in vpks {
+        let label = vpk
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Custom Maps")
+            .replace('_', " ");
+        for map in maps_in_vpk(vpk) {
+            custom.push((map, label.clone()));
         }
     }
     if let Some(root) = game_root

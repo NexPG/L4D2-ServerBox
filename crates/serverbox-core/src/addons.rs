@@ -547,11 +547,12 @@ pub fn server_addons(server_addons: &Path) -> Result<Vec<AddonEntry>> {
                 Some(sub) => format!("{sub}/{name}"),
                 None => name.to_string(),
             };
+            // Files not present in addonlist.txt are not loaded by srcds.
             let enabled = listed
                 .iter()
                 .find(|entry| entry.path.eq_ignore_ascii_case(&relative))
                 .map(|entry| entry.enabled)
-                .unwrap_or(true);
+                .unwrap_or(false);
             entries.push(AddonEntry {
                 path: relative,
                 enabled,
@@ -560,6 +561,18 @@ pub fn server_addons(server_addons: &Path) -> Result<Vec<AddonEntry>> {
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
+}
+
+/// Paths of addon VPKs that are enabled in the server's addonlist. Used for
+/// map/campaign discovery so hundreds of unlisted client VPKs are not parsed.
+pub fn enabled_vpk_paths(addons_dir: &Path) -> Vec<PathBuf> {
+    server_addons(addons_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.enabled)
+        .filter_map(|entry| safe_target(addons_dir, &entry.path).ok())
+        .filter(|path| path.is_file())
+        .collect()
 }
 
 /// Copy a single `.vpk` into the server mount and enable it in `addonlist.txt`.
@@ -593,19 +606,21 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     copy_preview(source, server_addons, &name)?;
 
     let mut entries = self::server_addons(server_addons)?;
-    if !entries
-        .iter()
-        .any(|entry| entry.path.eq_ignore_ascii_case(&name))
+    if let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry.path.eq_ignore_ascii_case(&name))
     {
+        entry.enabled = true;
+    } else {
         entries.push(AddonEntry {
             path: name.clone(),
             enabled: true,
         });
-        fs::write(
-            server_addons.join("addonlist.txt"),
-            serialize_addonlist(&entries),
-        )?;
     }
+    fs::write(
+        server_addons.join("addonlist.txt"),
+        serialize_addonlist(&entries),
+    )?;
     Ok(name)
 }
 
@@ -644,7 +659,9 @@ pub fn copy_selected_to_server_with_progress(
         }
         fs::copy(&source_file, &target_file)?;
         copy_preview(&source_file, server_addons, name)?;
-        if !installed.iter().any(|entry| entry.path == *name) {
+        if let Some(entry) = installed.iter_mut().find(|entry| entry.path == *name) {
+            entry.enabled = true;
+        } else {
             installed.push(AddonEntry {
                 path: name.clone(),
                 enabled: true,
@@ -760,6 +777,59 @@ mod tests {
     fn rejects_unsafe_paths() {
         let error = safe_target(Path::new("/server/addons"), "../evil.vpk").unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn unlisted_server_vpks_are_disabled_and_not_advertised() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-unlisted-{stamp}"));
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        fs::write(server.join("camp.vpk"), b"vpk").unwrap();
+        fs::write(server.join("workshop/999.vpk"), b"vpk").unwrap();
+        fs::write(server.join("addonlist.txt"), "\"camp.vpk\" \"1\"\n").unwrap();
+
+        let entries = server_addons(&server).unwrap();
+        let camp = entries.iter().find(|e| e.path == "camp.vpk").unwrap();
+        let unlisted = entries
+            .iter()
+            .find(|e| e.path == "workshop/999.vpk")
+            .unwrap();
+        assert!(camp.enabled);
+        assert!(
+            !unlisted.enabled,
+            "a VPK missing from addonlist.txt is not loaded by srcds"
+        );
+
+        let enabled = enabled_vpk_paths(&server);
+        assert_eq!(enabled, vec![server.join("camp.vpk")]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reinstall_reenables_a_previously_disabled_addon() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-reenable-{stamp}"));
+        let source = dir.join("source");
+        let server = dir.join("server");
+        fs::create_dir_all(&source).unwrap();
+        let vpk = source.join("camp.vpk");
+        fs::write(&vpk, b"vpk").unwrap();
+
+        install_addon(&vpk, &server).unwrap();
+        set_addon_enabled(&server, "camp.vpk", false).unwrap();
+        install_addon(&vpk, &server).unwrap();
+
+        let entries = server_addons(&server).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].enabled, "installing again must enable the addon");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

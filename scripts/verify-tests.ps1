@@ -72,6 +72,20 @@ $cases = @(
         Replace = 'if false {'
         Test = 'addons::tests::client_only_workshop_vpks_are_skipped_but_map_vpks_are_copied'
         Why = 'client-only Workshop VPKs must not be copied to the dedicated server'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = '.unwrap_or(false);'
+        Replace = '.unwrap_or(true);'
+        Test = 'addons::tests::unlisted_server_vpks_are_disabled_and_not_advertised'
+        Why = 'srcds only loads VPKs listed in addonlist.txt, so unlisted ones are disabled'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = '.filter(|entry| entry.enabled)'
+        Replace = '.filter(|_| true)'
+        Test = 'addons::tests::unlisted_server_vpks_are_disabled_and_not_advertised'
+        Why = 'map discovery must use enabled server addons only'
     }
 )
 
