@@ -543,7 +543,7 @@ const TICK_PRESET_CVARS: &[&str] = &[
 /// 100 tick also needs a tickrate enabler (TickrateEnabler MM:S extension)
 /// and SourceMod for hidden cvars; the preset writes both plain and
 /// `sm_cvar` lines so it works as soon as those are installed.
-fn set_tickrate_arg(extra_args: &str, tick: u8) -> String {
+pub fn set_tickrate_arg(extra_args: &str, tick: u8) -> String {
     let mut parts: Vec<String> = extra_args.split_whitespace().map(str::to_string).collect();
     let mut i = 0;
     while i < parts.len() {

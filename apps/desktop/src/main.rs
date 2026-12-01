@@ -816,6 +816,21 @@ impl ServerBoxApp {
             .and_then(|_| config::sync_cfg_from_profile(&self.paths, &self.profile))
         {
             Ok(()) => {
+                if old.tickrate != self.profile.tickrate {
+                    let tick = self.profile.tickrate;
+                    if let Err(error) = config::apply_tick_preset(
+                        &self.paths,
+                        &mut self.profile,
+                        tick,
+                    ) {
+                        self.report_error("cannot apply tick preset", error);
+                        return;
+                    }
+                    if let Err(error) = self.paths.save_profile(&self.profile) {
+                        self.report_error("cannot save profile after tick preset", error);
+                        return;
+                    }
+                }
                 self.sync_profile_from_cfg();
                 self.refresh_config_files();
                 let recreate_needed = !self.snapshot.created
@@ -1258,27 +1273,6 @@ impl ServerBoxApp {
         }
     }
 
-    fn apply_tickrate_preset(&mut self, tick: u8) {
-        if !self.dirty.is_empty() {
-            self.status = "Save or discard current changes before applying a preset".to_string();
-            return;
-        }
-        match config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
-            Ok(()) => {
-                if let Err(error) = self.paths.save_profile(&self.profile) {
-                    self.report_error("cannot save profile preset", error);
-                    return;
-                }
-                self.saved_profile = self.profile.clone();
-                self.refresh_config_files();
-                self.status = format!(
-                    "{tick} tick preset applied — recreate the container to use the new tickrate"
-                );
-            }
-            Err(error) => self.report_error("cannot apply tick preset", error),
-        }
-    }
-
     fn install_100tick_components(&mut self) {
         if self.install_100tick_active {
             return;
@@ -1318,12 +1312,9 @@ impl ServerBoxApp {
     }
 
     fn stage_tickrate_preset(&mut self, tick: u8) {
-        self.apply_tickrate_preset(tick);
-        if self.status.starts_with("Error:") || self.status.starts_with("Save or discard") {
-            return;
-        }
-        self.dirty.insert("tickrate_preset".to_string());
-        self.status = format!("{tick} tick preset staged — click Save to apply");
+        self.profile.tickrate = tick;
+        self.profile.extra_args = config::set_tickrate_arg(&self.profile.extra_args, tick);
+        self.status = format!("{tick} tick preset staged - click Save to apply");
     }
 
     fn refresh_config_files(&mut self) {
@@ -1477,6 +1468,7 @@ impl ServerBoxApp {
                 || p.map != s.map
                 || p.game_mode != s.game_mode
                 || p.difficulty != s.difficulty
+                || p.tickrate != s.tickrate
                 || players != s.max_players,
         );
         set_dirty(
