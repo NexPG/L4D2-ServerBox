@@ -418,49 +418,30 @@ impl DockerClient {
             Some(vec![netcon_binding]),
         );
 
-        // The image appends "-game left4dead2" after EXTRA_ARGS when it builds
-        // the startup line, so a +exec in EXTRA_ARGS runs before the game module
-        // is loaded and its cvars are lost. Passing our own arguments to the
-        // entrypoint makes it call `srcds_run "$@"` directly, with -game first.
-        let mut command: Vec<String> = vec![
-            "-game".to_string(),
-            "left4dead2".to_string(),
-            "-ip".to_string(),
-            "0.0.0.0".to_string(),
-            "-port".to_string(),
-            profile.port.to_string(),
-            "-tickrate".to_string(),
-            profile.tickrate.to_string(),
-            "-netconport".to_string(),
-            crate::rcon::NETCON_PORT.to_string(),
-            "-netconpassword".to_string(),
-            crate::rcon::NETCON_PASSWORD.to_string(),
-        ];
-        // srcds executes `+` commands in order and stops the chain on the first
-        // unknown one. `sv_hibernate_when_empty` is hidden (no sm_cvar here), so
-        // including it prevented +map/+exec/+rcon_password from ever running.
-        // Load the map first so a bad extra arg cannot break startup.
-        let mut launch = format!(
-            "+map {} +maxplayers {} +z_difficulty {} +exec server.cfg",
-            profile.map, profile.max_players, profile.difficulty
+        // The image's entrypoint builds the correct startup line itself:
+        // `+sv_logecho 1 +hostname ... +sv_region ... +map "<map> <mode>" ...
+        // -port ... -game left4dead2`. Passing our own argv to it makes the
+        // entrypoint call `srcds_run "$@"` and skip that sequence, and srcds
+        // then never reaches Host_NewGame (it hangs right after the game DLL
+        // load). So we keep the image CMD empty and drive everything through
+        // the environment variables the entrypoint understands.
+        // `+exec server.cfg` must NOT go here: the entrypoint appends
+        // `-game left4dead2` after EXTRA_ARGS, so exec would run before the
+        // game module exists. srcds executes server.cfg itself on map start.
+        let mut extra = format!(
+            "-tickrate {} +maxplayers {} +z_difficulty {}",
+            profile.tickrate, profile.max_players, profile.difficulty
         );
-        if !profile.rcon_password.is_empty()
-            && !profile.rcon_password.chars().any(char::is_whitespace)
-        {
-            launch.push_str(&format!(" +rcon_password {}", profile.rcon_password));
-        }
-        // Link the server to a Steam group so friends can find it there.
-        if let Ok(group) = profile.steam_group.trim().parse::<u64>()
-            && group > 0
-        {
-            launch.push_str(&format!(" +sv_steamgroup {group}"));
-        }
         if !profile.extra_args.trim().is_empty() {
-            launch.push(' ');
-            launch.push_str(profile.extra_args.trim());
+            extra.push(' ');
+            extra.push_str(profile.extra_args.trim());
         }
-        command.extend(launch.split_whitespace().map(str::to_string));
-        let extra_args = launch.clone();
+        let steam_group = profile
+            .steam_group
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(0)
+            .to_string();
 
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
@@ -472,11 +453,13 @@ impl DockerClient {
             format!("PORT={}", profile.port),
             format!("DEFAULT_MAP={}", profile.map),
             format!("DEFAULT_MODE={}", profile.game_mode),
+            format!("MOTD={}", u8::from(profile.motd_enabled)),
+            format!("STEAM_GROUP={steam_group}"),
             // left4devops/l4d2 wraps RCON_PASSWORD in literal quotes, so we set
             // rcon_password via netcon after startup instead.
             format!("NET_CON_PORT={}", crate::rcon::NETCON_PORT),
             format!("NET_CON_PASSWORD={}", crate::rcon::NETCON_PASSWORD),
-            format!("EXTRA_ARGS={extra_args}"),
+            format!("EXTRA_ARGS={extra}"),
         ];
 
         let base_image = profile_image(profile, paths)?;
@@ -488,7 +471,7 @@ impl DockerClient {
         let cfg_volume = cfg_volume_name(&profile.id);
         let body = ContainerCreateBody {
             image: Some(image),
-            cmd: Some(command),
+            cmd: None,
             env: Some(env),
             exposed_ports: Some({
                 let mut ports = game_exposed_ports(profile.port);
