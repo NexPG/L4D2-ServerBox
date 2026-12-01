@@ -10,6 +10,7 @@ pub mod config;
 pub mod docker;
 pub mod error;
 pub mod jobs;
+pub mod net;
 pub mod rcon;
 pub mod status;
 pub mod steam;

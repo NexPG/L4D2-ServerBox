@@ -18,6 +18,44 @@ use futures_util::StreamExt;
 use crate::config::{AppPaths, LABEL_MANAGED, LABEL_PROFILE, ServerProfile};
 use crate::error::{Error, Result};
 
+/// Derived image that fixes the upstream image's symlinked `cfg`/`addons`
+/// directories and ships a 32-bit libstdc++/libgcc new enough for current
+/// MetaMod/SourceMod. The base image's 9 GB of game files are reused as layers.
+pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
+
+/// Stable per-base tag so switching the base image never reuses a stale runtime.
+pub fn runtime_image_tag(base: &str) -> String {
+    let hash = base.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
+    format!("{RUNTIME_IMAGE_PREFIX}-{hash:016x}")
+}
+
+pub fn runtime_dockerfile(base: &str) -> String {
+    format!(
+        "FROM {base}\n\
+         USER root\n\
+         COPY libstdc++.so.6 /home/louis/l4d2/bin/libstdc++.so.6\n\
+         COPY libgcc_s.so.1 /home/louis/l4d2/bin/libgcc_s.so.1\n\
+         RUN rm -f /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg \\\n\
+         && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg\n\
+         USER louis\n"
+    )
+}
+
+/// Docker volume that holds the engine-visible addons. The engine does not
+/// reliably enumerate a Windows bind-mounted directory, so the host addons are
+/// mirrored into a volume inside the Docker VM.
+pub fn addons_volume_name(profile_id: &str) -> String {
+    format!("serverbox-addons-{profile_id}")
+}
+
+/// Docker volume for the engine-visible cfg directory (same Windows bind
+/// limitation as addons; the cfg is tiny, so a full mirror is cheap).
+pub fn cfg_volume_name(profile_id: &str) -> String {
+    format!("serverbox-cfg-{profile_id}")
+}
+
 #[derive(Debug, Clone)]
 pub struct ContainerBrief {
     pub id: String,
@@ -100,6 +138,31 @@ impl DockerClient {
         self.inner.inspect_container(name, None).await.is_ok()
     }
 
+    /// The host port currently published for the game's UDP socket, if any.
+    /// Used to detect containers created by older versions that still point at
+    /// the client-conflicting 27015 port.
+    pub async fn published_game_port(&self, name: &str) -> Result<Option<u16>> {
+        let info = self.inner.inspect_container(name, None).await?;
+        let bindings = info
+            .host_config
+            .and_then(|host| host.port_bindings)
+            .unwrap_or_default();
+        for (container_port, binding) in bindings {
+            if !container_port.ends_with("/udp") {
+                continue;
+            }
+            let host_port = binding
+                .and_then(|list| list.first().cloned())
+                .and_then(|binding| binding.host_port);
+            if let Some(host_port) = host_port
+                && let Ok(port) = host_port.parse::<u16>()
+            {
+                return Ok(Some(port));
+            }
+        }
+        Ok(None)
+    }
+
     pub async fn image_exists(&self, image: &str) -> bool {
         self.inner.inspect_image(image).await.is_ok()
     }
@@ -136,6 +199,193 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Build the derived runtime image (real cfg/addons dirs + current 32-bit
+    /// libs) on first use. The base game files are shared layers, so this is a
+    /// small, fast local build.
+    pub async fn ensure_runtime_image(&self, base: &str, paths: &AppPaths) -> Result<String> {
+        let tag = runtime_image_tag(base);
+        if self.image_exists(&tag).await {
+            return Ok(tag);
+        }
+        if !self.image_exists(base).await {
+            self.pull_image(base, |_| {}).await?;
+        }
+        let context = paths.runtime_dir();
+        tokio::fs::create_dir_all(&context).await?;
+        tokio::fs::write(
+            context.join("libstdc++.so.6"),
+            include_bytes!("../../../assets/runtime/libstdc++.so.6"),
+        )
+        .await?;
+        tokio::fs::write(
+            context.join("libgcc_s.so.1"),
+            include_bytes!("../../../assets/runtime/libgcc_s.so.1"),
+        )
+        .await?;
+        let dockerfile = context.join("Dockerfile");
+        tokio::fs::write(&dockerfile, runtime_dockerfile(base)).await?;
+        let output = tokio::process::Command::new("docker")
+            .arg("build")
+            .arg("-t")
+            .arg(&tag)
+            .arg("-f")
+            .arg(&dockerfile)
+            .arg(&context)
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker build: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not build the ServerBox runtime image: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(tag)
+    }
+
+    /// Mirror the host addons directory into a Docker volume that the engine
+    /// can enumerate reliably. The host directory remains the source of truth.
+    pub async fn sync_addons_volume(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        image: &str,
+    ) -> Result<()> {
+        let volume = addons_volume_name(&profile.id);
+        let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
+        let output = tokio::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{host}:/src:ro"),
+                "-v",
+                &format!("{volume}:/dst"),
+                image,
+                "-c",
+                "rm -rf /dst/* && cp -a /src/. /dst/ && chown -R louis:louis /dst",
+            ])
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker addon sync: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not sync addons into the Docker volume: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mirror the host cfg directory into a Docker volume (the engine's `exec`
+    /// does not reliably read a Windows bind-mounted cfg).
+    pub async fn sync_cfg_volume(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        image: &str,
+    ) -> Result<()> {
+        let volume = cfg_volume_name(&profile.id);
+        let host = crate::config::docker_host_path(&paths.cfg_dir(&profile.id));
+        let output = tokio::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{host}:/src:ro"),
+                "-v",
+                &format!("{volume}:/dst"),
+                image,
+                "-c",
+                "rm -rf /dst/* && cp -a /src/. /dst/ && chown -R louis:louis /dst",
+            ])
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker cfg sync: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not sync cfg into the Docker volume: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Ensure the core SourceMod stack is present in the Docker addons volume
+    /// without touching the user's selected VPKs.
+    pub async fn ensure_core_addons_volume(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        image: &str,
+    ) -> Result<()> {
+        let volume = addons_volume_name(&profile.id);
+        let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
+        let output = tokio::process::Command::new("docker")
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{host}:/src:ro"),
+                "-v",
+                &format!("{volume}:/dst"),
+                image,
+                "-c",
+                "mkdir -p /dst && \
+                 rm -f /dst/metamod/stripper.vdf && \
+                 cp -a /src/metamod /src/sourcemod /src/l4dtoolz.so /src/l4dtoolz.vdf /src/metamod.vdf /src/metamod_x64.vdf /dst/ 2>/dev/null || true; \
+                 chown -R louis:louis /dst",
+            ])
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker core addon sync: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not sync core addons into the Docker volume: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Full mirror of the host addons into the volume, used after the user
+    /// explicitly copies/selects addons. The core-only path is the safe default.
+    pub async fn sync_full_addons_for_profile(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+    ) -> Result<()> {
+        let base = profile_image(profile, paths)?;
+        let image = self.ensure_runtime_image(&base, paths).await?;
+        self.sync_addons_volume(profile, paths, &image).await?;
+        self.sync_cfg_volume(profile, paths, &image).await
+    }
+
+    /// Ensure the runtime image exists and sync the host addons into its volume.
+    pub async fn sync_addons_for_profile(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+    ) -> Result<()> {
+        let base = profile_image(profile, paths)?;
+        let image = self.ensure_runtime_image(&base, paths).await?;
+        self.ensure_core_addons_volume(profile, paths, &image)
+            .await?;
+        self.sync_cfg_volume(profile, paths, &image).await
+    }
+
     /// Create the game server container. Addons and cfg are host-owned bind
     /// mounts so the utility can sync files without entering the container.
     pub async fn create_server(&self, profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
@@ -148,25 +398,23 @@ impl DockerClient {
             tokio::fs::create_dir_all(dir).await?;
         }
 
-        let addons = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
-        let cfg = crate::config::docker_host_path(&paths.cfg_dir(&profile.id));
-        let port = profile.port.to_string();
-        let binding = vec![PortBinding {
-            host_ip: None,
-            host_port: Some(port.clone()),
-        }];
-        let mut port_bindings = HashMap::new();
-        port_bindings.insert("27015/tcp".to_string(), Some(binding.clone()));
-        port_bindings.insert("27015/udp".to_string(), Some(binding));
+        crate::config::validate_game_port(profile.port)?;
+        if !crate::net::is_port_available(profile.port) {
+            return Err(Error::InvalidInput(format!(
+                "game port {} is already in use; close the program that owns it or choose another port",
+                profile.port
+            )));
+        }
+        let mut port_bindings = game_port_bindings(profile.port);
         // Netcon can execute arbitrary server commands: never expose it to the
         // internet. Only the local utility needs it to bootstrap RCON.
-        let netcon_binding = vec![PortBinding {
+        let netcon_binding = PortBinding {
             host_ip: Some("127.0.0.1".to_string()),
             host_port: Some(crate::rcon::NETCON_PORT.to_string()),
-        }];
+        };
         port_bindings.insert(
             format!("{}/tcp", crate::rcon::NETCON_PORT),
-            Some(netcon_binding),
+            Some(vec![netcon_binding]),
         );
 
         // The image appends "-game left4dead2" after EXTRA_ARGS when it builds
@@ -179,7 +427,7 @@ impl DockerClient {
             "-ip".to_string(),
             "0.0.0.0".to_string(),
             "-port".to_string(),
-            port.clone(),
+            profile.port.to_string(),
             format!("-tickrate {}", profile.tickrate),
             "-netconport".to_string(),
             crate::rcon::NETCON_PORT.to_string(),
@@ -229,17 +477,29 @@ impl DockerClient {
             format!("EXTRA_ARGS={extra_args}"),
         ];
 
+        let base_image = profile_image(profile, paths)?;
+        let image = self.ensure_runtime_image(&base_image, paths).await?;
+        self.ensure_core_addons_volume(profile, paths, &image)
+            .await?;
+        self.sync_cfg_volume(profile, paths, &image).await?;
+        let volume = addons_volume_name(&profile.id);
+        let cfg_volume = cfg_volume_name(&profile.id);
         let body = ContainerCreateBody {
-            image: Some(profile_image(profile, paths)?),
+            image: Some(image),
             cmd: Some(command),
             env: Some(env),
-            exposed_ports: Some(vec![
-                "27015/tcp".into(),
-                "27015/udp".into(),
-                format!("{}/tcp", crate::rcon::NETCON_PORT),
-            ]),
+            exposed_ports: Some({
+                let mut ports = game_exposed_ports(profile.port);
+                ports.push(format!("{}/tcp", crate::rcon::NETCON_PORT));
+                ports
+            }),
             host_config: Some(HostConfig {
-                binds: Some(vec![format!("{addons}:/addons"), format!("{cfg}:/cfg")]),
+                binds: Some(vec![
+                    format!("{volume}:/addons"),
+                    format!("{cfg_volume}:/cfg"),
+                    format!("{volume}:/home/louis/l4d2/left4dead2/addons"),
+                    format!("{cfg_volume}:/home/louis/l4d2/left4dead2/cfg"),
+                ]),
                 port_bindings: Some(port_bindings),
                 memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
                 nano_cpus: Some(i64::from(profile.cpu_cores) * 1_000_000_000),
@@ -392,6 +652,22 @@ impl DockerClient {
     }
 }
 
+fn game_port_bindings(port: u16) -> HashMap<String, Option<Vec<PortBinding>>> {
+    let host_port = port.to_string();
+    let binding = vec![PortBinding {
+        host_ip: None,
+        host_port: Some(host_port),
+    }];
+    HashMap::from([
+        (format!("{port}/tcp"), Some(binding.clone())),
+        (format!("{port}/udp"), Some(binding)),
+    ])
+}
+
+fn game_exposed_ports(port: u16) -> Vec<String> {
+    vec![format!("{port}/tcp"), format!("{port}/udp")]
+}
+
 fn profile_image(profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
     let config = paths.load_config()?;
     let _ = profile;
@@ -484,5 +760,68 @@ mod tests {
         assert!(text.contains("srv"));
         assert!(text.contains("running"));
         assert!(text.contains("img"));
+    }
+
+    #[test]
+    fn game_ports_follow_profile_port_not_client_default() {
+        let bindings = game_port_bindings(27016);
+        assert!(!bindings.contains_key("27015/tcp"));
+        assert!(!bindings.contains_key("27015/udp"));
+        let udp = bindings
+            .get("27016/udp")
+            .expect("UDP binding for the profile port")
+            .as_ref()
+            .expect("binding list");
+        assert_eq!(udp[0].host_port.as_deref(), Some("27016"));
+        let tcp = bindings
+            .get("27016/tcp")
+            .expect("TCP binding for the profile port")
+            .as_ref()
+            .expect("binding list");
+        assert_eq!(tcp[0].host_port.as_deref(), Some("27016"));
+
+        let exposed = game_exposed_ports(27016);
+        assert!(exposed.contains(&"27016/udp".to_string()));
+        assert!(!exposed.contains(&"27015/udp".to_string()));
+    }
+
+    #[test]
+    fn profile_port_validation_rejects_client_and_netcon_ports() {
+        assert!(crate::config::validate_game_port(27015).is_err());
+        assert!(crate::config::validate_game_port(27017).is_err());
+        assert!(crate::config::validate_game_port(27016).is_ok());
+    }
+
+    #[test]
+    fn runtime_image_tag_is_stable_and_base_specific() {
+        assert_eq!(
+            runtime_image_tag("left4devops/l4d2:latest"),
+            runtime_image_tag("left4devops/l4d2:latest")
+        );
+        assert_ne!(
+            runtime_image_tag("left4devops/l4d2:latest"),
+            runtime_image_tag("other/image:latest")
+        );
+        assert!(runtime_image_tag("x").starts_with(RUNTIME_IMAGE_PREFIX));
+    }
+
+    #[test]
+    fn runtime_dockerfile_fixes_symlinks_and_runtime_libs() {
+        let dockerfile = runtime_dockerfile("left4devops/l4d2:latest");
+        assert!(dockerfile.contains("FROM left4devops/l4d2:latest"));
+        assert!(dockerfile.contains("COPY libstdc++.so.6"));
+        assert!(dockerfile.contains("COPY libgcc_s.so.1"));
+        assert!(dockerfile.contains("rm -f /home/louis/l4d2/left4dead2/addons"));
+        assert!(dockerfile.contains("mkdir -p"));
+        assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/cfg"));
+        assert!(dockerfile.contains("USER louis"));
+    }
+
+    #[test]
+    fn addons_volume_is_profile_specific() {
+        assert_eq!(addons_volume_name("default"), "serverbox-addons-default");
+        assert_ne!(addons_volume_name("default"), addons_volume_name("server2"));
+        assert_eq!(cfg_volume_name("default"), "serverbox-cfg-default");
+        assert_ne!(cfg_volume_name("default"), cfg_volume_name("server2"));
     }
 }

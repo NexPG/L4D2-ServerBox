@@ -88,6 +88,7 @@ follow Conventional Commits. Rebase feature branches onto `main` before PR.
 - **Prefer meaningful assertions.** Tests must assert observable behavior, outputs, state changes, or errors. Do not write placeholder, tautological, or snapshot-only tests that cannot catch regressions.
 - **Keep tests deterministic.** Avoid timing flakiness, external network dependencies, and machine-specific assumptions unless explicitly isolated and justified. Use fixtures, temp dirs, and mocks/fakes where appropriate.
 - **Prove regressions.** When fixing a bug, add or adjust a test that fails before the fix and passes after it.
+- **Prove the test can fail.** Run `scripts/verify-tests.ps1` before committing test changes. It mutates each guard, requires the targeted test to go red, restores the source, and requires it to go green.
 
 ## Pull requests
 3. Keep commits clean — squash fixup commits before requesting review.

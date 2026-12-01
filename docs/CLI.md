@@ -47,7 +47,7 @@ cargo run -p serverbox-cli -- --profile server2 status
 | `server-set-resources --memory-mb <n> --cpu-cores <n>` | Docker limits (first apply requires container recreate) |
 | `apply-resources` | Apply current limits to a running container |
 | `preset --tickrate 30\|100` | Apply the casual 30 tick or competitive 100 tick preset |
-| `install-100-tick-components` | Install MetaMod 1.12, SourceMod 1.12, TickrateEnabler and CR v1.0.0 general fixes |
+| `install-100-tick-components` | Install MetaMod 1.12, SourceMod 1.12, L4DToolZ 2.5.1 and CR v1.0.0 general fixes |
 | `profile` | Print the selected profile as TOML |
 
 Default container resources: **4608 MB RAM, 2 CPU cores, 30 GB disk**
@@ -121,12 +121,17 @@ queries return no data. A2S is best-effort; an empty server may still show
 
 For friends to join from outside your LAN:
 
-1. Forward **UDP 27015** (and TCP 27015 for the browser) on your router to this
-   PC, and allow it in Windows Firewall.
+1. Forward **UDP and TCP <port>** on your router to this PC, and allow it in
+   Windows Firewall. The port is shown by `status`/the Server tab; new profiles
+   use **27016** because the L4D2 client reserves 27015 on the same PC.
 2. Set your **Steam group ID** in the Server tab to link the server to your
    group. Direct IP joins and `sv_steamgroup` work without extra Steam login setup.
 3. Recreate the container after changing group/port. Netcon stays bound to
    `127.0.0.1` and is never exposed.
+
+Connect from the same PC with the LAN address shown by the app, not
+`127.0.0.1`. L4D2 always binds UDP 27015 for its listen socket; ServerBox keeps
+the dedicated server off that port and migrates old profiles automatically.
 
 ## Notes and limits
 

@@ -4,7 +4,6 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use rcon_tokio::{RconClient, RconClientConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
@@ -86,24 +85,100 @@ pub async fn bootstrap_with_retry(rcon_password: &str) -> Result<()> {
     ))
 }
 
-async fn execute_once(address: &str, port: u16, password: &str, command: &str) -> Result<String> {
-    let config = RconClientConfig::new(address.to_string(), port, password.to_string())
-        .io_timeout(Duration::from_secs(5))
-        .idle_timeout(Duration::from_millis(400))
-        .auto_reconnect(false);
+const RCON_AUTH: i32 = 3;
+const RCON_EXEC: i32 = 2;
+const RCON_RESPONSE: i32 = 0;
 
-    let mut client = RconClient::connect(config)
+async fn write_packet(stream: &mut TcpStream, id: i32, kind: i32, body: &[u8]) -> Result<()> {
+    let size = 4 + 4 + body.len() + 2;
+    let mut packet = Vec::with_capacity(4 + size);
+    packet.extend_from_slice(&(size as i32).to_le_bytes());
+    packet.extend_from_slice(&id.to_le_bytes());
+    packet.extend_from_slice(&kind.to_le_bytes());
+    packet.extend_from_slice(body);
+    packet.extend_from_slice(&[0, 0]);
+    stream
+        .write_all(&packet)
         .await
-        .map_err(|e| Error::Rcon(e.to_string()))?;
-    client
-        .authenticate()
+        .map_err(|e| Error::Rcon(format!("rcon write: {e}")))?;
+    stream
+        .flush()
         .await
-        .map_err(|e| Error::Rcon(e.to_string()))?;
-    let response = client
-        .execute(command)
+        .map_err(|e| Error::Rcon(format!("rcon flush: {e}")))?;
+    Ok(())
+}
+
+async fn read_packet(stream: &mut TcpStream) -> Result<(i32, i32, Vec<u8>)> {
+    let mut size_buf = [0u8; 4];
+    stream
+        .read_exact(&mut size_buf)
         .await
-        .map_err(|e| Error::Rcon(e.to_string()))?;
-    Ok(response)
+        .map_err(|e| Error::Rcon(format!("rcon read size: {e}")))?;
+    let size = i32::from_le_bytes(size_buf);
+    if !(10..=4 * 1024 * 1024).contains(&size) {
+        return Err(Error::Rcon(format!("invalid rcon packet size {size}")));
+    }
+    let mut buf = vec![0u8; size as usize];
+    stream
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| Error::Rcon(format!("rcon read body: {e}")))?;
+    let id = i32::from_le_bytes(buf[0..4].try_into().unwrap_or_default());
+    let kind = i32::from_le_bytes(buf[4..8].try_into().unwrap_or_default());
+    let body = &buf[8..buf.len().saturating_sub(2)];
+    Ok((id, kind, body.to_vec()))
+}
+
+async fn execute_once(address: &str, port: u16, password: &str, command: &str) -> Result<String> {
+    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect((address, port)))
+        .await
+        .map_err(|_| Error::Rcon("rcon connect timeout".into()))?
+        .map_err(|e| Error::Rcon(format!("rcon connect: {e}")))?;
+
+    write_packet(&mut stream, 1, RCON_AUTH, password.as_bytes()).await?;
+    let (auth_id, _, _) = timeout(Duration::from_secs(5), read_packet(&mut stream))
+        .await
+        .map_err(|_| Error::Rcon("rcon auth timeout".into()))??;
+    if auth_id == -1 {
+        return Err(Error::Rcon("authentication failed".into()));
+    }
+    // Some Source servers send an extra empty RESPONSE_VALUE after auth.
+    while timeout(Duration::from_millis(100), read_packet(&mut stream))
+        .await
+        .is_ok_and(|packet| packet.is_ok())
+    {}
+
+    write_packet(&mut stream, 2, RCON_EXEC, command.as_bytes()).await?;
+    let mut output = Vec::new();
+    loop {
+        match timeout(Duration::from_millis(700), read_packet(&mut stream)).await {
+            Ok(Ok((id, kind, body))) => {
+                // Ignore a leftover auth packet; only the exec response matters.
+                if id != 2 {
+                    continue;
+                }
+                if kind == RCON_RESPONSE {
+                    if body.is_empty() {
+                        break;
+                    }
+                    output.extend_from_slice(&body);
+                } else if kind == RCON_EXEC {
+                    output.extend_from_slice(&body);
+                }
+            }
+            Ok(Err(error)) => {
+                // A server may close the TCP stream after writing the response.
+                if output.is_empty() {
+                    return Err(error);
+                }
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    // Player names, MOTDs and console banners are not guaranteed to be UTF-8.
+    // A lossy conversion is correct here: the command still succeeded.
+    Ok(String::from_utf8_lossy(&output).to_string())
 }
 
 fn response_is_error(response: &str) -> bool {
@@ -133,6 +208,7 @@ async fn wait_for_map(address: &str, port: u16, password: &str, map: &str) -> Re
 /// 1. set `rcon_password` through netcon (the image ignores its own env var),
 /// 2. load the configured map and wait for it (L4D2 otherwise stays hibernating),
 /// 3. apply hostname/connection settings after the map has finished loading.
+#[allow(clippy::too_many_arguments)]
 pub async fn initialize_after_start(
     address: &str,
     port: u16,
@@ -141,6 +217,7 @@ pub async fn initialize_after_start(
     hostname: &str,
     steam_group: &str,
     motd_enabled: bool,
+    max_players: u8,
 ) -> Result<()> {
     if password.is_empty() {
         return Ok(());
@@ -149,26 +226,36 @@ pub async fn initialize_after_start(
     for _ in 0..120 {
         if bootstrap_netcon(password).await.is_ok() {
             let mut map_error: Option<String> = None;
-            let map_result = command(address, port, password, &format!("map {map}")).await;
-            match map_result {
-                Ok(response) if response_is_error(&response) => {
-                    let lower = response.to_ascii_lowercase();
-                    let permanent = lower.contains("couldn't find map")
-                        || lower.contains("can't find map")
-                        || lower.contains("invalid map");
-                    last_error = format!("map {map}: {response}");
-                    if permanent {
-                        map_error = Some(last_error.clone());
-                    } else {
+            let map_ready = command(address, port, password, "status")
+                .await
+                .map(|status| {
+                    status
+                        .to_ascii_lowercase()
+                        .contains(&map.to_ascii_lowercase())
+                })
+                .unwrap_or(false);
+            if !map_ready {
+                let map_result = command(address, port, password, &format!("map {map}")).await;
+                match map_result {
+                    Ok(response) if response_is_error(&response) => {
+                        let lower = response.to_ascii_lowercase();
+                        let permanent = lower.contains("couldn't find map")
+                            || lower.contains("can't find map")
+                            || lower.contains("invalid map");
+                        last_error = format!("map {map}: {response}");
+                        if permanent {
+                            map_error = Some(last_error.clone());
+                        } else {
+                            sleep(Duration::from_secs(2)).await;
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        last_error = error.to_string();
                         sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    last_error = error.to_string();
-                    sleep(Duration::from_secs(2)).await;
-                    continue;
                 }
             }
             if map_error.is_none()
@@ -206,6 +293,15 @@ pub async fn initialize_after_start(
                     }
                 }
             }
+            // L4DToolZ unlocks maxplayers and can restore its own default after
+            // the map/config exec; apply the profile limit once SourceMod is up.
+            let _ = command(
+                address,
+                port,
+                password,
+                &format!("sm_cvar sv_maxplayers {max_players}"),
+            )
+            .await;
             if ok {
                 let lobby = command(address, port, password, "sv_allow_lobby_connect_only")
                     .await
@@ -287,5 +383,47 @@ mod tests {
             netcon_address().unwrap(),
             SocketAddr::from((Ipv4Addr::LOCALHOST, 27017))
         );
+    }
+
+    async fn mock_read_packet(stream: &mut TcpStream) {
+        let mut size = [0u8; 4];
+        stream.read_exact(&mut size).await.unwrap();
+        let size = i32::from_le_bytes(size) as usize;
+        let mut body = vec![0u8; size];
+        stream.read_exact(&mut body).await.unwrap();
+    }
+
+    async fn mock_write_packet(stream: &mut TcpStream, id: i32, kind: i32, body: &[u8]) {
+        let size = 4 + 4 + body.len() + 2;
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&(size as i32).to_le_bytes());
+        packet.extend_from_slice(&id.to_le_bytes());
+        packet.extend_from_slice(&kind.to_le_bytes());
+        packet.extend_from_slice(body);
+        packet.extend_from_slice(&[0, 0]);
+        stream.write_all(&packet).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rcon_decodes_non_utf8_console_output_lossily() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            mock_read_packet(&mut stream).await;
+            mock_write_packet(&mut stream, 1, 2, &[]).await;
+            mock_read_packet(&mut stream).await;
+            mock_write_packet(&mut stream, 2, 0, b"// L4D2 ServerBox \xff default\n").await;
+            mock_write_packet(&mut stream, 2, 0, &[]).await;
+        });
+
+        let response = command("127.0.0.1", address.port(), "pw", "status")
+            .await
+            .unwrap();
+        assert!(response.contains("L4D2 ServerBox"));
+        assert!(response.contains('\u{FFFD}'));
+        server.await.unwrap();
     }
 }

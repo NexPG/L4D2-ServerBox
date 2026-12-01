@@ -78,7 +78,7 @@ CLI reference: [docs/CLI.md](docs/CLI.md). Resource sizing and sources: [docs/RE
 
 The `left4devops/l4d2` Docker image runs SteamCMD on first start with `login anonymous` and `app_update 222860` — the free Left 4 Dead 2 dedicated-server package from Valve. **No Steam account or login is required** and no game files are bundled with this utility.
 
-The download happens **inside the container, once per container**. Removing the container also removes the installed game files; the next **Create** downloads them again. Profiles, configs and addons live on the host and are not deleted with the container. For a complete removal: **Remove container**, then **Delete profile** in Config, and optionally delete addons in the Addons tab.
+The `left4devops/l4d2` image is ~15.6 GB and already contains the ~9.2 GB server; SteamCMD runs `app_update 222860` inside the container to verify and apply updates. Recreating the container reuses the image layers and only replaces the small writable layer. Profiles, configs and addons are staged on the host and mirrored into Docker volumes (`serverbox-addons-*`, `serverbox-cfg-*`) because the Windows bind-mount paths are not reliably read by the engine. For a complete removal: **Remove container**, then **Delete profile** in Config, and optionally delete addons in the Addons tab.
 
 After the container starts, the utility sets the RCON password through a loopback-only netcon channel, loads the map, applies the hostname, Steam group and MOTD setting, so A2S and RCON work without manual steps.
 
@@ -92,11 +92,13 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 ## Internet access
 
-Friends connect to `your-public-IP:27015`. Forward **UDP and TCP 27015** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
+Friends connect to `your-public-IP:<port>` where `<port>` is the port shown in the Server tab (new profiles use **27016**). Forward **UDP and TCP <port>** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
+
+The L4D2 client always binds UDP 27015 for its own listen socket, even when it is only joining a game. A dedicated server on the same PC therefore must not use 27015: it would receive the client's traffic and the game would fail with **Connection failed after 20 retries**. ServerBox reserves 27015 for the client and uses 27016 by default. Old profiles that still use 27015 are migrated automatically on startup, and the container is recreated on the new port. Connect with the LAN address shown in the app, never with `127.0.0.1`.
 
 If a client is rejected with **No Steam logon**, the most common cause is testing from the same Steam account that is already signed in to the game on the same machine (Steam session limit). Test with a different account or ask a friend to join. Also confirm `sv_lan 0` and `sv_allow_lobby_connect_only 0` are set (ServerBox manages them).
 
-The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, Accelerator74 TickrateEnabler, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. Restart the server to apply. Expect roughly 3× the CPU of 30 tick.
+The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
 
 ## License
 

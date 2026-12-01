@@ -11,7 +11,7 @@ use crate::error::{Error, Result};
 pub struct InstallReport {
     pub metamod: String,
     pub sourcemod: String,
-    pub tickrate_enabler: String,
+    pub l4dtoolz: String,
     pub tickrate_fixes: String,
 }
 
@@ -173,7 +173,7 @@ pub async fn install_100tick_components(
     tokio::fs::create_dir_all(&tmp).await?;
 
     let result = async {
-        let total = 6usize;
+        let total = 7usize;
         let mut step = 0usize;
         let mut progress = |msg: String| {
             step += 1;
@@ -214,23 +214,30 @@ pub async fn install_100tick_components(
         extract_archive(&sm_archive, &sm_out)?;
         install_from_extracted(&sm_out, &addons_dir, &cfg_dir)?;
 
-        progress("Downloading TickrateEnabler...".to_string());
-        let tick_file = "Tickrate-Enabler-l4d2-linux-42db945.zip".to_string();
-        let tick_url = format!(
-            "https://github.com/accelerator74/Tickrate-Enabler/releases/download/build/{tick_file}"
-        );
-        let tick_archive = tmp.join(&tick_file);
-        download_to(&tick_url, &tick_archive).await?;
-        let tick_out = tmp.join("tick");
-        extract_archive(&tick_archive, &tick_out)?;
-        install_from_extracted(&tick_out, &addons_dir, &cfg_dir)?;
+        progress("Updating L4DToolZ and removing obsolete TickrateEnabler...".to_string());
+        let _ = std::fs::remove_dir_all(addons_dir.join("l4dtoolz"));
+        let _ = std::fs::remove_file(addons_dir.join("metamod").join("l4dtoolz.vdf"));
+        let _ = std::fs::remove_dir_all(addons_dir.join("tickrate_enabler"));
+        let _ = std::fs::remove_file(addons_dir.join("tickrate_enabler.vdf"));
+        let _ = std::fs::remove_file(addons_dir.join("tickrate_enabler.so"));
+
+        let l4d_url = "https://github.com/lakwsh/l4dtoolz/releases/download/2.5.1/l4dtoolz-2.5.1-main.zip";
+        let l4d_archive = tmp.join("l4dtoolz.zip");
+        download_to(l4d_url, &l4d_archive).await?;
+        let l4d_out = tmp.join("l4dtoolz");
+        extract_archive(&l4d_archive, &l4d_out)?;
+        std::fs::copy(l4d_out.join("l4dtoolz.so"), addons_dir.join("l4dtoolz.so"))?;
+        std::fs::copy(
+            l4d_out.join("l4dtoolz.vdf"),
+            addons_dir.join("l4dtoolz.vdf"),
+        )?;
 
         progress("100 tick components installed.".to_string());
 
         Ok(InstallReport {
             metamod: mms_file,
             sourcemod: sm_file,
-            tickrate_enabler: tick_file,
+            l4dtoolz: "L4DToolZ 2.5.1".to_string(),
             tickrate_fixes: "CR generalfixes.cfg".to_string(),
         })
     }
@@ -246,12 +253,7 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
     let cfg = paths.cfg_dir(profile_id);
     let has_mm = addons.join("metamod.vdf").exists() || addons.join("metamod_x64.vdf").exists();
     let has_sm = addons.join("sourcemod").join("bin").exists();
-    let has_tick = addons.join("tickrate_enabler.vdf").exists()
-        || addons.join("l4dtoolz").join("l4dtoolz_mm.so").exists()
-        || addons
-            .join("tickrate_enabler")
-            .join("tickrate_enabler.so")
-            .exists();
+    let has_tick = addons.join("l4dtoolz.vdf").exists() && addons.join("l4dtoolz.so").exists();
     let has_fixes = cfg.join("generalfixes.cfg").exists()
         || addons
             .join("sourcemod")
@@ -284,9 +286,9 @@ mod tests {
         let addons = paths.addons_dir(id);
         let cfg = paths.cfg_dir(id);
         fs::create_dir_all(addons.join("sourcemod/bin")).unwrap();
-        fs::create_dir_all(addons.join("l4dtoolz")).unwrap();
         fs::write(addons.join("metamod.vdf"), "").unwrap();
-        fs::write(addons.join("l4dtoolz/l4dtoolz_mm.so"), "").unwrap();
+        fs::write(addons.join("l4dtoolz.vdf"), "").unwrap();
+        fs::write(addons.join("l4dtoolz.so"), "").unwrap();
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
         assert!(is_100tick_installed(&paths, id));

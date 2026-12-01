@@ -46,6 +46,7 @@ struct Snapshot {
     resources: ResourceStats,
     query: QueryStatus,
     install: Option<(u64, u64)>,
+    published_port: Option<u16>,
 }
 
 struct ServerBoxApp {
@@ -144,6 +145,7 @@ struct ServerBoxApp {
     motd_image_url_prefix: String,
     game_path_warning: bool,
     pending_action: Option<String>,
+    port_recreate_attempted: bool,
 
     console_input: String,
     console_history: Vec<String>,
@@ -302,6 +304,7 @@ impl ServerBoxApp {
             motd_image_url_prefix: String::new(),
             game_path_warning: false,
             pending_action: None,
+            port_recreate_attempted: false,
             console_input: String::new(),
             console_history: Vec::new(),
             history_index: 0,
@@ -404,12 +407,18 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
+                let published_port = if created {
+                    docker.published_game_port(&name).await.ok().flatten()
+                } else {
+                    None
+                };
                 Snapshot {
                     state,
                     created,
                     resources,
                     query,
                     install,
+                    published_port,
                 }
             })
             .await
@@ -461,7 +470,20 @@ impl ServerBoxApp {
         let hostname = self.profile.hostname.clone();
         let steam_group = self.profile.steam_group.clone();
         let motd_enabled = self.profile.motd_enabled;
+        let max_players = self.profile.max_players;
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        let full_addons = self.addons_restart_notice;
         self.dispatch(label, async move {
+            if matches!(action, "start" | "restart") {
+                if full_addons {
+                    docker
+                        .sync_full_addons_for_profile(&profile, &paths)
+                        .await?;
+                } else {
+                    docker.sync_addons_for_profile(&profile, &paths).await?;
+                }
+            }
             match action {
                 "start" => docker.start(&name).await?,
                 "stop" => docker.stop(&name).await?,
@@ -479,6 +501,7 @@ impl ServerBoxApp {
                     &hostname,
                     &steam_group,
                     motd_enabled,
+                    max_players,
                 )
                 .await
             {
@@ -532,6 +555,7 @@ impl ServerBoxApp {
                 &profile.hostname,
                 &profile.steam_group,
                 profile.motd_enabled,
+                profile.max_players,
             )
             .await;
             match init {
@@ -646,6 +670,7 @@ impl ServerBoxApp {
                 &profile.hostname,
                 &profile.steam_group,
                 profile.motd_enabled,
+                profile.max_players,
             )
             .await;
             match init {
@@ -892,6 +917,7 @@ impl ServerBoxApp {
                 }
                 if config_was_dirty {
                     self.saved_config_text = stashed_saved_config;
+                    self.apply_config_live();
                 }
             }
             Err(error) => self.status = format!("Error: {error}"),
@@ -907,6 +933,9 @@ impl ServerBoxApp {
                 self.pending_action = None;
                 if matches!(label, "start" | "restart" | "create" | "recreate") {
                     self.refresh_campaigns();
+                }
+                if matches!(label, "start" | "restart") {
+                    self.addons_restart_notice = false;
                 }
             }
             if let Some(body) = message.strip_prefix("[tickrate-progress] ") {
@@ -1022,6 +1051,21 @@ impl ServerBoxApp {
         }
         while let Ok(snapshot) = self.srx.try_recv() {
             self.snapshot = snapshot;
+            if self.snapshot.created
+                && self.pending_action.is_none()
+                && !self.port_recreate_attempted
+                && matches!(
+                    self.snapshot.published_port,
+                    Some(published) if published != self.profile.port
+                )
+            {
+                self.port_recreate_attempted = true;
+                self.status = format!(
+                    "Server is still published on the old port; recreating on port {}...",
+                    self.profile.port
+                );
+                self.recreate_docker_container();
+            }
             if let Some(cpu) = self.snapshot.resources.cpu_percent {
                 let now = Instant::now();
                 self.cpu_history.push_back((now, cpu));
@@ -1302,7 +1346,7 @@ impl ServerBoxApp {
         let profile_id = self.profile.id.clone();
         self.install_100tick_active = true;
         self.install_100tick_done = 0;
-        self.install_100tick_total = 6;
+        self.install_100tick_total = 7;
         self.install_100tick_status = "Starting...".to_string();
         self.status = "Installing 100 tick components...".to_string();
         self.runtime.spawn(async move {
@@ -1319,7 +1363,7 @@ impl ServerBoxApp {
             {
                 Ok(r) => format!(
                     "100 tick components installed: {}, {}, {}, {}. Restart the server to load them.",
-                    r.metamod, r.sourcemod, r.tickrate_enabler, r.tickrate_fixes
+                    r.metamod, r.sourcemod, r.l4dtoolz, r.tickrate_fixes
                 ),
                 Err(error) => format!("Error: {error}"),
             };
@@ -1466,10 +1510,38 @@ impl ServerBoxApp {
                 self.saved_config_text = self.config_text.clone();
                 self.dirty.remove("config");
                 self.sync_profile_from_cfg();
+                self.apply_config_live();
                 self.status = format!("Saved {}", path.display());
             }
             Err(error) => self.status = format!("Error: {error}"),
         }
+    }
+
+    /// Push the edited cfg into the Docker cfg volume and re-exec it on the
+    /// live server so a Config Save takes effect without a manual restart.
+    fn apply_config_live(&mut self) {
+        if self.snapshot.state != "running"
+            || self.pending_action.is_some()
+            || self.profile.rcon_password.is_empty()
+        {
+            return;
+        }
+        let Ok(docker) = DockerClient::connect() else {
+            return;
+        };
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        self.dispatch("config", async move {
+            docker.sync_addons_for_profile(&profile, &paths).await?;
+            rcon::command(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                "exec server.cfg",
+            )
+            .await?;
+            Ok("Config saved and applied live".to_string())
+        });
     }
 
     fn detect_game(&mut self) {
@@ -2048,7 +2120,9 @@ impl ServerBoxApp {
                 ui.label(format!("Port: {}", self.profile.port));
                 if ui
                     .button("Change port")
-                    .on_hover_text("Change the published game port")
+                    .on_hover_text(
+                        "Change the published game port. 27015 is reserved for the L4D2 client.",
+                    )
                     .clicked()
                 {
                     self.port_popup = true;
@@ -2067,18 +2141,6 @@ impl ServerBoxApp {
                     ui.ctx().copy_text(endpoint);
                     self.copy_toast = Some(Instant::now());
                 }
-                let localhost = copy_endpoint("127.0.0.1", self.profile.port);
-                if ui
-                    .button("Copy localhost")
-                    .on_hover_text("Copy 127.0.0.1:port for connecting from this same PC")
-                    .clicked()
-                {
-                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                        let _ = clipboard.set_text(localhost.clone());
-                    }
-                    ui.ctx().copy_text(localhost);
-                    self.copy_toast = Some(Instant::now());
-                }
                 if self
                     .copy_toast
                     .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
@@ -2087,9 +2149,10 @@ impl ServerBoxApp {
                 }
             });
             ui.label(
-                egui::RichText::new(
-                    "Same PC: use 127.0.0.1. LAN/VPN: use LAN IP and allow 27015 TCP/UDP in Windows Firewall.",
-                )
+                egui::RichText::new(format!(
+                    "Use the LAN address above from this PC and from LAN players. The L4D2 client always binds UDP 27015, so ServerBox publishes the server on port {port} instead. Do not use 127.0.0.1.",
+                    port = self.profile.port
+                ))
                 .small()
                 .color(egui::Color32::from_rgb(255, 190, 120)),
             );
@@ -2265,7 +2328,7 @@ impl ServerBoxApp {
                     }
                     help(
                         ui,
-                        "Disk space for the Docker writable layer. 30 GB is the default; game files are re-downloaded at startup.",
+                        "Disk space for the Docker writable layer. 30 GB is the default; the game files live in the image and do not use this space.",
                     );
                 });
                 let apply = ui.add_enabled(
@@ -2306,9 +2369,10 @@ impl ServerBoxApp {
                 ui.separator();
                 ui.heading("Internet access");
                 ui.label(
-                    egui::RichText::new(
-                        "Friends connect to your public IP:27015. Forward UDP and TCP 27015 on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Changes are applied automatically.",
-                    )
+                    egui::RichText::new(format!(
+                        "Friends connect to your public IP:{port}. Forward UDP and TCP {port} on your router and allow it in Windows Firewall. Link the server to your Steam group with the ID below. Changes are applied automatically.",
+                        port = self.profile.port
+                    ))
                     .small(),
                 );
                 ui.add_space(6.0);
@@ -2772,7 +2836,7 @@ impl ServerBoxApp {
         }
         ui.label(
             egui::RichText::new(
-                "100 tick preset is CR master-aligned (Competitive Rework). Setup applies config, adds -tickrate 100, installs missing components, then recreates and starts the container automatically. Recreate re-downloads game files inside the container.",
+                "100 tick preset is CR master-aligned (Competitive Rework). Setup applies the config, adds -tickrate 100, installs current MetaMod/SourceMod/L4DToolZ/CR fixes, then recreates and starts the container automatically. Recreate reuses the image's game files.",
             )
             .small(),
         );
@@ -3332,6 +3396,10 @@ fn external_link(app: &mut ServerBoxApp, ui: &mut egui::Ui, label: &str, url: &s
 }
 
 fn local_ip() -> String {
+    if let Some(ip) = serverbox_core::net::best_lan_ipv4() {
+        return ip.to_string();
+    }
+    // Fallback for unusual machines without a detectable physical adapter.
     if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
         && socket.connect("8.8.8.8:80").is_ok()
         && let Ok(address) = socket.local_addr()
@@ -3799,16 +3867,16 @@ impl eframe::App for ServerBoxApp {
                     ui.text_edit_singleline(&mut self.port_edit);
                 });
                 if ui.button("Save").clicked() {
-                    if let Ok(port) = self.port_edit.trim().parse::<u16>() {
-                        if port == 0 {
-                            self.status = "Port must be between 1 and 65535".to_string();
-                        } else {
-                            self.profile.port = port;
-                            self.port_popup = false;
-                            self.save_profile();
-                        }
-                    } else {
-                        self.status = "Port must be a number (1-65535)".to_string();
+                    match self.port_edit.trim().parse::<u16>() {
+                        Ok(port) => match serverbox_core::config::validate_game_port(port) {
+                            Ok(()) => {
+                                self.profile.port = port;
+                                self.port_popup = false;
+                                self.save_profile();
+                            }
+                            Err(error) => self.status = format!("Error: {error}"),
+                        },
+                        Err(_) => self.status = "Port must be a number (1-65535)".to_string(),
                     }
                 }
             });

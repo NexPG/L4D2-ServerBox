@@ -13,6 +13,61 @@ pub const DEFAULT_IMAGE: &str = "left4devops/l4d2:latest";
 pub const LABEL_MANAGED: &str = "serverbox.managed";
 pub const LABEL_PROFILE: &str = "serverbox.profile";
 
+/// Left 4 Dead 2 clients bind UDP 27015 for their own listen socket even when
+/// they only want to join a server. Publishing the dedicated server on 27015
+/// on the same PC therefore lets the client steal the server's IPv4 traffic.
+/// The utility never uses this port for the dedicated server; new profiles use
+/// 27016 and old profiles are migrated automatically.
+pub const L4D2_CLIENT_PORT: u16 = 27015;
+pub const SAME_PC_SAFE_PORT: u16 = 27016;
+
+/// Ports that must never be used by the game server on a machine that can run
+/// the L4D2 client.
+pub fn is_reserved_game_port(port: u16) -> bool {
+    port == 0 || port == L4D2_CLIENT_PORT || port == crate::rcon::NETCON_PORT
+}
+
+/// Return the first safe game port at or after `start`.
+pub fn next_safe_game_port(start: u16) -> u16 {
+    let mut port = start.max(SAME_PC_SAFE_PORT);
+    while port < u16::MAX && is_reserved_game_port(port) {
+        port += 1;
+    }
+    port
+}
+
+/// Validate a game port before it is published or written to the profile.
+pub fn validate_game_port(port: u16) -> Result<()> {
+    if port == 0 {
+        return Err(Error::InvalidInput(
+            "port must be between 1 and 65535".into(),
+        ));
+    }
+    if port == L4D2_CLIENT_PORT {
+        return Err(Error::InvalidInput(format!(
+            "port {L4D2_CLIENT_PORT} is used by the L4D2 client on this PC; use {SAME_PC_SAFE_PORT} or another free port"
+        )));
+    }
+    if port == crate::rcon::NETCON_PORT {
+        return Err(Error::InvalidInput(format!(
+            "port {} is reserved for the local netcon console",
+            crate::rcon::NETCON_PORT
+        )));
+    }
+    Ok(())
+}
+
+/// The old default was the client's port. Migrate it once so an upgrade does
+/// not leave existing users with a server the L4D2 client can intercept.
+fn normalize_profile_port(profile: &mut ServerProfile) -> bool {
+    if is_reserved_game_port(profile.port) {
+        profile.port = next_safe_game_port(profile.port.saturating_add(1));
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -63,7 +118,7 @@ impl Default for ServerProfile {
             id: "default".to_string(),
             container_name: "l4d2-serverbox".to_string(),
             hostname: "L4D2 ServerBox".to_string(),
-            port: 27015,
+            port: SAME_PC_SAFE_PORT,
             map: "c1m1_hotel".to_string(),
             game_mode: "coop".to_string(),
             difficulty: "normal".to_string(),
@@ -113,6 +168,7 @@ impl AppPaths {
             self.profiles_dir(),
             self.servers_dir(),
             self.logs_dir(),
+            self.runtime_dir(),
         ] {
             fs::create_dir_all(dir)?;
         }
@@ -130,6 +186,9 @@ impl AppPaths {
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir().join("logs")
+    }
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.data_dir().join("runtime")
     }
     pub fn config_file(&self) -> PathBuf {
         self.data_dir().join("app.toml")
@@ -220,7 +279,12 @@ impl AppPaths {
             });
         }
         let text = fs::read_to_string(path)?;
-        toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))
+        let mut profile: ServerProfile =
+            toml::from_str(&text).map_err(|e| Error::Config(e.to_string()))?;
+        if normalize_profile_port(&mut profile) {
+            self.save_profile(&profile)?;
+        }
+        Ok(profile)
     }
 
     pub fn save_profile(&self, profile: &ServerProfile) -> Result<()> {
@@ -245,19 +309,26 @@ impl AppPaths {
     /// Create a new profile with a unique id and a free game port.
     pub fn create_profile(&self) -> Result<ServerProfile> {
         let existing = self.profiles()?;
+        let max_saved_port = existing
+            .iter()
+            .filter(|profile| {
+                self.profiles_dir()
+                    .join(format!("{}.toml", profile.id))
+                    .exists()
+            })
+            .map(|profile| profile.port)
+            .max();
         let mut index = existing.len() + 1;
         let mut id = format!("server{index}");
         while self.profiles_dir().join(format!("{id}.toml")).exists() {
             index += 1;
             id = format!("server{index}");
         }
-        let port = existing
-            .iter()
-            .map(|profile| profile.port)
-            .max()
-            .unwrap_or(27014)
-            .saturating_add(1)
-            .max(27015);
+        let port = next_safe_game_port(
+            max_saved_port
+                .map(|port| port.saturating_add(1))
+                .unwrap_or(L4D2_CLIENT_PORT),
+        );
         let profile = ServerProfile {
             id: id.clone(),
             container_name: format!("l4d2-serverbox-{id}"),
@@ -279,7 +350,14 @@ impl AppPaths {
             }
             let text = fs::read_to_string(&path)?;
             match toml::from_str::<ServerProfile>(&text) {
-                Ok(profile) => result.push(profile),
+                Ok(mut profile) => {
+                    if normalize_profile_port(&mut profile)
+                        && let Err(err) = self.save_profile(&profile)
+                    {
+                        tracing::warn!("could not migrate profile {:?}: {}", path, err);
+                    }
+                    result.push(profile);
+                }
                 Err(err) => tracing::warn!("skipping invalid profile {:?}: {}", path, err),
             }
         }
@@ -316,11 +394,13 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          mp_gamemode \"{}\"\n\
          z_difficulty \"{}\"\n\
          sv_maxplayers {}\n\
+         sm_cvar sv_maxplayers {}\n\
          sv_timeout 65\n\
          // Tickrate is a launch option (-tickrate N), not a server.cfg convar.\n",
         motd_cvar(profile.motd_enabled),
         profile.game_mode,
         profile.difficulty,
+        profile.max_players,
         profile.max_players
     );
     if let Ok(group) = profile.steam_group.trim().parse::<u64>()
@@ -397,6 +477,11 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
     text = set_cfg_value(
         &text,
         "sv_maxplayers",
+        Some(&profile.max_players.to_string()),
+    );
+    text = set_cfg_value(
+        &text,
+        "sm_cvar sv_maxplayers",
         Some(&profile.max_players.to_string()),
     );
     text = set_cfg_value(&text, "mp_gamemode", Some(&mode));
@@ -515,8 +600,9 @@ pub fn ensure_default_motd(paths: &AppPaths, profile: &ServerProfile) -> Result<
 }
 
 /// Cvars used by the 100-tick preset. `sm_cvar` variants are written for
-/// setups that later install SourceMod; plain variants work where exposed.
+/// hidden/cheat-protected cvars; plain variants work where exposed.
 const TICK_PRESET_CVARS: &[&str] = &[
+    "sv_tickrate",
     "sv_minupdaterate",
     "sv_maxupdaterate",
     "sv_mincmdrate",
@@ -540,8 +626,8 @@ const TICK_PRESET_CVARS: &[&str] = &[
 ];
 
 /// Apply a known-good tickrate preset to the profile and server.cfg.
-/// 100 tick also needs a tickrate enabler (TickrateEnabler MM:S extension)
-/// and SourceMod for hidden cvars; the preset writes both plain and
+/// 100 tick needs L4DToolZ (unlocks the engine tickrate/rates) and SourceMod
+/// for hidden/cheat-protected cvars; the preset writes both plain and
 /// `sm_cvar` lines so it works as soon as those are installed.
 pub fn set_tickrate_arg(extra_args: &str, tick: u8) -> String {
     let mut parts: Vec<String> = extra_args.split_whitespace().map(str::to_string).collect();
@@ -592,6 +678,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
     });
     if tick == 100 {
         let values = [
+            ("sv_tickrate", "100"),
             ("sv_minupdaterate", "100"),
             ("sv_maxupdaterate", "100"),
             ("sv_mincmdrate", "100"),
@@ -601,7 +688,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitpacket_maxrate", "100000"),
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
-            ("fps_max", "0"),
+            ("fps_max", "150"),
             ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "5"),
@@ -613,11 +700,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("sv_forcepreload", "1"),
         ];
         lines.push(
-            "// 100 tick preset (CR master-aligned; see .dev-diary/2026-12-05-100tick-deep-research.md)"
-                .to_string(),
-        );
-        lines.push(
-            "// Needs TickrateEnabler MM:S extension; some cvars need SourceMod (sm_cvar)"
+            "// 100 tick preset (L4DToolZ 2.5.1 + CR master fixes; hidden/cheat cvars need SourceMod sm_cvar)"
                 .to_string(),
         );
         for (key, value) in values {
@@ -741,12 +824,16 @@ pub fn read_text(path: &Path) -> Result<String> {
     String::from_utf8(bytes.to_vec()).map_err(|e| Error::Config(format!("{path:?}: {e}")))
 }
 
-/// Write a config file with LF endings and without a BOM.
+/// Write a config file with LF endings and without a BOM. A leading blank line
+/// makes the Source engine's `exec` abort the file, so leading newlines are
+/// stripped.
 pub fn write_text(path: &Path, text: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, text.replace("\r\n", "\n"))?;
+    let text = text.replace("\r\n", "\n");
+    let text = text.trim_start_matches('\n');
+    fs::write(path, text)?;
     Ok(())
 }
 
@@ -789,6 +876,18 @@ mod tests {
         assert_eq!(read_text(&path).unwrap(), "a\r\nb");
         write_text(&path, "a\r\nb").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"a\nb");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_text_trims_leading_blank_lines() {
+        let dir = temp_dir("leading_blank");
+        let path = dir.join("server.cfg");
+        write_text(&path, "\n\nsv_lan 0\nexec generalfixes.cfg\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "sv_lan 0\nexec generalfixes.cfg\n"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -928,6 +1027,95 @@ mod tests {
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(text.contains("rcon_password \"new-password\""));
         assert!(!text.contains("rcon_password \"\""));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tick_preset_uses_l4dtoolz_and_bounded_fps() {
+        let dir = temp_dir("tick_l4d");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("sv_tickrate 100"));
+        assert!(text.contains("sm_cvar sv_tickrate 100"));
+        assert!(text.contains("fps_max 150"));
+        assert!(text.contains("sm_cvar sv_maxplayers 8"));
+        assert!(!text.contains("TickrateEnabler"));
+
+        apply_tick_preset(&paths, &mut profile, 30).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(!text.contains("sv_tickrate"));
+        assert!(!text.contains("fps_max 150"));
+        assert!(!text.contains("sm_cvar sv_maxupdaterate"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_cfg_keeps_sm_maxplayers_in_sync() {
+        let dir = temp_dir("sm_maxplayers");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile {
+            max_players: 4,
+            ..ServerProfile::default()
+        };
+        ensure_default_cfg(&paths, &profile).unwrap();
+        sync_cfg_from_profile(&paths, &profile).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("sv_maxplayers 4"));
+        assert!(text.contains("sm_cvar sv_maxplayers 4"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_profile_avoids_client_and_netcon_ports() {
+        let profile = ServerProfile::default();
+        assert_eq!(profile.port, SAME_PC_SAFE_PORT);
+        assert!(!is_reserved_game_port(profile.port));
+        assert!(validate_game_port(L4D2_CLIENT_PORT).is_err());
+        assert!(validate_game_port(crate::rcon::NETCON_PORT).is_err());
+        assert!(validate_game_port(SAME_PC_SAFE_PORT).is_ok());
+    }
+
+    #[test]
+    fn next_safe_port_skips_reserved_ports() {
+        assert_eq!(next_safe_game_port(27014), SAME_PC_SAFE_PORT);
+        assert_eq!(next_safe_game_port(L4D2_CLIENT_PORT), SAME_PC_SAFE_PORT);
+        assert_eq!(next_safe_game_port(SAME_PC_SAFE_PORT), SAME_PC_SAFE_PORT);
+        assert_eq!(
+            next_safe_game_port(crate::rcon::NETCON_PORT),
+            crate::rcon::NETCON_PORT + 1
+        );
+    }
+
+    #[test]
+    fn load_profile_migrates_client_port() {
+        let dir = temp_dir("port_migrate");
+        let paths = AppPaths { root: dir.clone() };
+        paths.ensure_dirs().unwrap();
+        let profile = ServerProfile {
+            port: L4D2_CLIENT_PORT,
+            ..ServerProfile::default()
+        };
+        paths.save_profile(&profile).unwrap();
+        let loaded = paths.load_profile(&profile.id).unwrap();
+        assert_eq!(loaded.port, SAME_PC_SAFE_PORT);
+        let text = fs::read_to_string(paths.profiles_dir().join("default.toml")).unwrap();
+        assert!(text.contains(&format!("port = {SAME_PC_SAFE_PORT}")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn create_profile_uses_safe_ports() {
+        let dir = temp_dir("create_profile");
+        let paths = AppPaths { root: dir.clone() };
+        paths.ensure_dirs().unwrap();
+        let first = paths.create_profile().unwrap();
+        assert_eq!(first.port, SAME_PC_SAFE_PORT);
+        let second = paths.create_profile().unwrap();
+        assert_ne!(second.port, SAME_PC_SAFE_PORT);
+        assert!(!is_reserved_game_port(second.port));
         fs::remove_dir_all(dir).unwrap();
     }
 }

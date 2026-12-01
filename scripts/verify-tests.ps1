@@ -1,0 +1,114 @@
+# Copyright (C) 2026 NexPG
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# Red/green proof for the guard tests. Every case mutates a real source line,
+# runs the targeted test, expects a non-zero exit (red), restores the source,
+# then expects the same test to pass (green). A test that stays green under its
+# mutation is reported as a failure.
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+
+$cases = @(
+    @{
+        File = 'crates/serverbox-core/src/net.rs'
+        Find = 'VIRTUAL_HINTS.iter().any(|hint| lower.contains(hint))'
+        Replace = 'false'
+        Test = 'net::tests::returns_none_for_vpn_only'
+        Why = 'VPN-only adapters must never be selected as the LAN address'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'let text = text.trim_start_matches(''\n'');'
+        Replace = 'let text = text;'
+        Test = 'config::tests::write_text_trims_leading_blank_lines'
+        Why = 'a leading blank line makes Source exec abort the config'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'while port < u16::MAX && is_reserved_game_port(port)'
+        Replace = 'while false && port < u16::MAX && is_reserved_game_port(port)'
+        Test = 'config::tests::next_safe_port_skips_reserved_ports'
+        Why = '27015/27017 must be skipped when allocating game ports'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = '("fps_max", "150")'
+        Replace = '("fps_max", "0")'
+        Test = 'config::tests::tick_preset_uses_l4dtoolz_and_bounded_fps'
+        Why = 'the 100 tick preset must use bounded FPS and L4DToolZ markers'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'let host_port = port.to_string();'
+        Replace = 'let host_port = "27015".to_string();'
+        Test = 'docker::tests::game_ports_follow_profile_port_not_client_default'
+        Why = 'the published game port must follow the profile, not 27015'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'COPY libstdc++.so.6 /home/louis/l4d2/bin/libstdc++.so.6'
+        Replace = 'COPY not-libstdc++ /home/louis/l4d2/bin/not-libstdc++'
+        Test = 'docker::tests::runtime_dockerfile_fixes_symlinks_and_runtime_libs'
+        Why = 'the runtime image must bake the current 32-bit libstdc++'
+    },
+    @{
+        File = 'crates/serverbox-core/src/tickrate.rs'
+        Find = 'has_mm && has_sm && has_tick && has_fixes'
+        Replace = 'true'
+        Test = 'tickrate::tests::detects_100tick_installation_from_required_components'
+        Why = 'file-based installation detection must be able to report missing fixes'
+    },
+    @{
+        File = 'crates/serverbox-core/src/rcon.rs'
+        Find = 'String::from_utf8_lossy(&output).to_string()'
+        Replace = 'String::from_utf8(output).unwrap_or_default()'
+        Test = 'rcon::tests::rcon_decodes_non_utf8_console_output_lossily'
+        Why = 'RCON console output is not guaranteed to be valid UTF-8'
+    }
+)
+
+function Invoke-CargoTest([string]$name) {
+    Push-Location $root
+    try {
+        & cmd /c "cargo test -p serverbox-core $name -- --exact >nul 2>&1"
+        return $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+}
+
+$failed = 0
+foreach ($case in $cases) {
+    $path = Join-Path $root $case.File
+    $original = [IO.File]::ReadAllText($path)
+    try {
+        $mutated = $original.Replace($case.Find, $case.Replace)
+        if ($mutated -eq $original) {
+            throw "mutation text not found in $($case.File): $($case.Find)"
+        }
+        [IO.File]::WriteAllText($path, $mutated)
+        $red = Invoke-CargoTest $case.Test
+        if ($red -eq 0) {
+            Write-Host "FAIL red: $($case.Test) stayed green ($($case.Why))" -ForegroundColor Red
+            $failed++
+            continue
+        }
+        Write-Host "ok red:   $($case.Test) failed under mutation ($($case.Why))" -ForegroundColor Green
+    } finally {
+        [IO.File]::WriteAllText($path, $original)
+    }
+    $green = Invoke-CargoTest $case.Test
+    if ($green -ne 0) {
+        Write-Host "FAIL green: $($case.Test) did not pass after restore" -ForegroundColor Red
+        $failed++
+    } else {
+        Write-Host "ok green: $($case.Test) passes after restore" -ForegroundColor Green
+    }
+}
+
+if ($failed -gt 0) {
+    Write-Host "$failed red/green proof(s) failed" -ForegroundColor Red
+    exit 1
+}
+Write-Host "All $($cases.Count) red/green proofs passed" -ForegroundColor Green

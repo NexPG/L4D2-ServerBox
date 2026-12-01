@@ -21,6 +21,9 @@ target/
 data/
 runtime/
 artifacts/
+# Bundled 32-bit runtime libraries are build inputs, not generated data.
+!assets/runtime/
+!assets/runtime/**
 *.local.toml
 *.local.json
 .env

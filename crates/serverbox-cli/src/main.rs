@@ -261,6 +261,7 @@ async fn main() -> Result<()> {
                 &profile.hostname,
                 &profile.steam_group,
                 profile.motd_enabled,
+                profile.max_players,
             )
             .await
             {
@@ -269,7 +270,9 @@ async fn main() -> Result<()> {
             println!("server ready");
         }
         Commands::Start => {
-            docker_client()?.start(&profile.container_name).await?;
+            let docker = docker_client()?;
+            docker.sync_addons_for_profile(&profile, &paths).await?;
+            docker.start(&profile.container_name).await?;
             if let Err(error) = rcon::initialize_after_start(
                 "127.0.0.1",
                 profile.port,
@@ -278,6 +281,7 @@ async fn main() -> Result<()> {
                 &profile.hostname,
                 &profile.steam_group,
                 profile.motd_enabled,
+                profile.max_players,
             )
             .await
             {
@@ -290,7 +294,9 @@ async fn main() -> Result<()> {
             println!("stopped {}", profile.container_name);
         }
         Commands::Restart => {
-            docker_client()?.restart(&profile.container_name).await?;
+            let docker = docker_client()?;
+            docker.sync_addons_for_profile(&profile, &paths).await?;
+            docker.restart(&profile.container_name).await?;
             if let Err(error) = rcon::initialize_after_start(
                 "127.0.0.1",
                 profile.port,
@@ -299,6 +305,7 @@ async fn main() -> Result<()> {
                 &profile.hostname,
                 &profile.steam_group,
                 profile.motd_enabled,
+                profile.max_players,
             )
             .await
             {
@@ -347,6 +354,9 @@ async fn main() -> Result<()> {
             )?;
             println!("{report}");
             if restart {
+                docker
+                    .sync_full_addons_for_profile(&profile, &paths)
+                    .await?;
                 docker.restart(&profile.container_name).await?;
                 println!("server restarted");
             }
@@ -517,7 +527,7 @@ async fn main() -> Result<()> {
             .await?;
             println!(
                 "installed: {}, {}, {}, {}",
-                report.metamod, report.sourcemod, report.tickrate_enabler, report.tickrate_fixes
+                report.metamod, report.sourcemod, report.l4dtoolz, report.tickrate_fixes
             );
             println!("Restart the server to load the new components.");
         }
@@ -541,11 +551,7 @@ async fn main() -> Result<()> {
             println!("deleted profile {id}");
         }
         Commands::ServerSetPort { port } => {
-            if port == 0 {
-                return Err(Error::InvalidInput(
-                    "port must be between 1 and 65535".into(),
-                ));
-            }
+            config::validate_game_port(port)?;
             profile.port = port;
             paths.save_profile(&profile)?;
             println!("{} port = {port}", profile.id);
