@@ -391,7 +391,7 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sv_region 255\n\
          sv_lan 0\n\
          sv_allow_lobby_connect_only 0\n\
-         sv_consistency 1\n\
+         sv_consistency 0\n\
          {}\n\
          motdfile \"motd.txt\"\n\
          hostfile \"motd.txt\"\n\
@@ -477,6 +477,9 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
     let difficulty = format!("\"{}\"", profile.difficulty.replace('"', "\\\""));
     text = set_cfg_value(&text, "hostname", Some(&hostname));
     text = set_cfg_value(&text, "rcon_password", Some(&password));
+    // Files from other servers (or older versions) often enforce consistency,
+    // which kicks players who use custom addons.
+    text = set_cfg_value(&text, "sv_consistency", Some("0"));
     text = set_cfg_value(
         &text,
         "sv_maxplayers",
@@ -525,7 +528,9 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
         ("sv_region", "255".to_string()),
         ("sv_lan", "0".to_string()),
         ("sv_allow_lobby_connect_only", "0".to_string()),
-        ("sv_consistency", "1".to_string()),
+        // Clients with custom addons must be able to join: consistency
+        // checking kicks them for mismatched files.
+        ("sv_consistency", "0".to_string()),
         (
             "motd_enabled",
             if profile.motd_enabled { "1" } else { "0" }.to_string(),
@@ -559,6 +564,21 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
                 .is_some_and(char::is_whitespace))
     });
     let mut changed = lines.len() != before;
+    // Force consistency off: with it on, clients using custom addons are
+    // kicked for mismatched files. Migrate existing 1 values as well.
+    let had_zero = lines.iter().any(|line| line.trim() == "sv_consistency 0");
+    lines.retain(|line| {
+        let trimmed = line.trim_start();
+        !(trimmed.starts_with("sv_consistency")
+            && trimmed["sv_consistency".len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace))
+    });
+    if !had_zero {
+        changed = true;
+    }
+    lines.push("sv_consistency 0".to_string());
     for (key, value) in entries {
         let present = lines.iter().any(|line| {
             let trimmed = line.trim_start();
@@ -944,6 +964,29 @@ mod tests {
             "a missing line keeps the profile value"
         );
         assert!(loaded.motd_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consistency_is_disabled_by_default_and_migrated() {
+        let dir = temp_dir("consistency");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile::default();
+        let cfg = default_server_cfg(&profile);
+        assert!(cfg.contains("sv_consistency 0"));
+        assert!(!cfg.contains("sv_consistency 1"));
+
+        ensure_default_cfg(&paths, &profile).unwrap();
+        let path = paths.cfg_dir(&profile.id).join("server.cfg");
+        let text = read_text(&path).unwrap();
+        write_text(&path, &text.replace("sv_consistency 0", "sv_consistency 1")).unwrap();
+        ensure_managed_cfg_lines(&paths, &profile).unwrap();
+        let text = read_text(&path).unwrap();
+        assert!(
+            text.contains("sv_consistency 0"),
+            "an existing consistency=1 line must be migrated"
+        );
+        assert!(!text.contains("sv_consistency 1"));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -163,6 +163,13 @@ $cases = @(
         Replace = 'text = set_cfg_value(&text, "sv_steamgroup", Some("1"));'
         Test = 'config::tests::sync_removes_a_steam_group_line_left_by_older_versions'
         Why = 'sv_steamgroup in server.cfg blocks startup while Steam is slow'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'lines.push("sv_consistency 0".to_string());'
+        Replace = 'lines.push("sv_consistency 1".to_string());'
+        Test = 'config::tests::consistency_is_disabled_by_default_and_migrated'
+        Why = 'consistency checking kicks players who use custom addons'
     }
 )
 
