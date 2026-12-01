@@ -65,6 +65,13 @@ $cases = @(
         Replace = 'String::from_utf8(output).unwrap_or_default()'
         Test = 'rcon::tests::rcon_decodes_non_utf8_console_output_lossily'
         Why = 'RCON console output is not guaranteed to be valid UTF-8'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'if is_client_only(&source_addons, &entry.path) {'
+        Replace = 'if false {'
+        Test = 'addons::tests::client_only_workshop_vpks_are_skipped_but_map_vpks_are_copied'
+        Why = 'client-only Workshop VPKs must not be copied to the dedicated server'
     }
 )
 

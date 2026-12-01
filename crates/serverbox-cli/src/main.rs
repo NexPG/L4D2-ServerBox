@@ -262,6 +262,7 @@ async fn main() -> Result<()> {
                 &profile.steam_group,
                 profile.motd_enabled,
                 profile.max_players,
+                profile.tickrate,
             )
             .await
             {
@@ -282,6 +283,7 @@ async fn main() -> Result<()> {
                 &profile.steam_group,
                 profile.motd_enabled,
                 profile.max_players,
+                profile.tickrate,
             )
             .await
             {
@@ -306,6 +308,7 @@ async fn main() -> Result<()> {
                 &profile.steam_group,
                 profile.motd_enabled,
                 profile.max_players,
+                profile.tickrate,
             )
             .await
             {
@@ -358,6 +361,21 @@ async fn main() -> Result<()> {
                     .sync_full_addons_for_profile(&profile, &paths)
                     .await?;
                 docker.restart(&profile.container_name).await?;
+                if let Err(error) = rcon::initialize_after_start(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &profile.map,
+                    &profile.hostname,
+                    &profile.steam_group,
+                    profile.motd_enabled,
+                    profile.max_players,
+                    profile.tickrate,
+                )
+                .await
+                {
+                    eprintln!("Warning: addon restart initialization failed: {error}");
+                }
                 println!("server restarted");
             }
         }
@@ -413,15 +431,22 @@ async fn main() -> Result<()> {
             println!("installed {name}");
         }
         Commands::AddonList => {
-            for entry in addons::server_addons(&paths.addons_dir(&profile.id))? {
+            let dir = paths.addons_dir(&profile.id);
+            for entry in addons::server_addons(&dir)? {
+                let client_only = addons::is_client_only(&dir, &entry.path);
                 println!(
-                    "{} {}",
+                    "{} {}{}",
                     if entry.enabled {
                         "enabled "
                     } else {
                         "disabled"
                     },
-                    entry.path
+                    entry.path,
+                    if client_only {
+                        " [client-only: not loaded on dedicated server]"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -526,8 +551,12 @@ async fn main() -> Result<()> {
             )
             .await?;
             println!(
-                "installed: {}, {}, {}, {}",
-                report.metamod, report.sourcemod, report.l4dtoolz, report.tickrate_fixes
+                "installed: {}, {}, {}, {}, {}",
+                report.metamod,
+                report.sourcemod,
+                report.l4dtoolz,
+                report.vomit_fix,
+                report.tickrate_fixes
             );
             println!("Restart the server to load the new components.");
         }

@@ -12,6 +12,7 @@ pub struct InstallReport {
     pub metamod: String,
     pub sourcemod: String,
     pub l4dtoolz: String,
+    pub vomit_fix: String,
     pub tickrate_fixes: String,
 }
 
@@ -173,7 +174,7 @@ pub async fn install_100tick_components(
     tokio::fs::create_dir_all(&tmp).await?;
 
     let result = async {
-        let total = 7usize;
+        let total = 8usize;
         let mut step = 0usize;
         let mut progress = |msg: String| {
             step += 1;
@@ -232,12 +233,44 @@ pub async fn install_100tick_components(
             addons_dir.join("l4dtoolz.vdf"),
         )?;
 
+        // L4D2 srcds is 32-bit; the x64 MM:S VDF only produces a "wrong ELF
+        // class" error. The CR package also ships a stripper VDF while the
+        // installer intentionally does not copy the stripper binary.
+        let _ = std::fs::remove_file(addons_dir.join("metamod_x64.vdf"));
+        let _ = std::fs::remove_file(addons_dir.join("metamod").join("stripper.vdf"));
+        let metaplugins = addons_dir.join("metamod").join("metaplugins.ini");
+        if let Ok(text) = std::fs::read_to_string(&metaplugins) {
+            let filtered: String = text
+                .lines()
+                .filter(|line| !line.to_ascii_lowercase().contains("stripper"))
+                .map(|line| format!("{line}\n"))
+                .collect();
+            let _ = std::fs::write(&metaplugins, filtered);
+        }
+
+        progress("Installing Boomer vomit fix...".to_string());
+        let plugins = addons_dir.join("sourcemod").join("plugins");
+        let gamedata = addons_dir.join("sourcemod").join("gamedata");
+        std::fs::create_dir_all(&plugins)?;
+        std::fs::create_dir_all(&gamedata)?;
+        download_to(
+            "https://raw.githubusercontent.com/lakwsh/l4d2_vomit_fix/master/l4d2_vomit_fix.smx",
+            &plugins.join("l4d2_vomit_fix.smx"),
+        )
+        .await?;
+        download_to(
+            "https://raw.githubusercontent.com/lakwsh/l4d2_vomit_fix/master/l4d2_vomit_fix.txt",
+            &gamedata.join("l4d2_vomit_fix.txt"),
+        )
+        .await?;
+
         progress("100 tick components installed.".to_string());
 
         Ok(InstallReport {
             metamod: mms_file,
             sourcemod: sm_file,
             l4dtoolz: "L4DToolZ 2.5.1".to_string(),
+            vomit_fix: "l4d2_vomit_fix".to_string(),
             tickrate_fixes: "CR generalfixes.cfg".to_string(),
         })
     }
@@ -260,7 +293,17 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
             .join("plugins")
             .join("TickrateFixes.smx")
             .exists();
-    has_mm && has_sm && has_tick && has_fixes
+    let has_vomit = addons
+        .join("sourcemod")
+        .join("plugins")
+        .join("l4d2_vomit_fix.smx")
+        .exists()
+        && addons
+            .join("sourcemod")
+            .join("gamedata")
+            .join("l4d2_vomit_fix.txt")
+            .exists();
+    has_mm && has_sm && has_tick && has_fixes && has_vomit
 }
 
 #[cfg(test)]
@@ -286,14 +329,22 @@ mod tests {
         let addons = paths.addons_dir(id);
         let cfg = paths.cfg_dir(id);
         fs::create_dir_all(addons.join("sourcemod/bin")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/plugins")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/gamedata")).unwrap();
         fs::write(addons.join("metamod.vdf"), "").unwrap();
         fs::write(addons.join("l4dtoolz.vdf"), "").unwrap();
         fs::write(addons.join("l4dtoolz.so"), "").unwrap();
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
+        fs::write(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx"), "").unwrap();
+        fs::write(addons.join("sourcemod/gamedata/l4d2_vomit_fix.txt"), "").unwrap();
         assert!(is_100tick_installed(&paths, id));
 
         fs::remove_file(cfg.join("generalfixes.cfg")).unwrap();
+        assert!(!is_100tick_installed(&paths, id));
+
+        fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
+        fs::remove_file(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx")).unwrap();
         assert!(!is_100tick_installed(&paths, id));
         let _ = fs::remove_dir_all(paths.root);
     }

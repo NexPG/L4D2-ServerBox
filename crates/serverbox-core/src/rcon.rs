@@ -218,6 +218,7 @@ pub async fn initialize_after_start(
     steam_group: &str,
     motd_enabled: bool,
     max_players: u8,
+    tickrate: u8,
 ) -> Result<()> {
     if password.is_empty() {
         return Ok(());
@@ -226,14 +227,23 @@ pub async fn initialize_after_start(
     for _ in 0..120 {
         if bootstrap_netcon(password).await.is_ok() {
             let mut map_error: Option<String> = None;
-            let map_ready = command(address, port, password, "status")
-                .await
-                .map(|status| {
-                    status
-                        .to_ascii_lowercase()
-                        .contains(&map.to_ascii_lowercase())
-                })
-                .unwrap_or(false);
+            let sm_active = if tickrate == 100 {
+                command(address, port, password, "sm version")
+                    .await
+                    .map(|response| response.contains("SourceMod"))
+                    .unwrap_or(false)
+            } else {
+                true
+            };
+            let map_ready = sm_active
+                && command(address, port, password, "status")
+                    .await
+                    .map(|status| {
+                        status
+                            .to_ascii_lowercase()
+                            .contains(&map.to_ascii_lowercase())
+                    })
+                    .unwrap_or(false);
             if !map_ready {
                 let map_result = command(address, port, password, &format!("map {map}")).await;
                 match map_result {

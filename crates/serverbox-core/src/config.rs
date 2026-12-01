@@ -21,6 +21,10 @@ pub const LABEL_PROFILE: &str = "serverbox.profile";
 pub const L4D2_CLIENT_PORT: u16 = 27015;
 pub const SAME_PC_SAFE_PORT: u16 = 27016;
 
+/// Visible UI hint for the port editor. Keep it explicit: 27015 belongs to the
+/// game client on the same PC.
+pub const PORT_HINT: &str = "Use a port other than 27015: the L4D2 client reserves 27015 on this PC, so the server must use another port. 27016 is recommended.";
+
 /// Ports that must never be used by the game server on a machine that can run
 /// the L4D2 client.
 pub fn is_reserved_game_port(port: u16) -> bool {
@@ -1076,6 +1080,13 @@ mod tests {
         assert!(validate_game_port(L4D2_CLIENT_PORT).is_err());
         assert!(validate_game_port(crate::rcon::NETCON_PORT).is_err());
         assert!(validate_game_port(SAME_PC_SAFE_PORT).is_ok());
+    }
+
+    #[test]
+    fn port_hint_mentions_client_and_safe_port() {
+        assert!(PORT_HINT.contains("27015"));
+        assert!(PORT_HINT.contains("27016"));
+        assert!(PORT_HINT.to_ascii_lowercase().contains("client"));
     }
 
     #[test]

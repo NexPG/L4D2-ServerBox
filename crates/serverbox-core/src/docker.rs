@@ -344,8 +344,9 @@ impl DockerClient {
                 image,
                 "-c",
                 "mkdir -p /dst && \
-                 rm -f /dst/metamod/stripper.vdf && \
-                 cp -a /src/metamod /src/sourcemod /src/l4dtoolz.so /src/l4dtoolz.vdf /src/metamod.vdf /src/metamod_x64.vdf /dst/ 2>/dev/null || true; \
+                 rm -f /dst/metamod/stripper.vdf /dst/metamod_x64.vdf && \
+                 cp -a /src/metamod /src/sourcemod /src/l4dtoolz.so /src/l4dtoolz.vdf /src/metamod.vdf /dst/ 2>/dev/null || true; \
+                 sed -i '/stripper/d' /dst/metamod/metaplugins.ini 2>/dev/null || true; \
                  chown -R louis:louis /dst",
             ])
             .output()

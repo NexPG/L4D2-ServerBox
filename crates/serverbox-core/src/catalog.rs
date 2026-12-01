@@ -348,21 +348,28 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
     let Ok(mut file) = fs::File::open(path) else {
         return Vec::new();
     };
-    let mut header = [0u8; 12];
-    if file.read_exact(&mut header).is_err() {
+    let mut header = [0u8; 28];
+    let Ok(read) = file.read(&mut header) else {
+        return Vec::new();
+    };
+    if read < 12 {
         return Vec::new();
     }
     let signature = u32::from_le_bytes(header[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
     let directory_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-    if signature != 0x55aa1234 || version != 1 || directory_size < 12 {
+    // VPK v1 has a 12-byte header; v2 has a 28-byte header. L4D2 workshop
+    // VPKs are commonly v2, so both must be parsed.
+    if signature != 0x55aa1234 || !(version == 1 || version == 2) || directory_size < 12 {
         return Vec::new();
     }
+    let directory_offset = if version == 1 { 12 } else { 28 };
     // The directory is a sequence of null-separated strings followed by binary
     // metadata. Empty ext/path entries are omitted entirely, so parse the
     // strings in order and remember the last `bsp` / `maps` pair.
     let mut data = vec![0u8; directory_size];
-    if file.seek(SeekFrom::Start(12)).is_err() || file.read_exact(&mut data).is_err() {
+    if file.seek(SeekFrom::Start(directory_offset)).is_err() || file.read_exact(&mut data).is_err()
+    {
         return Vec::new();
     }
     let strings: Vec<&str> = data
@@ -394,6 +401,12 @@ fn maps_in_vpk(path: &Path) -> Vec<String> {
         }
     }
     maps
+}
+
+/// True when a VPK provides at least one map. Client-only mods (skins, HUD,
+/// survivor models) have no maps and can crash a headless server.
+pub fn vpk_server_compatible(path: &Path) -> bool {
+    !maps_in_vpk(path).is_empty()
 }
 
 /// Map name -> preview image copied next to the addon VPK on the server.
@@ -539,6 +552,43 @@ mod tests {
         std::fs::write(&vpk, &bytes).unwrap();
         let found = maps_in_vpk(&vpk);
         assert_eq!(found, vec!["custom_01".to_string()]);
+        assert!(vpk_server_compatible(&vpk));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpk_v2_maps_are_parsed_and_client_only_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_v2_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map_vpk = dir.join("campaign.vpk");
+        let directory = b"bsp\0maps\0v2_campaign\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // file data size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // archive md5 size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // other md5 size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // signature size
+        bytes.extend_from_slice(directory);
+        std::fs::write(&map_vpk, &bytes).unwrap();
+        assert_eq!(maps_in_vpk(&map_vpk), vec!["v2_campaign".to_string()]);
+        assert!(vpk_server_compatible(&map_vpk));
+
+        let client_vpk = dir.join("client_mod.vpk");
+        let directory = b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(directory);
+        std::fs::write(&client_vpk, &bytes).unwrap();
+        assert!(maps_in_vpk(&client_vpk).is_empty());
+        assert!(!vpk_server_compatible(&client_vpk));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

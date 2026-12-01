@@ -47,6 +47,7 @@ struct Snapshot {
     query: QueryStatus,
     install: Option<(u64, u64)>,
     published_port: Option<u16>,
+    crash: bool,
 }
 
 struct ServerBoxApp {
@@ -100,6 +101,8 @@ struct ServerBoxApp {
     local_game_path: String,
     local_addons: Vec<AddonEntry>,
     server_addons: Vec<AddonEntry>,
+    local_client_only: HashSet<String>,
+    server_client_only: HashSet<String>,
     addon_titles: HashMap<String, String>,
     selected_game: HashSet<String>,
     selected_server: HashSet<String>,
@@ -261,6 +264,8 @@ impl ServerBoxApp {
             pull_last_bytes: None,
             local_addons: Vec::new(),
             server_addons: Vec::new(),
+            local_client_only: HashSet::new(),
+            server_client_only: HashSet::new(),
             addon_titles: HashMap::new(),
             selected_game: HashSet::new(),
             selected_server: HashSet::new(),
@@ -398,15 +403,17 @@ impl ServerBoxApp {
                     Ok(address) => status::query(address).await,
                     Err(_) => QueryStatus::default(),
                 };
-                let install = if created {
-                    docker
-                        .logs(&name, 40)
-                        .await
-                        .ok()
-                        .and_then(|logs| docker::steamcmd_progress(&logs))
+                let logs = if created {
+                    docker.logs(&name, 80).await.ok()
                 } else {
                     None
                 };
+                let install = logs.as_deref().and_then(docker::steamcmd_progress);
+                let crash = logs.as_deref().is_some_and(|logs| {
+                    logs.contains("pure virtual method called")
+                        || logs.contains("core dumped")
+                        || logs.contains("Aborted")
+                });
                 let published_port = if created {
                     docker.published_game_port(&name).await.ok().flatten()
                 } else {
@@ -419,6 +426,7 @@ impl ServerBoxApp {
                     query,
                     install,
                     published_port,
+                    crash,
                 }
             })
             .await
@@ -502,6 +510,7 @@ impl ServerBoxApp {
                     &steam_group,
                     motd_enabled,
                     max_players,
+                    profile.tickrate,
                 )
                 .await
             {
@@ -556,6 +565,7 @@ impl ServerBoxApp {
                 &profile.steam_group,
                 profile.motd_enabled,
                 profile.max_players,
+                profile.tickrate,
             )
             .await;
             match init {
@@ -671,6 +681,7 @@ impl ServerBoxApp {
                 &profile.steam_group,
                 profile.motd_enabled,
                 profile.max_players,
+                profile.tickrate,
             )
             .await;
             match init {
@@ -791,7 +802,14 @@ impl ServerBoxApp {
             self.status = "A server with that name already exists".to_string();
             return;
         }
-        let port = self.profiles.iter().map(|p| p.port).max().unwrap_or(27014) + 1;
+        let port = config::next_safe_game_port(
+            self.profiles
+                .iter()
+                .map(|p| p.port)
+                .max()
+                .unwrap_or(config::L4D2_CLIENT_PORT)
+                .saturating_add(1),
+        );
         let profile = ServerProfile {
             id: id.clone(),
             container_name: format!("l4d2-serverbox-{id}"),
@@ -1234,11 +1252,22 @@ impl ServerBoxApp {
     fn refresh_local_addons(&mut self) {
         let path = PathBuf::from(self.local_game_path.trim());
         match addons::local_addons(&path) {
-            Ok(addons) => self.local_addons = addons,
+            Ok(addons) => {
+                let addons_dir = addons::addons_dir_for_game_root(&path);
+                self.local_client_only = addons
+                    .iter()
+                    .filter(|entry| addons::is_client_only(&addons_dir, &entry.path))
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                self.local_addons = addons;
+            }
             Err(error) if !self.local_game_path.trim().is_empty() => {
                 self.report_error("cannot read local addons", error);
             }
-            Err(_) => self.local_addons.clear(),
+            Err(_) => {
+                self.local_addons.clear();
+                self.local_client_only.clear();
+            }
         }
         self.textures.clear();
         self.no_texture.clear();
@@ -1249,7 +1278,14 @@ impl ServerBoxApp {
     fn refresh_server_addons(&mut self) {
         let server_dir = self.paths.addons_dir(&self.profile.id);
         match addons::server_addons(&server_dir) {
-            Ok(addons) => self.server_addons = addons,
+            Ok(addons) => {
+                self.server_client_only = addons
+                    .iter()
+                    .filter(|entry| addons::is_client_only(&server_dir, &entry.path))
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                self.server_addons = addons;
+            }
             Err(error) => self.report_error("cannot read server addons", error),
         }
         match addons::sync_diff(Path::new(self.local_game_path.trim()), &server_dir) {
@@ -1346,7 +1382,7 @@ impl ServerBoxApp {
         let profile_id = self.profile.id.clone();
         self.install_100tick_active = true;
         self.install_100tick_done = 0;
-        self.install_100tick_total = 7;
+        self.install_100tick_total = 8;
         self.install_100tick_status = "Starting...".to_string();
         self.status = "Installing 100 tick components...".to_string();
         self.runtime.spawn(async move {
@@ -1362,8 +1398,8 @@ impl ServerBoxApp {
             .await
             {
                 Ok(r) => format!(
-                    "100 tick components installed: {}, {}, {}, {}. Restart the server to load them.",
-                    r.metamod, r.sourcemod, r.l4dtoolz, r.tickrate_fixes
+                    "100 tick components installed: {}, {}, {}, {}, {}. Restart the server to load them.",
+                    r.metamod, r.sourcemod, r.l4dtoolz, r.vomit_fix, r.tickrate_fixes
                 ),
                 Err(error) => format!("Error: {error}"),
             };
@@ -2467,6 +2503,13 @@ impl ServerBoxApp {
             )
             .small(),
         );
+        ui.label(
+            egui::RichText::new(
+                "Workshop VPKs without maps are client-only (skins, HUD, models). They are marked below and skipped on the dedicated server; only map/campaign VPKs are copied.",
+            )
+            .small()
+            .color(egui::Color32::from_rgb(255, 190, 120)),
+        );
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
@@ -2628,6 +2671,15 @@ impl ServerBoxApp {
                                 let title = title_for(&entry.path, &game_titles);
                                 ui.add(egui::Label::new(title).truncate())
                                     .on_hover_text(entry.path.as_str());
+                                if self.local_client_only.contains(&entry.path) {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 190, 120),
+                                        "client-only",
+                                    )
+                                    .on_hover_text(
+                                        "This Workshop VPK has no maps. It is client-side and is skipped on the dedicated server.",
+                                    );
+                                }
                             });
                         }
                     },
@@ -2704,6 +2756,15 @@ impl ServerBoxApp {
                                 let title = title_for(&entry.path, &server_titles);
                                 ui.add(egui::Label::new(title).truncate())
                                     .on_hover_text(entry.path.as_str());
+                                if self.server_client_only.contains(&entry.path) {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(255, 190, 120),
+                                        "client-only",
+                                    )
+                                    .on_hover_text(
+                                        "This Workshop VPK has no maps. It is client-side and should not be loaded on the dedicated server.",
+                                    );
+                                }
                             });
                         }
                     },
@@ -2728,6 +2789,52 @@ impl ServerBoxApp {
             });
         });
 
+        if !self.local_client_only.is_empty() {
+            ui.add_space(10.0);
+            ui.separator();
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 190, 120),
+                format!(
+                    "Client-only Workshop addons ({}): kept for the game client, not loaded on the dedicated server",
+                    self.local_client_only.len()
+                ),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Your game client still uses these. A dedicated server only needs map/campaign VPKs; loading client-only skins, HUD or model VPKs can crash it. Map/campaign addons remain loaded.",
+                )
+                .small(),
+            );
+            let mut paths: Vec<String> = self.local_client_only.iter().cloned().collect();
+            paths.sort();
+            egui::ScrollArea::vertical()
+                .id_salt("client_only_addons")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for path in paths {
+                        let title = title_for(&path, &self.addon_titles);
+                        ui.label(format!("- {title} ({path})"));
+                    }
+                });
+        }
+        if self.snapshot.crash {
+            ui.add_space(10.0);
+            ui.colored_label(
+                egui::Color32::from_rgb(255, 110, 110),
+                "The server crashed while loading addons.",
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "Last map: {}. Client-only VPKs are listed above. If the crash persists, disable the last map/campaign addon in the server column and restart.",
+                    self.snapshot
+                        .query
+                        .map
+                        .as_deref()
+                        .unwrap_or(&self.profile.map)
+                ))
+                .small(),
+            );
+        }
         if self.addons_restart_notice {
             ui.add_space(8.0);
             ui.colored_label(
@@ -3866,6 +3973,12 @@ impl eframe::App for ServerBoxApp {
                     ui.label("Port");
                     ui.text_edit_singleline(&mut self.port_edit);
                 });
+                ui.label(
+                    egui::RichText::new(serverbox_core::config::PORT_HINT)
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 190, 120)),
+                );
+                ui.add_space(6.0);
                 if ui.button("Save").clicked() {
                     match self.port_edit.trim().parse::<u16>() {
                         Ok(port) => match serverbox_core::config::validate_game_port(port) {

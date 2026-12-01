@@ -20,6 +20,7 @@ pub struct AddonEntry {
 pub struct SyncReport {
     pub copied: Vec<String>,
     pub skipped: Vec<String>,
+    pub client_only: Vec<String>,
     pub deleted: usize,
     pub total: usize,
 }
@@ -28,13 +29,31 @@ impl std::fmt::Display for SyncReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "synced {} addons ({} copied, {} unchanged, {} removed)",
+            "synced {} addons ({} copied, {} unchanged, {} removed, {} client-only skipped)",
             self.total,
             self.copied.len(),
             self.skipped.len(),
-            self.deleted
+            self.deleted,
+            self.client_only.len()
         )
     }
+}
+
+/// A Workshop VPK without any map is a client-only mod (skins, HUD, models).
+/// Loading it on a headless dedicated server can crash the game, so it is
+/// skipped by default. Root-level custom campaigns are kept.
+pub fn is_client_only(addons_dir: &Path, relative: &str) -> bool {
+    if !relative
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+        .starts_with("workshop/")
+    {
+        return false;
+    }
+    let Ok(path) = safe_target(addons_dir, relative) else {
+        return false;
+    };
+    path.is_file() && !crate::catalog::vpk_server_compatible(&path)
 }
 
 /// Parse `addonlist.txt`. Line order is kept because it defines load priority.
@@ -146,6 +165,12 @@ fn normalize_game_root(path: &Path) -> PathBuf {
     } else {
         path.join("left4dead2")
     }
+}
+
+/// The addons directory for a game root, accepting either the game root or the
+/// `left4dead2` folder itself.
+pub fn addons_dir_for_game_root(game_root: &Path) -> PathBuf {
+    normalize_game_root(game_root).join("addons")
 }
 
 /// Inventory of local VPKs merged with the enabled flags from `addonlist.txt`.
@@ -278,6 +303,11 @@ where
             progress(done, total);
             continue;
         }
+        if is_client_only(&source_addons, &entry.path) {
+            report.client_only.push(entry.path.clone());
+            progress(done, total);
+            continue;
+        }
         let unchanged = fs::metadata(&source)
             .ok()
             .zip(fs::metadata(&target).ok())
@@ -292,7 +322,12 @@ where
         progress(done, total);
     }
 
-    fs::write(list_path, serialize_addonlist(&entries))?;
+    let safe_entries: Vec<AddonEntry> = entries
+        .iter()
+        .filter(|entry| !report.client_only.contains(&entry.path))
+        .cloned()
+        .collect();
+    fs::write(list_path, serialize_addonlist(&safe_entries))?;
     Ok(report)
 }
 
@@ -543,6 +578,12 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
         return Err(Error::InvalidInput("only .vpk files are supported".into()));
     }
     let name = relative_for_source(source);
+    if name.starts_with("workshop/") && !crate::catalog::vpk_server_compatible(source) {
+        return Err(Error::InvalidInput(
+            "this Workshop VPK has no maps; it is client-only and would crash the dedicated server"
+                .into(),
+        ));
+    }
     fs::create_dir_all(server_addons)?;
     let target = safe_target(server_addons, &name)?;
     if let Some(parent) = target.parent() {
@@ -594,6 +635,10 @@ pub fn copy_selected_to_server_with_progress(
             progress(index + 1, total);
             continue;
         }
+        if is_client_only(&source, name) {
+            progress(index + 1, total);
+            continue;
+        }
         if let Some(parent) = target_file.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -608,6 +653,10 @@ pub fn copy_selected_to_server_with_progress(
         copied += 1;
         progress(index + 1, total);
     }
+    let installed: Vec<AddonEntry> = installed
+        .into_iter()
+        .filter(|entry| !is_client_only(server_addons, &entry.path))
+        .collect();
     fs::write(
         server_addons.join("addonlist.txt"),
         serialize_addonlist(&installed),
@@ -654,6 +703,11 @@ pub fn remove_addons(server_addons: &Path, names: &[String], all: bool) -> Resul
 
 /// Enable or disable one installed addon by editing `addonlist.txt`.
 pub fn set_addon_enabled(server_addons: &Path, relative: &str, enabled: bool) -> Result<()> {
+    if enabled && is_client_only(server_addons, relative) {
+        return Err(Error::InvalidInput(
+            "this Workshop VPK is client-only and cannot be loaded on the dedicated server".into(),
+        ));
+    }
     let mut entries = self::server_addons(server_addons)?;
     if let Some(entry) = entries.iter_mut().find(|entry| entry.path == relative) {
         entry.enabled = enabled;
@@ -768,6 +822,67 @@ mod tests {
 
         let after = sync_diff(&game, &server).unwrap();
         assert!(after.synced());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_test_vpk(path: &Path, version: u32, directory: &[u8]) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        if version == 2 {
+            for _ in 0..4 {
+                bytes.extend_from_slice(&0u32.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(directory);
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn client_only_workshop_vpks_are_skipped_but_map_vpks_are_copied() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-client-only-{stamp}"));
+        let game = dir.join("game");
+        let game_addons = game.join("left4dead2/addons");
+        let workshop = game_addons.join("workshop");
+        let server = dir.join("server");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&workshop).unwrap();
+        fs::create_dir_all(&server).unwrap();
+        write_test_vpk(
+            &workshop.join("123.vpk"),
+            2,
+            b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0",
+        );
+        write_test_vpk(
+            &workshop.join("456.vpk"),
+            2,
+            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\0\0\0\0",
+        );
+        fs::write(
+            game.join("left4dead2/addonlist.txt"),
+            "\"workshop/123.vpk\" \"1\"\n\"workshop/456.vpk\" \"1\"\n",
+        )
+        .unwrap();
+
+        let report = sync_to_server(&game, &server, &backups).unwrap();
+        assert_eq!(report.client_only, vec!["workshop/123.vpk".to_string()]);
+        assert!(report.copied.contains(&"workshop/456.vpk".to_string()));
+        assert!(!server.join("workshop/123.vpk").exists());
+        assert!(server.join("workshop/456.vpk").is_file());
+        let entries = server_addons(&server).unwrap();
+        assert!(entries.iter().any(|entry| entry.path == "workshop/456.vpk"));
+        assert!(!entries.iter().any(|entry| entry.path == "workshop/123.vpk"));
+
+        // The UI/CLI must not re-enable a client-only VPK on the server.
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        fs::copy(workshop.join("123.vpk"), server.join("workshop/123.vpk")).unwrap();
+        let error = set_addon_enabled(&server, "workshop/123.vpk", true).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput(_)));
         fs::remove_dir_all(dir).unwrap();
     }
 }
