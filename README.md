@@ -102,23 +102,16 @@ If a client is rejected with **No Steam logon**, the most common cause is testin
 
 ### Why the ping is ~13 ms on the same PC
 
-Connecting to your own server through Docker Desktop goes through its port proxy (the WSL2 VM), and that proxy adds roughly 12–15 ms even for a packet that never leaves the machine. Measured with a direct A2S round trip on the reference PC: **0.1–1.7 ms for a local UDP echo, 14–20 ms through the published port**. A rented server next door has no such proxy, which is why it shows 0–5 ms.
+The number is not the network. Measured on the reference PC through the same Docker-published port:
 
-This is added latency of the Docker network layer, not of the game: hit registration, movement and physics run on the server and are unaffected, and 13 ms is below one client interpolation step at 100 tick.
+| path | average | minimum |
+|---|---|---|
+| local UDP echo (host ↔ container) | 0.7 ms | 0.5 ms |
+| A2S query to the game server | 19.8 ms | 14.1 ms |
 
-To remove it, switch WSL2 to mirrored networking (Windows 11, Docker Desktop 4.26+):
+The UDP path through Docker costs well under a millisecond, so the extra time is on the **server side**: an A2S reply is two network trips and each one waits for the next `srcds` frame. With `fps_max 150` (one frame every 6.7 ms) and `sv_tickrate 100` (10 ms), the counter settles around 1–2 frames — the ~13 ms you see. A rented server next door has the same 10 ms tick, but its real RTT (20–40 ms) is large enough to hide the quantisation, so the number looks "real".
 
-1. Create or edit `%UserProfile%\.wslconfig` and add:
-
-   ```ini
-   [wsl2]
-   networkingMode=mirrored
-   ```
-
-2. Run `wsl --shutdown`, then restart Docker Desktop and start the server again.
-3. Check the round trip shown on the Overview card. If the network is mirrored, published ports are reached directly and the number drops to about 1 ms.
-
-If mirrored mode is not available, the 10–15 ms overhead stays; it does not change gameplay.
+Nothing is misconfigured: hit registration and physics are tick-bound (10 ms) on any 100 tick server, and the local network is already under 1 ms. Raising `fps_max` would shave the *displayed* number slightly at the cost of CPU and timing stability, so the preset keeps the community-recommended `fps_max 150`. Play on the local server behaves as if the ping were ~0: the real path is sub-millisecond.
 
 The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
 

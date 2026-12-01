@@ -2303,12 +2303,16 @@ impl ServerBoxApp {
                                 }
                             });
                             if let Some(ping) = self.snapshot.ping_ms {
+                                // A2S round trip: two network trips plus the
+                                // server's own frame time. Locally the network
+                                // part is under 1 ms, so this number is mostly
+                                // srcds frame/tick time, not internet latency.
                                 let text = if ping > 5 {
                                     format!(
-                                        "Local round trip: {ping} ms — Docker Desktop's port proxy adds the rest. Gameplay and physics are not affected; see README for the ~1 ms setup."
+                                        "Server response: {ping} ms. Normal for a local 100 tick server: the real network path is under 1 ms, the rest is the server frame."
                                     )
                                 } else {
-                                    format!("Local round trip: {ping} ms (direct, no proxy)")
+                                    format!("Server response: {ping} ms")
                                 };
                                 ui.label(
                                     egui::RichText::new(text)
