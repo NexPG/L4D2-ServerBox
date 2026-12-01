@@ -33,6 +33,14 @@ enum TitleMessage {
     Done { retry_after: Option<Instant> },
 }
 
+/// Result of the background VPK scan: campaign list, map previews, and the
+/// names of the addons that actually provide maps.
+struct CampaignScan {
+    campaigns: Vec<catalog::Campaign>,
+    images: HashMap<String, PathBuf>,
+    map_packs: Vec<String>,
+}
+
 #[derive(Clone)]
 struct ConsoleLine {
     command: bool,
@@ -67,6 +75,8 @@ struct ServerBoxApp {
     trx: Receiver<TitleMessage>,
     atex: Sender<(String, Vec<u8>, u32, u32)>,
     arx: Receiver<(String, Vec<u8>, u32, u32)>,
+    ctx_tx: Sender<CampaignScan>,
+    crx: Receiver<CampaignScan>,
     status: String,
     docker_ok: bool,
     zoom_applied: bool,
@@ -105,6 +115,8 @@ struct ServerBoxApp {
     server_client_only: HashSet<String>,
     local_client_only_scanned: bool,
     server_client_only_scanned: bool,
+    map_pack_titles: Vec<String>,
+    campaign_scan_done: bool,
     addon_titles: HashMap<String, String>,
     selected_game: HashSet<String>,
     selected_server: HashSet<String>,
@@ -178,6 +190,7 @@ impl ServerBoxApp {
         let (stx, srx) = channel();
         let (ttx, trx) = channel();
         let (atex, arx) = channel();
+        let (ctx_tx, crx) = channel();
 
         let mut startup_warning = String::new();
         if config.local_game_path.is_none()
@@ -248,6 +261,8 @@ impl ServerBoxApp {
             trx,
             atex,
             arx,
+            ctx_tx,
+            crx,
             status: String::new(),
             zoom_applied: false,
             last_title: String::new(),
@@ -271,6 +286,8 @@ impl ServerBoxApp {
             server_client_only: HashSet::new(),
             local_client_only_scanned: false,
             server_client_only_scanned: false,
+            map_pack_titles: Vec::new(),
+            campaign_scan_done: false,
             addon_titles: HashMap::new(),
             selected_game: HashSet::new(),
             selected_server: HashSet::new(),
@@ -1098,6 +1115,29 @@ impl ServerBoxApp {
         {
             ctx.request_repaint();
         }
+        while let Ok(scan) = self.crx.try_recv() {
+            self.campaigns = scan.campaigns;
+            self.map_images = scan.images;
+            self.map_pack_titles = scan.map_packs;
+            self.campaign_scan_done = true;
+            self.textures.retain(|key, _| !key.starts_with("map:"));
+            self.no_texture.retain(|key| !key.starts_with("map:"));
+            let selected_map = self.profile.map.clone();
+            let available = self
+                .campaigns
+                .iter()
+                .flat_map(|campaign| campaign.chapters.iter())
+                .any(|chapter| chapter.map == selected_map);
+            if !available
+                && let Some(first) = self
+                    .campaigns
+                    .first()
+                    .and_then(|campaign| campaign.chapters.first())
+            {
+                self.profile.map = first.map.clone();
+            }
+            self.sync_campaign_indices();
+        }
         while let Ok(snapshot) = self.srx.try_recv() {
             self.snapshot = snapshot;
             self.snapshot_ready = true;
@@ -1244,32 +1284,55 @@ impl ServerBoxApp {
             self.profile.map = normalized.clone();
             self.saved_profile.map = normalized;
         }
-        let selected_map = self.profile.map.clone();
-        // Only enabled server addons provide maps to the list. Scanning every
-        // unlisted client VPK (hundreds) on the UI thread used to freeze startup.
+        // `srcds` mounts every VPK in the addons folder, including cosmetic
+        // ones, so map discovery scans all of them. With hundreds of addons
+        // that takes seconds, so it runs off the UI thread.
         let server_dir = self.paths.addons_dir(&self.profile.id);
-        let vpks = addons::enabled_vpk_paths(&server_dir);
-        self.map_images = catalog::map_preview_images_for_vpks(&vpks);
-        self.textures.retain(|key, _| !key.starts_with("map:"));
-        self.no_texture.retain(|key| !key.starts_with("map:"));
-        self.campaigns = catalog::campaigns_for_mode(
-            catalog::campaigns_from_vpks(&vpks, None, &self.addon_titles),
-            &self.profile.game_mode,
-        );
-        let available = self
-            .campaigns
-            .iter()
-            .flat_map(|campaign| campaign.chapters.iter())
-            .any(|chapter| chapter.map == selected_map);
-        if !available
-            && let Some(first) = self
-                .campaigns
-                .first()
-                .and_then(|campaign| campaign.chapters.first())
-        {
-            self.profile.map = first.map.clone();
-        }
+        self.campaigns = catalog::campaigns();
+        self.campaign_scan_done = false;
         self.sync_campaign_indices();
+        self.spawn_campaign_scan(
+            server_dir,
+            self.profile.game_mode.clone(),
+            self.addon_titles.clone(),
+        );
+    }
+
+    /// Parse every mounted VPK off the UI thread and replace the campaign list
+    /// when the scan finishes.
+    fn spawn_campaign_scan(
+        &self,
+        server_dir: PathBuf,
+        game_mode: String,
+        titles: HashMap<String, String>,
+    ) {
+        let repaint = self.repaint.clone();
+        let ctx_tx = self.ctx_tx.clone();
+        self.runtime.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let vpks = addons::mounted_vpk_paths(&server_dir);
+                let scanned = catalog::campaigns_from_vpks(&vpks, None, &titles);
+                let official: HashSet<String> =
+                    catalog::campaigns().iter().map(|c| c.id.clone()).collect();
+                let map_packs: Vec<String> = scanned
+                    .iter()
+                    .filter(|campaign| !official.contains(&campaign.id))
+                    .map(|campaign| campaign.title.clone())
+                    .collect();
+                CampaignScan {
+                    campaigns: catalog::campaigns_for_mode(scanned, &game_mode),
+                    images: catalog::map_preview_images_for_vpks(&vpks),
+                    map_packs,
+                }
+            })
+            .await;
+            if let Ok(scan) = result {
+                let _ = ctx_tx.send(scan);
+                if let Some(ctx) = repaint {
+                    ctx.request_repaint();
+                }
+            }
+        });
     }
 
     /// Keep the campaign/chapter selectors in sync with the profile's map.
@@ -2705,8 +2768,8 @@ impl ServerBoxApp {
     }
 
     fn addons_tab(&mut self, ui: &mut egui::Ui) {
-        // The page is taller than most windows once both addon lists and the
-        // client-only warning list are shown, so keep it scrollable.
+        // The page is taller than most windows once both addon lists are shown,
+        // so keep it scrollable.
         egui::ScrollArea::vertical()
             .id_salt("addons_page")
             .auto_shrink([false, false])
@@ -2717,7 +2780,7 @@ impl ServerBoxApp {
         ui.heading("Addons");
         ui.label(
             egui::RichText::new(
-                "The server only needs map and campaign packs. Everything else (skins, HUD, models, sounds) stays in your game and is never copied — that is what keeps the server stable.",
+                "One click copies your whole addon library to the server, exactly like your game. Addons without maps (skins, HUD, models, sounds) are optional for a server and only cost some memory, so they are copied too.",
             ),
         );
         ui.add_space(6.0);
@@ -2752,10 +2815,11 @@ impl ServerBoxApp {
             let sync = ui
                 .add_enabled(
                     !self.local_addons.is_empty() && !self.syncing,
-                    egui::Button::new("Copy maps from my game").min_size(egui::vec2(0.0, 28.0)),
+                    egui::Button::new("Sync all addons from my game")
+                        .min_size(egui::vec2(0.0, 28.0)),
                 )
                 .on_hover_text(
-                    "Copies only map and campaign packs. Visual addons stay in your game.",
+                    "Copies every addon from your game to the server and removes server-only leftovers.",
                 );
             if sync.clicked() {
                 self.syncing = true;
@@ -2772,25 +2836,38 @@ impl ServerBoxApp {
         });
 
         // Plain summary of what the server has, without opening Advanced.
-        let mut map_packs: Vec<String> = self
-            .server_addons
-            .iter()
-            .filter(|entry| !self.server_client_only.contains(&entry.path))
-            .map(|entry| title_for(&entry.path, &self.addon_titles))
-            .collect();
+        let mut map_packs = self.map_pack_titles.clone();
         map_packs.sort();
         ui.add_space(6.0);
-        if map_packs.is_empty() {
+        if self.server_addons.is_empty() {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 190, 90),
-                "No map packs on the server yet. Click \"Copy maps from my game\".",
+                "The server has no addons yet. Click \"Sync all addons from my game\".",
+            );
+        } else if !self.campaign_scan_done {
+            ui.label(
+                egui::RichText::new(format!(
+                    "On the server: {} addons, scanning for maps...",
+                    self.server_addons.len()
+                ))
+                .small()
+                .color(egui::Color32::GRAY),
             );
         } else {
-            let shown: Vec<String> = map_packs.iter().take(3).cloned().collect();
-            let extra = map_packs.len().saturating_sub(shown.len());
-            let mut text = format!("On the server: {}", shown.join(", "));
-            if extra > 0 {
-                text.push_str(&format!(" and {extra} more"));
+            let cosmetic = self.server_addons.len().saturating_sub(map_packs.len());
+            let mut text = format!("On the server: {} addons", self.server_addons.len());
+            if map_packs.is_empty() {
+                text.push_str(" (no map packs yet)");
+            } else {
+                let shown: Vec<String> = map_packs.iter().take(3).cloned().collect();
+                let extra = map_packs.len().saturating_sub(shown.len());
+                text.push_str(&format!(", maps: {}", shown.join(", ")));
+                if extra > 0 {
+                    text.push_str(&format!(" and {extra} more"));
+                }
+            }
+            if cosmetic > 0 {
+                text.push_str(&format!(" • {cosmetic} cosmetic"));
             }
             ui.label(
                 egui::RichText::new(text)
@@ -2928,10 +3005,10 @@ impl ServerBoxApp {
                                 if self.local_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
-                                        "client-only",
+                                        "no maps",
                                     )
                                     .on_hover_text(
-                                        "This Workshop VPK has no maps. It is client-side and is skipped on the dedicated server.",
+                                        "Cosmetic addon: it has no maps, so the server does not need it, but it is copied and works.",
                                     );
                                 }
                                 let title = title_for(&entry.path, &game_titles);
@@ -3013,10 +3090,10 @@ impl ServerBoxApp {
                                 if self.server_client_only.contains(&entry.path) {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(255, 190, 120),
-                                        "client-only",
+                                        "no maps",
                                     )
                                     .on_hover_text(
-                                        "This Workshop VPK has no maps. It is client-side and should not be loaded on the dedicated server.",
+                                        "Cosmetic addon: it has no maps. The server loads it anyway; it only costs extra memory.",
                                     );
                                 }
                                 let title = title_for(&entry.path, &server_titles);
@@ -3053,7 +3130,7 @@ impl ServerBoxApp {
         if !self.local_client_only_scanned && !self.local_addons.is_empty() {
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new("Scanning Workshop VPKs for client-only addons...")
+                egui::RichText::new("Scanning addons for maps...")
                     .small()
                     .color(egui::Color32::GRAY),
             );
@@ -3062,14 +3139,14 @@ impl ServerBoxApp {
             ui.add_space(10.0);
             ui.separator();
             egui::CollapsingHeader::new(format!(
-                "{} addons stay in your game (not copied to the server)",
+                "{} addons without maps (cosmetic)",
                 self.local_client_only.len()
             ))
             .default_open(false)
             .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(
-                    "Your game client uses them normally. A dedicated server only needs map and campaign packs; loading skins, HUD or model addons there can crash it.",
+                    "They are copied and loaded like the rest. A server does not need them, so they only add memory use; keep them if you want the same visuals on the server.",
                 )
                 .small(),
             );
@@ -3094,7 +3171,7 @@ impl ServerBoxApp {
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "Last map: {}. Visual addons are not the cause because they never reach the server. Open Advanced and disable the map pack you added last, then start the server again.",
+                    "Last map: {}. Open Advanced and disable the addon you added last (its checkbox), then start the server again.",
                     self.snapshot
                         .query
                         .map

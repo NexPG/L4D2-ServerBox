@@ -68,24 +68,24 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/addons.rs'
-        Find = 'if is_client_only(&source_addons, &entry.path) {'
-        Replace = 'if false {'
-        Test = 'addons::tests::client_only_workshop_vpks_are_skipped_but_map_vpks_are_copied'
-        Why = 'client-only Workshop VPKs must not be copied to the dedicated server'
+        Find = 'report.copied.push(entry.path.clone());'
+        Replace = 'report.skipped.push(entry.path.clone());'
+        Test = 'addons::tests::sync_copies_every_addon_including_cosmetic_vpks'
+        Why = 'every addon, cosmetic or not, must be copied to the server'
     },
     @{
         File = 'crates/serverbox-core/src/addons.rs'
-        Find = '.unwrap_or(false);'
-        Replace = '.unwrap_or(true);'
-        Test = 'addons::tests::unlisted_server_vpks_are_disabled_and_not_advertised'
-        Why = 'srcds only loads VPKs listed in addonlist.txt, so unlisted ones are disabled'
+        Find = 'fs::rename(from, to)?;'
+        Replace = 'let _ = (from, to);'
+        Test = 'addons::tests::disabling_renames_the_file_so_the_engine_cannot_mount_it'
+        Why = 'disabling must rename the VPK so srcds stops mounting it'
     },
     @{
         File = 'crates/serverbox-core/src/addons.rs'
-        Find = '.filter(|entry| entry.enabled)'
-        Replace = '.filter(|_| true)'
-        Test = 'addons::tests::unlisted_server_vpks_are_disabled_and_not_advertised'
-        Why = 'map discovery must use enabled server addons only'
+        Find = '(stem.to_string(), false)'
+        Replace = '(stem.to_string(), true)'
+        Test = 'addons::tests::disabling_renames_the_file_so_the_engine_cannot_mount_it'
+        Why = 'a .vpk.disabled file must be reported as disabled, not mounted'
     }
 )
 

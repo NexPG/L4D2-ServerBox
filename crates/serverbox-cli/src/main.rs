@@ -387,7 +387,7 @@ async fn main() -> Result<()> {
         }
         Commands::Campaigns => {
             let server_addons = paths.addons_dir(&profile.id);
-            let vpks = addons::enabled_vpk_paths(&server_addons);
+            let vpks = addons::mounted_vpk_paths(&server_addons);
             let mut titles = paths.load_titles();
             let cached: Vec<u64> = titles
                 .keys()
@@ -432,11 +432,7 @@ async fn main() -> Result<()> {
                         "disabled"
                     },
                     entry.path,
-                    if client_only {
-                        " [client-only: not loaded on dedicated server]"
-                    } else {
-                        ""
-                    }
+                    if client_only { " [no maps]" } else { "" }
                 );
             }
         }
