@@ -121,6 +121,27 @@ $cases = @(
         Replace = '["no-vpn-detection"]'
         Test = 'net::tests::detects_vpn_adapters_only'
         Why = 'an active VPN must be detected so the app can warn about Steam'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'let text = text.trim_start_matches(''\u{feff}'');'
+        Replace = 'let text = text;'
+        Test = 'addons::tests::addonlist_roundtrip_survives_odd_lines'
+        Why = 'a BOM in addonlist.txt must not corrupt the first addon path'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = '(12..=MAX_VPK_DIRECTORY).contains(&size)'
+        Replace = '(12..=usize::MAX).contains(&size)'
+        Test = 'catalog::tests::vpk_directory_size_cap_is_enforced'
+        Why = 'a corrupt VPK header must not allocate gigabytes'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '"-tickrate {} +maxplayers {} +z_difficulty {}"'
+        Replace = '"-tickrate 30 +maxplayers {} +z_difficulty {}"'
+        Test = 'docker::tests::extra_args_carry_tickrate_and_never_exec'
+        Why = 'the entrypoint must receive the profile tickrate'
     }
 )
 

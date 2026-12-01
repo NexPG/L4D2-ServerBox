@@ -85,6 +85,9 @@ pub fn is_client_only(addons_dir: &Path, relative: &str) -> bool {
 
 /// Parse `addonlist.txt`. Line order is kept because it defines load priority.
 pub fn parse_addonlist(text: &str) -> Vec<AddonEntry> {
+    // Windows editors and the game add BOMs; a BOM would otherwise become part
+    // of the first addon path and break matching.
+    let text = text.trim_start_matches('\u{feff}');
     let mut entries = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -749,6 +752,98 @@ mod tests {
     fn rejects_unsafe_paths() {
         let error = safe_target(Path::new("/server/addons"), "../evil.vpk").unwrap_err();
         assert!(matches!(error, Error::InvalidInput(_)));
+    }
+
+    #[test]
+    fn safe_target_rejects_traversal_variants() {
+        let root = Path::new("/server/addons");
+        for bad in [
+            "../evil.vpk",
+            "..\\evil.vpk",
+            "workshop/../../evil.vpk",
+            "workshop/..\\..\\evil.vpk",
+            "/absolute.vpk",
+            "C:/windows/evil.vpk",
+        ] {
+            assert!(
+                safe_target(root, bad).is_err(),
+                "path must be rejected: {bad}"
+            );
+        }
+        assert!(safe_target(root, "workshop/123.vpk").is_ok());
+        assert!(safe_target(root, "santa_monica.vpk").is_ok());
+    }
+
+    #[test]
+    fn large_addon_library_is_classified_and_synced() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-large-{stamp}"));
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        for index in 0..300u32 {
+            let (directory, _kind): (&[u8], u8) = match index % 3 {
+                0 => (b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\0\0\0\0", 0),
+                1 => (
+                    b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0",
+                    1,
+                ),
+                _ => (
+                    b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0",
+                    2,
+                ),
+            };
+            write_test_vpk(
+                &server.join("workshop").join(format!("{index}.vpk")),
+                2,
+                directory,
+            );
+        }
+
+        let entries = server_addons(&server).unwrap();
+        assert_eq!(entries.len(), 300);
+        assert_eq!(mounted_vpk_paths(&server).len(), 300);
+
+        let mut maps = 0;
+        let mut scripts = 0;
+        let mut cosmetic = 0;
+        for entry in &entries {
+            match addon_kind(&server, &entry.path) {
+                AddonKind::Map => maps += 1,
+                AddonKind::Script => scripts += 1,
+                AddonKind::Cosmetic => cosmetic += 1,
+            }
+        }
+        assert_eq!(maps, 100);
+        assert_eq!(scripts, 100);
+        assert_eq!(cosmetic, 100);
+        assert_eq!(mounted_vpk_paths(&server).len(), 300);
+
+        // Toggling one file in a large library must not touch the others.
+        set_addon_enabled(&server, "workshop/0.vpk", false).unwrap();
+        assert_eq!(mounted_vpk_paths(&server).len(), 299);
+        assert!(!server.join("workshop/0.vpk").exists());
+        set_addon_enabled(&server, "workshop/0.vpk", true).unwrap();
+        assert_eq!(mounted_vpk_paths(&server).len(), 300);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn addonlist_roundtrip_survives_odd_lines() {
+        let text =
+            "\u{feff}\"a.vpk\" \"1\"\r\n\r\n// comment\n  \"workshop/b.vpk\"  \"0\"  \n\"c.vpk\"\n";
+        let entries = parse_addonlist(text);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].path, "a.vpk");
+        assert!(entries[0].enabled);
+        assert_eq!(entries[1].path, "workshop/b.vpk");
+        assert!(!entries[1].enabled);
+        assert_eq!(entries[2].path, "c.vpk");
+        assert!(entries[2].enabled);
+        let round = parse_addonlist(&serialize_addonlist(&entries));
+        assert_eq!(round, entries);
     }
 
     #[test]

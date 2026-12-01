@@ -353,6 +353,15 @@ pub struct VpkContents {
     pub has_scripts: bool,
 }
 
+/// Upper bound for a VPK directory section. Real L4D2 addons are far below
+/// this; the cap protects against corrupt or hostile headers.
+const MAX_VPK_DIRECTORY: usize = 64 * 1024 * 1024;
+
+/// True when a declared VPK directory size is plausible and safe to allocate.
+fn vpk_directory_size_ok(size: usize) -> bool {
+    (12..=MAX_VPK_DIRECTORY).contains(&size)
+}
+
 /// Parse a VPK directory once and report maps and VScripts.
 pub fn vpk_contents(path: &Path) -> VpkContents {
     let Ok(mut file) = fs::File::open(path) else {
@@ -369,8 +378,13 @@ pub fn vpk_contents(path: &Path) -> VpkContents {
     let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
     let directory_size = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
     // VPK v1 has a 12-byte header; v2 has a 28-byte header. L4D2 workshop
-    // VPKs are commonly v2, so both must be parsed.
-    if signature != 0x55aa1234 || !(version == 1 || version == 2) || directory_size < 12 {
+    // VPKs are commonly v2, so both must be parsed. A corrupt or hostile
+    // header must not make us allocate gigabytes, so the directory size is
+    // capped far above any real addon.
+    if signature != 0x55aa1234
+        || !(version == 1 || version == 2)
+        || !vpk_directory_size_ok(directory_size)
+    {
         return VpkContents::default();
     }
     let directory_offset = if version == 1 { 12 } else { 28 };
@@ -654,6 +668,57 @@ mod tests {
         );
         assert!(vpk_has_scripts(&script_vpk));
         assert!(!vpk_server_compatible(&script_vpk));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpk_directory_size_cap_is_enforced() {
+        assert!(vpk_directory_size_ok(12));
+        assert!(vpk_directory_size_ok(1024 * 1024));
+        assert!(!vpk_directory_size_ok(11));
+        assert!(
+            !vpk_directory_size_ok(512 * 1024 * 1024),
+            "a corrupt header must not make the app allocate half a gigabyte"
+        );
+        assert!(!vpk_directory_size_ok(usize::MAX));
+    }
+
+    #[test]
+    fn huge_vpk_directory_header_is_rejected_without_allocating() {
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_huge_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("huge.vpk");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        // 512 MB directory with no data behind it: must not be allocated.
+        bytes.extend_from_slice(&(512u32 * 1024 * 1024).to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&vpk, &bytes).unwrap();
+        assert_eq!(vpk_contents(&vpk), VpkContents::default());
+        assert!(!vpk_has_scripts(&vpk));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpk_with_thousands_of_entries_is_parsed_completely() {
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_many_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("many.vpk");
+        let mut directory = Vec::new();
+        for index in 0..5000 {
+            directory.extend_from_slice(b"bsp\0maps\0");
+            directory.extend_from_slice(format!("map_{index:04}\0").as_bytes());
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&directory);
+        std::fs::write(&vpk, &bytes).unwrap();
+        let contents = vpk_contents(&vpk);
+        assert_eq!(contents.maps.len(), 5000);
+        assert!(contents.maps.contains(&"map_4999".to_string()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

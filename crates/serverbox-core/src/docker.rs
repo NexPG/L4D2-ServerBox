@@ -428,14 +428,7 @@ impl DockerClient {
         // `+exec server.cfg` must NOT go here: the entrypoint appends
         // `-game left4dead2` after EXTRA_ARGS, so exec would run before the
         // game module exists. srcds executes server.cfg itself on map start.
-        let mut extra = format!(
-            "-tickrate {} +maxplayers {} +z_difficulty {}",
-            profile.tickrate, profile.max_players, profile.difficulty
-        );
-        if !profile.extra_args.trim().is_empty() {
-            extra.push(' ');
-            extra.push_str(profile.extra_args.trim());
-        }
+        let extra = extra_args_for(profile);
         let steam_group = profile
             .steam_group
             .trim()
@@ -701,6 +694,23 @@ impl DockerClient {
     }
 }
 
+/// EXTRA_ARGS for the image entrypoint.
+///
+/// The entrypoint appends this **before** `-game left4dead2`, so it must not
+/// contain `+exec server.cfg` (srcds already execs server.cfg on map start)
+/// or any other command that needs the game module to exist.
+pub fn extra_args_for(profile: &ServerProfile) -> String {
+    let mut extra = format!(
+        "-tickrate {} +maxplayers {} +z_difficulty {}",
+        profile.tickrate, profile.max_players, profile.difficulty
+    );
+    if !profile.extra_args.trim().is_empty() {
+        extra.push(' ');
+        extra.push_str(profile.extra_args.trim());
+    }
+    extra
+}
+
 fn game_port_bindings(port: u16) -> HashMap<String, Option<Vec<PortBinding>>> {
     let host_port = port.to_string();
     let binding = vec![PortBinding {
@@ -880,6 +890,24 @@ mod tests {
         assert_eq!(next_online_step(1, 0), OnlineStep::Recreate);
         assert_eq!(next_online_step(1, 1), OnlineStep::GiveUp);
         assert_eq!(next_online_step(3, 2), OnlineStep::GiveUp);
+    }
+
+    #[test]
+    fn extra_args_carry_tickrate_and_never_exec() {
+        let mut profile = ServerProfile::default();
+        profile.tickrate = 100;
+        profile.max_players = 4;
+        profile.difficulty = "normal".to_string();
+        profile.extra_args = "+sv_lan 0".to_string();
+        let extra = extra_args_for(&profile);
+        assert!(extra.contains("-tickrate 100"));
+        assert!(extra.contains("+maxplayers 4"));
+        assert!(extra.contains("+z_difficulty normal"));
+        assert!(extra.contains("+sv_lan 0"));
+        assert!(
+            !extra.contains("+exec"),
+            "exec before -game stalls the server before Host_NewGame"
+        );
     }
 
     #[test]
