@@ -1319,11 +1319,13 @@ impl ServerBoxApp {
         self.profile.tickrate = tick;
         self.profile.extra_args = config::set_tickrate_arg(&self.profile.extra_args, tick);
         let tick = self.profile.tickrate;
+        let old_config_text = self.saved_config_text.clone();
         if let Err(error) = config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
             self.report_error("cannot apply tick preset", error);
             return;
         }
         self.refresh_config_files();
+        self.saved_config_text = old_config_text;
         self.status = format!("{tick} tick preset staged - click Save to apply");
     }
 
