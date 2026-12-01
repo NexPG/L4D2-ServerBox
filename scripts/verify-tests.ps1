@@ -149,6 +149,13 @@ $cases = @(
         Replace = 'false'
         Test = 'config::tests::tick_preset_preserves_custom_cvars_and_avoids_duplicates'
         Why = 're-applying the tick preset must replace its lines, not duplicate them'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'c if c.is_whitespace() && !quoted => {'
+        Replace = 'c if c.is_whitespace() => {'
+        Test = 'addons::tests::addonlist_keeps_file_names_with_spaces'
+        Why = 'addon file names with spaces must survive addonlist parsing'
     }
 )
 

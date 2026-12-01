@@ -84,6 +84,29 @@ pub fn is_client_only(addons_dir: &Path, relative: &str) -> bool {
 }
 
 /// Parse `addonlist.txt`. Line order is kept because it defines load priority.
+/// Split an addonlist line into tokens, honouring double quotes so addon file
+/// names with spaces survive a round trip.
+fn split_addonlist_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            c if c.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 pub fn parse_addonlist(text: &str) -> Vec<AddonEntry> {
     // Windows editors and the game add BOMs; a BOM would otherwise become part
     // of the first addon path and break matching.
@@ -94,11 +117,11 @@ pub fn parse_addonlist(text: &str) -> Vec<AddonEntry> {
         if trimmed.is_empty() || trimmed.starts_with("//") {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(raw) = parts.next() else { continue };
-        let flag = parts.next().unwrap_or("1").trim_matches('"');
+        let tokens = split_addonlist_line(trimmed);
+        let Some(raw) = tokens.first() else { continue };
+        let flag = tokens.get(1).map(String::as_str).unwrap_or("1");
         entries.push(AddonEntry {
-            path: raw.trim_matches('"').replace('\\', "/"),
+            path: raw.replace('\\', "/"),
             enabled: flag == "1",
         });
     }
@@ -844,6 +867,19 @@ mod tests {
         assert!(entries[2].enabled);
         let round = parse_addonlist(&serialize_addonlist(&entries));
         assert_eq!(round, entries);
+    }
+
+    #[test]
+    fn addonlist_keeps_file_names_with_spaces() {
+        let text = "\"My Campaign Part 1.vpk\" \"1\"\n\"workshop/with space.vpk\" \"0\"\n";
+        let entries = parse_addonlist(text);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, "My Campaign Part 1.vpk");
+        assert!(entries[0].enabled);
+        assert_eq!(entries[1].path, "workshop/with space.vpk");
+        assert!(!entries[1].enabled);
+        let round = parse_addonlist(&serialize_addonlist(&entries));
+        assert_eq!(round, entries, "quoted paths must survive a round trip");
     }
 
     #[test]
