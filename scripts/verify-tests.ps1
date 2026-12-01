@@ -156,6 +156,13 @@ $cases = @(
         Replace = 'c if c.is_whitespace() => {'
         Test = 'addons::tests::addonlist_keeps_file_names_with_spaces'
         Why = 'addon file names with spaces must survive addonlist parsing'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'text = set_cfg_value(&text, "sv_steamgroup", None);'
+        Replace = 'text = set_cfg_value(&text, "sv_steamgroup", Some("1"));'
+        Test = 'config::tests::sync_removes_a_steam_group_line_left_by_older_versions'
+        Why = 'sv_steamgroup in server.cfg blocks startup while Steam is slow'
     }
 )
 

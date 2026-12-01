@@ -384,7 +384,7 @@ fn motd_cvar(enabled: bool) -> &'static str {
 pub fn default_server_cfg(profile: &ServerProfile) -> String {
     let hostname = profile.hostname.replace('"', "\\\"");
     let password = profile.rcon_password.replace('"', "\\\"");
-    let mut cfg = format!(
+    let cfg = format!(
         "// L4D2 ServerBox — default server.cfg\n\
          hostname \"{hostname}\"\n\
          rcon_password \"{password}\"\n\
@@ -407,11 +407,10 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
         profile.max_players,
         profile.max_players
     );
-    if let Ok(group) = profile.steam_group.trim().parse::<u64>()
-        && group > 0
-    {
-        cfg.push_str(&format!("sv_steamgroup {group}\n"));
-    }
+    // sv_steamgroup is applied through RCON after the server is online, not in
+    // server.cfg: setting it during startup makes srcds contact Steam
+    // matchmaking before loading the map, and it blocks there while Steam is
+    // slow or unreachable.
     cfg
 }
 
@@ -495,17 +494,10 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
         "motd_enabled",
         Some(if profile.motd_enabled { "1" } else { "0" }),
     );
-    let group = profile
-        .steam_group
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|v| *v > 0);
-    text = set_cfg_value(
-        &text,
-        "sv_steamgroup",
-        group.map(|v| v.to_string()).as_deref(),
-    );
+    // Never keep sv_steamgroup in server.cfg: during startup it makes srcds
+    // talk to Steam before loading the map and it hangs when Steam is slow.
+    // The app sets it live through RCON once the server answers.
+    text = set_cfg_value(&text, "sv_steamgroup", None);
     write_text(&path, &text)
 }
 
@@ -553,10 +545,20 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
         ("sv_allowdownload", "1".to_string()),
         ("sv_allowupload", "1".to_string()),
         ("sv_downloadurl", "\"\"".to_string()),
-        ("sv_steamgroup", profile.steam_group.trim().to_string()),
     ];
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    let mut changed = false;
+    // Drop any sv_steamgroup line written by older versions; it blocks startup
+    // when Steam is slow. The app sets the group live via RCON instead.
+    let before = lines.len();
+    lines.retain(|line| {
+        let trimmed = line.trim_start();
+        !(trimmed.starts_with("sv_steamgroup")
+            && trimmed["sv_steamgroup".len()..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace))
+    });
+    let mut changed = lines.len() != before;
     for (key, value) in entries {
         let present = lines.iter().any(|line| {
             let trimmed = line.trim_start();
@@ -896,14 +898,17 @@ mod tests {
     }
 
     #[test]
-    fn default_cfg_includes_group_and_motd() {
+    fn default_cfg_never_sets_steam_group_at_startup() {
         let profile = ServerProfile {
             steam_group: "103582791429521412".to_string(),
             motd_enabled: false,
             ..ServerProfile::default()
         };
         let cfg = default_server_cfg(&profile);
-        assert!(cfg.contains("sv_steamgroup 103582791429521412"));
+        assert!(
+            !cfg.contains("sv_steamgroup"),
+            "sv_steamgroup in server.cfg blocks startup while Steam is slow; it is set live via RCON"
+        );
         assert!(cfg.contains("motd_enabled 0"));
         assert!(!cfg.contains("sv_hibernate_when_empty"));
 
@@ -925,14 +930,44 @@ mod tests {
         sync_cfg_from_profile(&paths, &profile).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(text.contains("sv_maxplayers 5"));
-        assert!(text.contains("sv_steamgroup 103582791429521412"));
+        assert!(
+            !text.contains("sv_steamgroup"),
+            "the group must be applied live, not written to server.cfg"
+        );
 
         let mut edited = profile.clone();
         edited.max_players = 10;
         let loaded = apply_cfg_to_profile(&paths, &edited).unwrap();
         assert_eq!(loaded.max_players, 5, "cfg file is the source of truth");
-        assert_eq!(loaded.steam_group, profile.steam_group);
+        assert_eq!(
+            loaded.steam_group, profile.steam_group,
+            "a missing line keeps the profile value"
+        );
         assert!(loaded.motd_enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_removes_a_steam_group_line_left_by_older_versions() {
+        let dir = temp_dir("cfg_group_cleanup");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile {
+            steam_group: "103582791429521412".to_string(),
+            ..ServerProfile::default()
+        };
+        ensure_default_cfg(&paths, &profile).unwrap();
+        let path = paths.cfg_dir(&profile.id).join("server.cfg");
+        let mut text = read_text(&path).unwrap();
+        text.push_str("\nsv_steamgroup 103582791429521412\n");
+        write_text(&path, &text).unwrap();
+
+        ensure_managed_cfg_lines(&paths, &profile).unwrap();
+        sync_cfg_from_profile(&paths, &profile).unwrap();
+        let text = read_text(&path).unwrap();
+        assert!(
+            !text.contains("sv_steamgroup"),
+            "stale group lines must be removed so startup cannot block on Steam"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

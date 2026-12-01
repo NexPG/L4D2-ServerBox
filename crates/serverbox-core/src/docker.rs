@@ -429,12 +429,6 @@ impl DockerClient {
         // `-game left4dead2` after EXTRA_ARGS, so exec would run before the
         // game module exists. srcds executes server.cfg itself on map start.
         let extra = extra_args_for(profile);
-        let steam_group = profile
-            .steam_group
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(0)
-            .to_string();
 
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
@@ -447,7 +441,10 @@ impl DockerClient {
             format!("DEFAULT_MAP={}", profile.map),
             format!("DEFAULT_MODE={}", profile.game_mode),
             format!("MOTD={}", u8::from(profile.motd_enabled)),
-            format!("STEAM_GROUP={steam_group}"),
+            // sv_steamgroup is applied live through RCON after startup. Passing it
+            // here makes the entrypoint add +sv_steamgroup, which blocks srcds
+            // before the map loads while Steam is slow or unreachable.
+            "STEAM_GROUP=0".to_string(),
             // left4devops/l4d2 wraps RCON_PASSWORD in literal quotes, so we set
             // rcon_password via netcon after startup instead.
             format!("NET_CON_PORT={}", crate::rcon::NETCON_PORT),
