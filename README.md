@@ -129,6 +129,18 @@ The network path is sub-millisecond; the rest is the server's tick/frame handlin
 
 The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
 
+### Why 100 tick and not 128
+
+128 tick is technically possible (L4DToolZ plus `-frametime 0.037 -frametime_override 0.037`, which CR documents), but the whole L4D2 fix ecosystem is built and validated around **100 tick**:
+
+- `tick_door_speed 1.3` in the CR tickrate fix is a fixed multiplier calibrated at 100, not a formula from the tickrate;
+- bot semi-auto fire rate and tier-2 weapon timing at high tickrates are empirical fixes tuned at 100;
+- the boomer vomit fix is tickrate-aware and would carry over, but it is the exception, not the rule;
+- the client's `net_graph` still shows 100 as the tickrate even on a 128 tick server (hardcoded, visual only);
+- 128 needs 28 % more simulation CPU and a server that keeps `sv` at or above 128; on a home PC that is a real risk.
+
+So 100 tick is the supported preset: it is what CR and the community test, and it already lowers the in-game ping floor from ~33 ms (30 tick) to ~10 ms.
+
 The 100 tick preset follows the settings published by the L4D2 competitive community and the Tickrate Enabler documentation: `sv_minrate`/`sv_maxrate` **100000**, `sv_minupdaterate`/`sv_maxupdaterate`/`sv_mincmdrate`/`sv_maxcmdrate` **100**, `net_splitpacket_maxrate` **100000** (= tickrate × 1000), `fps_max` **150**, `nb_update_frequency` **0.01**, `sv_client_min_interp_ratio`/`sv_client_max_interp_ratio` **0**, `sv_maxunlag` **0.35**, and `tick_door_speed 1.3` from the CR tickrate fixes. Doors and boomer vomit are the two known tickrate-sensitive behaviours; the door speed fix ships in the CR plugin set and `l4d2_vomit_fix` is installed with the components, so movement, horde logic and physics keep their intended timing at 100 tick.
 
 ## License
