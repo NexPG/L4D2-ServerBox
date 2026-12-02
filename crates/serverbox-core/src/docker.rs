@@ -433,16 +433,12 @@ impl DockerClient {
             Some(vec![netcon_binding]),
         );
 
-        // The image's entrypoint builds the correct startup line itself:
-        // `+sv_logecho 1 +hostname ... +sv_region ... +map "<map> <mode>" ...
-        // -port ... -game left4dead2`. Passing our own argv to it makes the
-        // entrypoint call `srcds_run "$@"` and skip that sequence, and srcds
-        // then never reaches Host_NewGame (it hangs right after the game DLL
-        // load). So we keep the image CMD empty and drive everything through
-        // the environment variables the entrypoint understands.
-        // `+exec server.cfg` must NOT go here: the entrypoint appends
-        // `-game left4dead2` after EXTRA_ARGS, so exec would run before the
-        // game module exists. srcds executes server.cfg itself on map start.
+        // Launch `srcds_run` directly instead of the image entrypoint. The
+        // entrypoint runs SteamCMD `app_update` on every container start, which
+        // takes 30-60 s even when the game files are already in the image. The
+        // direct command keeps the one-click start in seconds.
+        // `+exec server.cfg` must NOT be added here: srcds executes server.cfg
+        // itself on map start.
         let extra = extra_args_for(profile);
 
         let mut labels = HashMap::new();
@@ -476,7 +472,9 @@ impl DockerClient {
         let cfg_volume = cfg_volume_name(&profile.id);
         let body = ContainerCreateBody {
             image: Some(image),
-            cmd: None,
+            cmd: Some(srcds_args(profile)),
+            entrypoint: Some(vec!["./srcds_run".to_string()]),
+            working_dir: Some("/home/louis/l4d2".to_string()),
             env: Some(env),
             exposed_ports: Some({
                 let mut ports = game_exposed_ports(profile.port);
@@ -641,45 +639,49 @@ impl DockerClient {
             self.start(name).await?;
         }
 
+        // Some engines ignore `+map` while Steam initializes and stay
+        // hibernating. Netcon is up early, so keep asking it to load the map
+        // until the server answers. Retrying matters: the first attempt can
+        // arrive before the console is ready and is discarded.
         let mut report = OnlineReport::default();
-        loop {
-            if wait_until_online(profile.port, ready_timeout).await {
-                report.online = true;
-                return Ok(report);
+        let ready_deadline = tokio::time::Instant::now() + ready_timeout;
+        let mut map_sent = false;
+        let mut map_sent_at = tokio::time::Instant::now();
+        let mut retried_map = false;
+        let mut online = false;
+        while tokio::time::Instant::now() < ready_deadline {
+            let address = std::net::SocketAddr::from(([127, 0, 0, 1], profile.port));
+            if crate::status::query(address).await.map.is_some() {
+                online = true;
+                break;
             }
-            // If the engine is stuck in Steam initialization, restarting only
-            // burns another (rate-limited) Steam login. Wait and retry instead.
-            if let Ok(logs) = self.logs(name, 200).await
-                && is_steam_stall(&logs)
+            if map_sent && !retried_map && map_sent_at.elapsed() > Duration::from_secs(25) {
+                // Give a stalled load one more push, but never loop reloads.
+                map_sent = false;
+                retried_map = true;
+            }
+            if !map_sent
+                && crate::rcon::load_map_netcon(&profile.map, &profile.game_mode)
+                    .await
+                    .is_ok()
             {
-                report.steam_waits += 1;
-                if report.steam_waits > STEAM_WAIT_ROUNDS {
-                    return Ok(report);
-                }
-                progress(format!(
-                    "Steam is not answering yet, waiting and retrying automatically ({}/{})",
-                    report.steam_waits, STEAM_WAIT_ROUNDS
-                ));
-                continue;
+                map_sent = true;
+                map_sent_at = tokio::time::Instant::now();
             }
-            match next_online_step(report.restarts, report.recreates) {
-                OnlineStep::Restart => {
-                    report.restarts += 1;
-                    progress("server is not answering yet, restarting automatically".to_string());
-                    self.restart(name).await?;
-                }
-                OnlineStep::Recreate => {
-                    report.recreates += 1;
-                    progress(
-                        "restart did not help, recreating the container automatically".to_string(),
-                    );
-                    self.remove(name).await?;
-                    self.create_server(profile, paths).await?;
-                    self.start(name).await?;
-                }
-                OnlineStep::GiveUp => return Ok(report),
-            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        if online {
+            report.online = true;
+            return Ok(report);
+        }
+
+        if let Ok(logs) = self.logs(name, 200).await
+            && is_steam_stall(&logs)
+        {
+            report.steam_waits = 1;
+            progress("Steam is not answering yet".to_string());
+        }
+        Ok(report)
     }
 
     pub async fn logs(&self, name: &str, tail: usize) -> Result<String> {
@@ -743,6 +745,45 @@ pub fn extra_args_for(profile: &ServerProfile) -> String {
     extra
 }
 
+/// Arguments for `srcds_run` when the app launches the server directly.
+///
+/// The upstream entrypoint runs SteamCMD `app_update` before every start,
+/// which costs up to a minute even though the game files already live in the
+/// image. Bypassing the entrypoint keeps the one-click start in seconds.
+pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "+sv_logecho".into(),
+        "1".into(),
+        "+hostname".into(),
+        profile.hostname.clone(),
+        "+sv_region".into(),
+        "255".into(),
+        "+motd_enabled".into(),
+        u8::from(profile.motd_enabled).to_string(),
+    ];
+    args.extend(
+        extra_args_for(profile)
+            .split_whitespace()
+            .map(str::to_string),
+    );
+    args.extend([
+        "-port".to_string(),
+        profile.port.to_string(),
+        "-netconport".to_string(),
+        crate::rcon::NETCON_PORT.to_string(),
+        "-netconpassword".to_string(),
+        crate::rcon::NETCON_PASSWORD.to_string(),
+    ]);
+    // `+map` must be last: the engine starts the level as soon as it sees it,
+    // and any `+` command placed after it may never be applied.
+    args.extend([
+        "+map".to_string(),
+        profile.map.clone(),
+        profile.game_mode.clone(),
+    ]);
+    args
+}
+
 fn game_port_bindings(port: u16) -> HashMap<String, Option<Vec<PortBinding>>> {
     let host_port = port.to_string();
     let binding = vec![PortBinding {
@@ -787,11 +828,11 @@ pub fn launch_desktop() -> Result<()> {
 }
 
 /// How long to wait for the game to answer A2S before a recovery step.
-pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(150);
+pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// How many extra readiness windows to wait through while Steam is not
 /// answering before giving up. Each round is `ONLINE_TIMEOUT` long.
-pub const STEAM_WAIT_ROUNDS: u8 = 6;
+pub const STEAM_WAIT_ROUNDS: u8 = 0;
 
 /// Recovery step after the server did not answer within the readiness timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -946,6 +987,49 @@ mod tests {
         assert!(
             !extra.contains("+exec"),
             "exec before -game stalls the server before Host_NewGame"
+        );
+    }
+
+    #[test]
+    fn srcds_args_launch_the_map_and_the_profile_tickrate() {
+        let profile = ServerProfile {
+            map: "c8m1_apartment".to_string(),
+            game_mode: "survival".to_string(),
+            tickrate: 100,
+            port: 27016,
+            extra_args: "-tickrate 30".to_string(),
+            ..Default::default()
+        };
+        let args = srcds_args(&profile);
+        assert_eq!(args.first().map(String::as_str), Some("+sv_logecho"));
+        assert!(
+            args.windows(3).any(|pair| pair[0] == "+map"
+                && pair[1] == "c8m1_apartment"
+                && pair[2] == "survival"),
+            "the direct launch must pass the map and mode as separate +map arguments"
+        );
+        assert_eq!(
+            args.iter().filter(|arg| *arg == "+map").count(),
+            1,
+            "the map must be started exactly once"
+        );
+        assert_eq!(args.iter().filter(|arg| *arg == "-tickrate").count(), 1);
+        assert!(args.contains(&"100".to_string()));
+        assert!(!args.iter().any(|arg| arg == "30"), "stale tickrate leaked");
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "+exec" || arg.contains("server.cfg")),
+            "srcds executes server.cfg itself on map start"
+        );
+        let map_at = args.iter().position(|arg| arg == "+map").unwrap();
+        let maxplayers_at = args
+            .iter()
+            .position(|arg| arg == "+maxplayers")
+            .expect("maxplayers must be passed");
+        assert!(
+            maxplayers_at < map_at,
+            "+ commands after +map are ignored; maxplayers must come first"
         );
     }
 

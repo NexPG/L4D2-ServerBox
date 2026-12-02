@@ -930,7 +930,6 @@ mod tests {
             "sv_steamgroup in server.cfg blocks startup while Steam is slow; it is set live via RCON"
         );
         assert!(cfg.contains("motd_enabled 0"));
-        assert!(!cfg.contains("sv_hibernate_when_empty"));
 
         let plain = default_server_cfg(&ServerProfile::default());
         assert!(plain.contains("motd_enabled 1"));

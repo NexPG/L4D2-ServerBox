@@ -14,7 +14,6 @@ use serverbox_core::addons::{self, AddonEntry};
 use serverbox_core::catalog::{self, Campaign};
 use serverbox_core::config::{self, AppConfig, AppPaths, ServerProfile};
 use serverbox_core::docker::{self, DockerClient, ResourceStats};
-use serverbox_core::net;
 use serverbox_core::status::{self, QueryStatus};
 use serverbox_core::{Error, Result, rcon, steam};
 
@@ -59,6 +58,10 @@ struct Snapshot {
     crash: bool,
     /// A2S round trip to the local server, in milliseconds.
     ping_ms: Option<u32>,
+    /// `sv_tickrate` reported by the running server.
+    tickrate: Option<u8>,
+    /// The engine is stuck in Steam initialization before loading the map.
+    steam_stall: bool,
 }
 
 struct ServerBoxApp {
@@ -122,7 +125,6 @@ struct ServerBoxApp {
     server_client_only_scanned: bool,
     map_pack_titles: Vec<String>,
     campaign_scan_done: bool,
-    vpn_adapters: Vec<String>,
     addon_titles: HashMap<String, String>,
     selected_game: HashSet<String>,
     selected_server: HashSet<String>,
@@ -297,7 +299,6 @@ impl ServerBoxApp {
             server_client_only_scanned: false,
             map_pack_titles: Vec::new(),
             campaign_scan_done: false,
-            vpn_adapters: net::active_vpn_adapters(),
             addon_titles: HashMap::new(),
             selected_game: HashSet::new(),
             selected_server: HashSet::new(),
@@ -417,6 +418,7 @@ impl ServerBoxApp {
         };
         let name = self.profile.container_name.clone();
         let port = self.profile.port;
+        let rcon_password = self.profile.rcon_password.clone();
         self.runtime.spawn(async move {
             let snapshot = tokio::time::timeout(Duration::from_secs(4), async {
                 let created = docker.exists(&name).await;
@@ -451,6 +453,16 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
+                let tickrate = if query.map.is_some() {
+                    rcon::command("127.0.0.1", port, &rcon_password, "sv_tickrate")
+                        .await
+                        .ok()
+                        .and_then(|reply| rcon::parse_tickrate(&reply))
+                } else {
+                    None
+                };
+                let steam_stall =
+                    query.map.is_none() && logs.as_deref().is_some_and(docker::is_steam_stall);
                 let install = logs.as_deref().and_then(docker::steamcmd_progress);
                 let crash = logs.as_deref().is_some_and(|logs| {
                     logs.contains("pure virtual method called")
@@ -471,6 +483,8 @@ impl ServerBoxApp {
                     published_port,
                     crash,
                     ping_ms,
+                    tickrate,
+                    steam_stall,
                 }
             })
             .await
@@ -1651,7 +1665,7 @@ impl ServerBoxApp {
         }
         self.refresh_config_files();
         self.saved_config_text = old_config_text;
-        self.status = format!("{tick} tick preset staged - click Save to apply");
+        self.status = format!("{tick} tick preset applied");
     }
 
     fn refresh_config_files(&mut self) {
@@ -2284,8 +2298,9 @@ impl ServerBoxApp {
             )
         } else if running && self.snapshot.query.map.is_none() {
             (
-                "Server is starting…".to_string(),
-                "Waiting for the game to answer. The first start can take a minute.".to_string(),
+                "Waiting for Steam…".to_string(),
+                "The server process is up. Steam has to accept its login before the map loads."
+                    .to_string(),
                 WARNING,
             )
         } else if running {
@@ -2422,6 +2437,49 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
+            if self.snapshot.state == "running"
+                && self.snapshot.query.map.is_some()
+                && let Some(actual) = self.snapshot.tickrate
+                && actual != self.profile.tickrate
+            {
+                let expected = self.profile.tickrate;
+                egui::Frame::default()
+                    .fill(WARNING.gamma_multiply(0.10))
+                    .stroke(egui::Stroke::new(1.0, WARNING.gamma_multiply(0.45)))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, WARNING, 9.0);
+                            ui.add_space(4.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Tickrate mismatch: {expected} tick configured, {actual} tick running"
+                                    ))
+                                    .strong()
+                                    .color(WARNING),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "The tickrate is a launch option, so the container must be recreated to apply it.",
+                                        )
+                                        .size(11.5)
+                                        .color(MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            right_aligned(ui, |ui| {
+                                if ui.add(primary_button("Recreate now")).clicked() {
+                                    self.recreate_docker_container();
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(8.0);
+            }
             if self.pull_active || self.pull_total > 0 {
                 ui.add_space(8.0);
                 let fraction = if self.pull_total == 0 {
@@ -2448,19 +2506,16 @@ impl ServerBoxApp {
                     )),
                 );
             }
-            if !self.vpn_adapters.is_empty()
-                && self.snapshot.state == "running"
+            if self.snapshot.state == "running"
                 && self.snapshot.query.map.is_none()
+                && self.snapshot.steam_stall
             {
                 ui.add_space(8.0);
                 notice_card(
                     ui,
                     WARNING,
-                    "VPN is active",
-                    &format!(
-                        "{} may block the Steam connection the server needs. Turn the VPN off or add Docker to its split tunneling.",
-                        self.vpn_adapters.join(", ")
-                    ),
+                    "Waiting for Steam — nothing is downloading",
+                    "The server process is up, but Steam has not accepted its login yet, so the map cannot load. Anonymous logins are rate-limited; wait a few minutes or restart Docker Desktop.",
                 );
             }
             ui.add_space(12.0);
@@ -3311,6 +3366,7 @@ impl ServerBoxApp {
                         );
                     if setup30.clicked() {
                         self.stage_tickrate_preset(30);
+                        self.save_profile();
                     }
                     ui.add_space(6.0);
                     let recommended = if current == 100 {
@@ -3328,6 +3384,7 @@ impl ServerBoxApp {
                         );
                     if setup100.clicked() {
                         self.stage_tickrate_preset(100);
+                        self.save_profile();
                     }
                     let installed = serverbox_core::tickrate::is_100tick_installed(
                         &self.paths,
@@ -3828,7 +3885,7 @@ impl ServerBoxApp {
             });
             ui.add_space(8.0);
 
-            let height = (ui.available_height() - 8.0).max(260.0);
+            let height = (ui.available_height() - 28.0).max(260.0);
             egui::Frame::default()
                 .fill(ui.visuals().extreme_bg_color)
                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)

@@ -111,9 +111,19 @@ pub fn vpn_adapters(interfaces: &[LanInterface]) -> Vec<String> {
         .iter()
         .filter(|interface| {
             let lower = interface.name.to_ascii_lowercase();
-            ["vpn", "wireguard", "tun", "tap", "wintun", "openvpn"]
-                .iter()
-                .any(|hint| lower.contains(hint))
+            [
+                "vpn",
+                "wireguard",
+                "tun",
+                "tap",
+                "wintun",
+                "openvpn",
+                "tailscale",
+                "zerotier",
+                "nordlynx",
+            ]
+            .iter()
+            .any(|hint| lower.contains(hint))
         })
         .map(|interface| interface.name.clone())
         .collect()
@@ -205,6 +215,21 @@ mod tests {
             pick_lan_ipv4(&interfaces),
             Some("10.20.30.40".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn vpn_adapters_matches_common_tunnels_without_hardcoding_a_brand() {
+        let interfaces = vec![
+            iface("Ethernet", "192.168.1.10"),
+            iface("WireGuard Tunnel", "10.0.0.2"),
+            iface("ProtonVPN TUN", "10.2.0.2"),
+            iface("Tailscale", "100.64.0.1"),
+        ];
+        let found = vpn_adapters(&interfaces);
+        assert!(found.contains(&"WireGuard Tunnel".to_string()));
+        assert!(found.contains(&"ProtonVPN TUN".to_string()));
+        assert!(found.contains(&"Tailscale".to_string()));
+        assert!(!found.contains(&"Ethernet".to_string()));
     }
 
     #[test]

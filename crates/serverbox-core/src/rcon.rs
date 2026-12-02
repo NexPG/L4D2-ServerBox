@@ -22,6 +22,58 @@ fn netcon_address() -> Result<SocketAddr> {
     Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, NETCON_PORT)))
 }
 
+/// Console command that starts a level in the requested mode.
+pub fn map_command(map: &str, mode: &str) -> String {
+    format!("map {map} {mode}")
+}
+
+/// Load the configured map through netcon.
+///
+/// Some engines ignore `+map` when Steam initialization is slow and stay
+/// hibernating until a map command arrives. Netcon is available early and
+/// loads the map immediately, which is what makes the first start fast.
+pub async fn load_map_netcon(map: &str, mode: &str) -> Result<()> {
+    let address = netcon_address()?;
+    let mut stream = TcpStream::connect(address)
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon connect: {e}")))?;
+    stream
+        .write_all(format!("PASS {NETCON_PASSWORD}\n").as_bytes())
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon pass: {e}")))?;
+    sleep(Duration::from_millis(150)).await;
+    // The TCP port is proxied before the console is ready. Probe it, otherwise
+    // the map command is silently discarded.
+    stream
+        .write_all(b"echo SB_READY\n")
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon probe: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::Rcon(e.to_string()))?;
+    let mut probe = [0u8; 512];
+    let ready = timeout(Duration::from_millis(800), stream.read(&mut probe))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .is_some_and(|read| String::from_utf8_lossy(&probe[..read]).contains("SB_READY"));
+    if !ready {
+        return Err(Error::Rcon("netcon console is not ready".into()));
+    }
+    stream
+        .write_all(format!("{}\n", map_command(map, mode)).as_bytes())
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon map: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::Rcon(e.to_string()))?;
+    // Give the engine a moment to enter the level before the caller polls.
+    sleep(Duration::from_millis(250)).await;
+    Ok(())
+}
+
 /// Set `rcon_password` through the Source netcon console and verify it.
 ///
 /// The left4devops image adds literal quotes to `RCON_PASSWORD`, and srcds
@@ -192,7 +244,7 @@ fn response_is_error(response: &str) -> bool {
 
 async fn wait_for_map(address: &str, port: u16, password: &str, map: &str) -> Result<()> {
     let map = map.to_ascii_lowercase();
-    for _ in 0..30 {
+    for _ in 0..10 {
         let status = command(address, port, password, "status")
             .await?
             .to_ascii_lowercase();
@@ -224,7 +276,15 @@ pub async fn initialize_after_start(
         return Ok(());
     }
     let mut last_error = String::new();
+    // Initialization must never hold the Start button hostage. After the map
+    // is online these settings are cheap; if the console is not ready, report
+    // it instead of retrying for minutes.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     for _ in 0..120 {
+        if tokio::time::Instant::now() >= deadline {
+            last_error = "initialization timed out".to_string();
+            break;
+        }
         if bootstrap_netcon(password).await.is_ok() {
             let mut map_error: Option<String> = None;
             let sm_active = if tickrate == 100 {
@@ -369,6 +429,20 @@ pub fn live_commands() -> &'static [&'static str] {
     ]
 }
 
+/// Parse the reply to `sv_tickrate`: `"sv_tickrate" = "100"`.
+pub fn parse_tickrate(response: &str) -> Option<u8> {
+    response.lines().find_map(|line| {
+        let line = line.trim();
+        if !line.starts_with("\"sv_tickrate\"") {
+            return None;
+        }
+        let start = line.find("= \"")? + 3;
+        let rest = &line[start..];
+        let end = rest.find('"')?;
+        rest[..end].parse().ok()
+    })
+}
+
 /// Live RCON command for the Steam group. An empty value or `0` disables it,
 /// which is the default: a group makes the server depend on Steam matchmaking.
 pub fn steam_group_command(group: &str) -> String {
@@ -381,6 +455,23 @@ pub fn steam_group_command(group: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn map_command_starts_the_requested_level_and_mode() {
+        assert_eq!(
+            map_command("c8m1_apartment", "survival"),
+            "map c8m1_apartment survival"
+        );
+    }
+
+    #[test]
+    fn parses_tickrate_from_rcon_reply() {
+        let reply = "\"sv_maxupdaterate\" = \"30\"\n\"sv_tickrate\" = \"100\"\n";
+        assert_eq!(parse_tickrate(reply), Some(100));
+        assert_eq!(parse_tickrate("\"sv_tickrate\" = \"30\""), Some(30));
+        assert_eq!(parse_tickrate("Unknown command \"sv_tickrate\""), None);
+        assert_eq!(parse_tickrate(""), None);
+    }
 
     #[test]
     fn steam_group_command_disables_on_empty_or_zero() {

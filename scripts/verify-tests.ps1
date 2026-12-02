@@ -172,6 +172,20 @@ $cases = @(
         Why = 'consistency checking kicks players who use custom addons'
     },
     @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '"+map".into(),'
+        Replace = '"+exec".into(),'
+        Test = 'docker::tests::srcds_args_launch_the_map_and_the_profile_tickrate'
+        Why = 'the direct launch must pass +map, not an early +exec'
+    },
+    @{
+        File = 'crates/serverbox-core/src/rcon.rs'
+        Find = 'if !line.starts_with("\"sv_tickrate\"") {'
+        Replace = 'if false {'
+        Test = 'rcon::tests::parses_tickrate_from_rcon_reply'
+        Why = 'the overview must detect a running tickrate that differs from the profile'
+    },
+    @{
         File = 'crates/serverbox-core/src/rcon.rs'
         Find = '_ => "sv_steamgroup 0".to_string(),'
         Replace = '_ => "sv_steamgroup 1".to_string(),'
