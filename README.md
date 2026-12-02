@@ -26,7 +26,7 @@
 - **Addon sync** from your installed game: one click copies the whole library (maps and cosmetics), real Workshop titles, artwork, progress, per-addon disable and an advanced file view.
 - **MOTD editor** with HTML preview, uploaded images and an enable/disable switch stored in `server.cfg`.
 - **Two-way config sync** — values you change in the GUI are written to `server.cfg`, and edits made in the text file appear in the GUI.
-- **RCON console** with history and self-healing authentication; A2S status (map, players, CPU, RAM).
+- **RCON console** with history and self-healing authentication; live map and players over A2S, CPU and RAM from Docker.
 - **Resource-efficient** — roughly 0% CPU at idle, ~100 MB RAM. Safe to leave running on a weak PC.
 - **CLI parity** — every feature is available in `serverbox-cli` for scripts and future MCP/agent use.
 
@@ -34,21 +34,21 @@
 
 ### Overview
 
-Server health at a glance: a status card at the top says whether the server is running, shows the connect address with one-click copy, and offers the single next action (start, stop, set up, or start Docker). Below it: map, players, CPU/RAM with a compact graph, and quick settings for the most-used values.
+Server health at a glance: a status card at the top says whether the server is running, shows the connect address with one-click copy and the single next action (start, stop, set up, or start Docker). Below it: players, the authoritative tickrate, CPU/RAM, and quick settings. While the server runs, the same card shows the real mode and difficulty (Campaign, Versus, Survival, Scavenge; Easy/Normal/Advanced/Expert) and a **Use these** button that copies the running map, mode and difficulty into the saved profile.
 
 ![Overview](docs/screenshots/overview.png)
 
 ### Server
 
-Container settings, RAM/CPU/disk limits, RCON password (with hold-to-reveal), Steam group, and container create/remove. Resource hints explain that 30 tick without addons needs about 1 core, 30 tick with many addons about 2, and 100 tick is mostly one simulation thread — a high single-thread clock matters more than core count.
+Container settings, RAM/CPU/disk limits, RCON password (with hold-to-reveal), Steam group and an optional Game Server Login Token, plus **Stop**, **Restart** and **Remove**. The CPU affinity picker chooses the last performance cores by default (last two P-cores on hybrid Intel) and lets you pick individual threads within the chosen physical cores. The page also explains what to do after a **No Steam logon** kick. Resource hints explain that 30 tick without addons needs about 1 core, 30 tick with many addons about 2, and 100 tick is mostly one simulation thread — a high single-thread clock matters more than core count.
 
 ![Server](docs/screenshots/server.png)
 
 ### Addons
 
-One button — **Sync all addons from my game** — makes the server match your game: every VPK is copied, including skins, HUD, models and sounds. The dedicated server mounts them the same way the client does, so cosmetic addons work; they are simply optional and cost some extra memory. The page tells you how many addons the server has, which of them contain maps, and how many are cosmetic.
+One button — **Sync all from my game** — makes the server match your game: every VPK is copied, including skins, HUD, models and sounds. The dedicated server mounts them the same way the client does, so cosmetic addons work; they are simply optional and cost some extra memory. The page tells you how many addons the server has, which of them contain maps, which ship VScripts, and how many are cosmetic.
 
-Unchecking **Advanced → an addon** actually disables it: the file is renamed to `*.vpk.disabled`, which the engine does not mount. Dropping a `.vpk` onto the page or using **Choose .vpk file** installs and enables it immediately.
+Unchecking **Advanced → an addon** actually disables it: the file is renamed to `*.vpk.disabled`, which the engine does not mount. Dropping a `.vpk` onto the page or using the file picker under **Addon tools and local folder** installs and enables it immediately.
 
 ![Addons](docs/screenshots/addons.png)
 
@@ -96,9 +96,20 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 Friends connect to `your-public-IP:<port>` where `<port>` is the port shown in the Server tab (new profiles use **27016**). Forward **UDP and TCP <port>** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
 
-The L4D2 client always binds UDP 27015 for its own listen socket, even when it is only joining a game. A dedicated server on the same PC therefore must not use 27015: it would receive the client's traffic and the game would fail with **Connection failed after 20 retries**. ServerBox reserves 27015 for the client and uses 27016 by default. Old profiles that still use 27015 are migrated automatically on startup, and the container is recreated on the new port. Connect with the LAN address shown in the app, never with `127.0.0.1`.
+The L4D2 client always binds UDP 27015 for its own listen socket, even when it is only joining a game. A dedicated server on the same PC therefore must not use 27015: it would receive the client's traffic and the game would fail with **Connection failed after 20 retries**. ServerBox reserves 27015 for the client and uses 27016 by default. Old profiles that still use 27015 are migrated automatically on startup, and the container is recreated on the new port. Connect with the LAN address shown in the app.
 
-If a client is rejected with **No Steam logon**, the most common cause is testing from the same Steam account that is already signed in to the game on the same machine (Steam session limit). Test with a different account or ask a friend to join. Also confirm `sv_lan 0` and `sv_allow_lobby_connect_only 0` are set (ServerBox manages them).
+### If a client is kicked with "No Steam logon"
+
+This is a Steam/Valve bug, not a server setting. The server log shows `STEAMAUTH: ... failure code 8` and drops the player; Valve tracks it as [Source-1-Games#7758](https://github.com/ValveSoftware/Source-1-Games/issues/7758) (dangling Steam ticket). It is triggered when a connect attempt is lost or retried: every retry creates a new Steam ticket, the server later validates an older one, and the player is kicked.
+
+What actually helps:
+
+1. **Fully restart L4D2 before connecting.** Closing only the server browser or pressing Disconnect is not enough.
+2. **Connect directly by IP** from the console instead of going through a lobby.
+3. **Do not retry while a heavy custom map is loading.** Wait for the loading screen; if it fails, restart the game before trying again.
+4. If retries happen automatically during slow loads, raise the client resend delay in the console: `cl_resend 20`. This makes the client wait longer between connect attempts, so it does not create several tickets for one slow load. The trade-off is that an actually unreachable server takes longer to report failure.
+
+ServerBox keeps `sv_lan 0`, VAC on and the standard online server settings; LAN mode and `-insecure` toggles are intentionally not offered.
 
 ### Why the ping is ~13 ms on the same PC
 
@@ -127,7 +138,7 @@ Measured on the reference PC through the same Docker-published port:
 
 The network path is sub-millisecond; the rest is the server's tick/frame handling. Raising `fps_max` or the tickrate only shaves the displayed number slightly at a CPU cost. Gameplay is tick-bound either way, and real local latency is under 1 ms.
 
-The Config tab includes **30 tick (casual)** and **Setup 100 tick (ideal)**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
+The Config tab includes **30 tick · casual** and **100 tick · recommended**. Setup applies a CR master-aligned 100 tick config, adds `-tickrate 100`, and installs required Linux components if missing: MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, and Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset). The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
 
 The 100 tick preset follows the settings published by the L4D2 competitive community and the Tickrate Enabler documentation: `sv_minrate`/`sv_maxrate` **100000**, `sv_minupdaterate`/`sv_maxupdaterate`/`sv_mincmdrate`/`sv_maxcmdrate` **100**, `net_splitpacket_maxrate` **100000** (= tickrate × 1000), `fps_max` **150**, `nb_update_frequency` **0.01**, `sv_client_min_interp_ratio`/`sv_client_max_interp_ratio` **0**, `sv_maxunlag` **0.35**, and `tick_door_speed 1.3` from the CR tickrate fixes. Doors and boomer vomit are the two known tickrate-sensitive behaviours; the door speed fix ships in the CR plugin set and `l4d2_vomit_fix` is installed with the components, so movement, horde logic and physics keep their intended timing at 100 tick.
 
