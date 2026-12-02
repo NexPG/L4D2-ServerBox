@@ -777,12 +777,25 @@ pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
         "255".into(),
         "+motd_enabled".into(),
         u8::from(profile.motd_enabled).to_string(),
+        "+sv_lan".into(),
+        u8::from(profile.lan_mode).to_string(),
     ];
+    if profile.lan_mode || profile.insecure {
+        // VAC off. Many "No Steam logon" reports disappear in insecure mode.
+        args.push("-insecure".into());
+    }
     args.extend(
         extra_args_for(profile)
             .split_whitespace()
             .map(str::to_string),
     );
+    let gslt = profile.gslt.trim();
+    if !profile.lan_mode && !gslt.is_empty() {
+        // A GSLT gives the server a stable Steam identity. This is the usual
+        // fix for "No Steam logon" when the client and server share one IP.
+        args.push("+sv_setsteamaccount".into());
+        args.push(gslt.to_string());
+    }
     args.extend([
         "-port".to_string(),
         profile.port.to_string(),
@@ -1048,6 +1061,47 @@ mod tests {
             maxplayers_at < map_at,
             "+ commands after +map are ignored; maxplayers must come first"
         );
+    }
+
+    #[test]
+    fn lan_mode_and_gslt_are_passed_to_the_launch() {
+        let lan = ServerProfile {
+            lan_mode: true,
+            gslt: "ABC123".to_string(),
+            ..Default::default()
+        };
+        let args = srcds_args(&lan);
+        assert!(args.contains(&"-insecure".to_string()));
+        assert!(args.contains(&"+sv_lan".to_string()));
+        assert!(args.contains(&"1".to_string()));
+        assert!(
+            !args.contains(&"+sv_setsteamaccount".to_string()),
+            "LAN mode does not use a Steam token"
+        );
+
+        let online = ServerProfile {
+            gslt: "ABC123".to_string(),
+            ..Default::default()
+        };
+        let args = srcds_args(&online);
+        assert!(!args.contains(&"-insecure".to_string()));
+        assert!(args.contains(&"+sv_setsteamaccount".to_string()));
+        assert!(args.contains(&"ABC123".to_string()));
+        let token = args
+            .iter()
+            .position(|arg| arg == "+sv_setsteamaccount")
+            .unwrap();
+        let map = args.iter().position(|arg| arg == "+map").unwrap();
+        assert!(
+            token < map,
+            "the token must be applied before the map starts"
+        );
+
+        let insecure = ServerProfile {
+            insecure: true,
+            ..Default::default()
+        };
+        assert!(srcds_args(&insecure).contains(&"-insecure".to_string()));
     }
 
     #[test]

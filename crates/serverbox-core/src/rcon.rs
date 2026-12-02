@@ -338,7 +338,6 @@ pub async fn initialize_after_start(
                 format!("hostname \"{hostname}\""),
                 // Direct connects from the in-game console are blocked by default.
                 "sv_allow_lobby_connect_only 0".to_string(),
-                "sv_lan 0".to_string(),
                 format!("motd_enabled {}", u8::from(motd_enabled)),
                 // Empty or 0 disables the group; sent live so startup never
                 // depends on Steam matchmaking.

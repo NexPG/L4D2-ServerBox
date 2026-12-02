@@ -1054,6 +1054,9 @@ impl ServerBoxApp {
                     || old.disk_gb != self.profile.disk_gb
                     || old.cpu_cores != self.profile.cpu_cores
                     || old.cpu_set != self.profile.cpu_set
+                    || old.lan_mode != self.profile.lan_mode
+                    || old.insecure != self.profile.insecure
+                    || old.gslt != self.profile.gslt
                     || old_image != self.config.image;
                 let docker_update_needed = old.memory_mb != self.profile.memory_mb;
                 let live_rcon_needed = old.hostname != self.profile.hostname
@@ -1896,6 +1899,9 @@ impl ServerBoxApp {
                 || p.rcon_password != s.rcon_password
                 || p.steam_group != s.steam_group
                 || p.motd_enabled != s.motd_enabled
+                || p.lan_mode != s.lan_mode
+                || p.insecure != s.insecure
+                || p.gslt != s.gslt
                 || p.port != s.port,
         );
         set_dirty(
@@ -2887,6 +2893,53 @@ impl ServerBoxApp {
                     help(
                         ui,
                         "Optional. Applied live after the server starts and only affects browser/group listing. Empty or 0 disables it; the server stays visible on the LAN.",
+                    );
+                });
+                ui.add_space(6.0);
+                field_row(ui, "Game server token", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.gslt)
+                            .desired_width(300.0)
+                            .hint_text("optional GSLT"),
+                    );
+                    help(
+                        ui,
+                        "Steam Game Server Login Token. Strongly recommended when the game client runs on the same PC/IP as the server: it fixes intermittent 'No Steam logon' kicks and makes the server visible. One token per server.",
+                    );
+                    external_link(
+                        self,
+                        ui,
+                        "Get a token",
+                        "https://steamcommunity.com/dev/managegameservers",
+                    );
+                });
+                ui.add_space(4.0);
+                field_row(ui, "LAN mode", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.profile.lan_mode,
+                            "No Steam authentication, no VAC",
+                        )
+                        .changed()
+                    {
+                        self.dirty.insert("servers".to_string());
+                    }
+                    help(
+                        ui,
+                        "For playing on the same network: the server does not contact Steam for authentication and VAC is off. Connect with the LAN address, not through the public IP or Steam lobby. Steam browser listing is unavailable in this mode.",
+                    );
+                });
+                ui.add_space(4.0);
+                field_row(ui, "Disable VAC", |ui| {
+                    if ui
+                        .checkbox(&mut self.profile.insecure, "Insecure mode (-insecure)")
+                        .changed()
+                    {
+                        self.dirty.insert("servers".to_string());
+                    }
+                    help(
+                        ui,
+                        "Keeps a normal online server (Steam listing and lobby) but turns VAC off. Many players report that 'No Steam logon' kicks stop in insecure mode. Friends can still join through Steam or by direct connect.",
                     );
                 });
                 ui.add_space(8.0);

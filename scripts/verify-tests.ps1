@@ -53,6 +53,20 @@ $cases = @(
         Why = 'the runtime image must bake the current 32-bit libstdc++'
     },
     @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'args.push("-insecure".into());'
+        Replace = 'args.push("-insecure-disabled".into());'
+        Test = 'docker::tests::lan_mode_and_gslt_are_passed_to_the_launch'
+        Why = 'LAN mode must launch srcds with -insecure'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'u8::from(profile.lan_mode),'
+        Replace = '0u8,'
+        Test = 'config::tests::lan_mode_is_written_to_and_read_from_the_cfg'
+        Why = 'LAN mode must be written as sv_lan 1'
+    },
+    @{
         File = 'crates/serverbox-core/src/tickrate.rs'
         Find = 'has_mm && has_sm && has_tick && has_fixes'
         Replace = 'true'
