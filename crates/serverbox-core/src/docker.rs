@@ -804,6 +804,10 @@ pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
         "-netconpassword".to_string(),
         crate::rcon::NETCON_PASSWORD.to_string(),
     ]);
+    // The mode must be active before the level starts. server.cfg is executed
+    // after the map loads, so setting mp_gamemode there is too late: survival
+    // and scavenge would run a coop map with no director.
+    args.extend(["+mp_gamemode".to_string(), profile.game_mode.clone()]);
     // `+map` must be last: the engine starts the level as soon as it sees it,
     // and any `+` command placed after it may never be applied.
     args.extend([
@@ -1046,6 +1050,13 @@ mod tests {
         assert_eq!(args.iter().filter(|arg| *arg == "-tickrate").count(), 1);
         assert!(args.contains(&"100".to_string()));
         assert!(!args.iter().any(|arg| arg == "30"), "stale tickrate leaked");
+        let mode_at = args
+            .iter()
+            .position(|arg| arg == "+mp_gamemode")
+            .expect("the mode must be set before the map");
+        assert_eq!(args[mode_at + 1], "survival");
+        let map_at = args.iter().position(|arg| arg == "+map").unwrap();
+        assert!(mode_at < map_at, "mp_gamemode must come before +map");
         assert!(
             !args
                 .iter()

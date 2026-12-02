@@ -440,18 +440,25 @@ impl ServerBoxApp {
         let port = self.profile.port;
         let rcon_password = self.profile.rcon_password.clone();
         self.runtime.spawn(async move {
-            let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
-                let created = docker.exists(&name).await;
+            let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
+                let created = tokio::time::timeout(Duration::from_secs(2), docker.exists(&name))
+                    .await
+                    .unwrap_or(false);
                 let state = if created {
-                    docker
-                        .state(&name)
+                    tokio::time::timeout(Duration::from_secs(2), docker.state(&name))
                         .await
-                        .unwrap_or_else(|_| "unknown".to_string())
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .unwrap_or_else(|| "unknown".to_string())
                 } else {
                     "not created".to_string()
                 };
                 let resources = if created {
-                    docker.resource_stats(&name).await.unwrap_or_default()
+                    tokio::time::timeout(Duration::from_secs(3), docker.resource_stats(&name))
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .unwrap_or_default()
                 } else {
                     ResourceStats::default()
                 };
@@ -459,7 +466,10 @@ impl ServerBoxApp {
                 let query = match format!("127.0.0.1:{port}").parse() {
                     Ok(address) => {
                         let started = Instant::now();
-                        let query = status::query(address).await;
+                        let query =
+                            tokio::time::timeout(Duration::from_secs(2), status::query(address))
+                                .await
+                                .unwrap_or_default();
                         ping_ms = query
                             .map
                             .is_some()
@@ -468,8 +478,14 @@ impl ServerBoxApp {
                     }
                     Err(_) => QueryStatus::default(),
                 };
-                let logs = if created {
-                    docker.logs(&name, 80).await.ok()
+                // Logs are only needed while the map is not up (Steam stall /
+                // install progress). Fetching them for a busy server slows the
+                // whole snapshot and makes the Overview go stale.
+                let logs = if created && query.map.is_none() {
+                    tokio::time::timeout(Duration::from_secs(1), docker.logs(&name, 80))
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
                 } else {
                     None
                 };
@@ -479,15 +495,15 @@ impl ServerBoxApp {
                     let probe = async {
                         let (tick, mode) = tokio::join!(
                             rcon::command("127.0.0.1", port, &rcon_password, "sv_tickrate"),
-                            rcon::command("127.0.0.1", port, &rcon_password, "mp_gamemode"),
+                            rcon::command("127.0.0.1", port, &rcon_password, "sm_cvar mp_gamemode"),
                         );
                         (
                             tick.ok().and_then(|reply| rcon::parse_tickrate(&reply)),
                             mode.ok()
-                                .and_then(|reply| rcon::parse_cvar(&reply, "mp_gamemode")),
+                                .and_then(|reply| rcon::parse_sm_cvar_string(&reply)),
                         )
                     };
-                    tokio::time::timeout(Duration::from_secs(3), probe)
+                    tokio::time::timeout(Duration::from_secs(2), probe)
                         .await
                         .unwrap_or((None, None))
                 } else {
@@ -502,7 +518,11 @@ impl ServerBoxApp {
                         || logs.contains("Aborted")
                 });
                 let published_port = if created {
-                    docker.published_game_port(&name).await.ok().flatten()
+                    tokio::time::timeout(Duration::from_secs(2), docker.published_game_port(&name))
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .flatten()
                 } else {
                     None
                 };
@@ -2350,17 +2370,7 @@ impl ServerBoxApp {
         } else if running {
             (
                 "Server is running — ready to play".to_string(),
-                format!(
-                    "Map {} • {}/{} players • {} tick",
-                    self.snapshot
-                        .query
-                        .map
-                        .as_deref()
-                        .unwrap_or(&self.profile.map),
-                    self.snapshot.query.players.unwrap_or(0),
-                    self.profile.max_players,
-                    self.profile.tickrate
-                ),
+                "Players can connect now.".to_string(),
                 SUCCESS,
             )
         } else {
@@ -2387,45 +2397,51 @@ impl ServerBoxApp {
                             egui::Label::new(egui::RichText::new(subtitle).size(12.5).color(MUTED))
                                 .wrap(),
                         );
-                        if running {
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
-                                        .monospace()
-                                        .size(16.0)
-                                        .strong(),
-                                );
-                                if ui.button("Copy address").clicked() {
-                                    let endpoint = copy_endpoint(&self.ip, self.profile.port);
-                                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                        let _ = clipboard.set_text(endpoint.clone());
-                                    }
-                                    ui.ctx().copy_text(endpoint);
-                                    self.copy_toast = Some(Instant::now());
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
+                                    .monospace()
+                                    .size(16.0)
+                                    .strong(),
+                            );
+                            if ui.button("Copy address").clicked() {
+                                let endpoint = copy_endpoint(&self.ip, self.profile.port);
+                                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                    let _ = clipboard.set_text(endpoint.clone());
                                 }
-                                if self
-                                    .copy_toast
-                                    .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
-                                {
-                                    ui.colored_label(SUCCESS, "Copied");
-                                }
-                                if let Some(ping) = self.snapshot.ping_ms {
-                                    ui.add_space(8.0);
-                                    let (text, tint) = if ping > 5 {
-                                        (format!("response {ping} ms"), WARNING)
-                                    } else {
-                                        (format!("response {ping} ms"), SUCCESS)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(text).small().color(tint),
-                                    )
+                                ui.ctx().copy_text(endpoint);
+                                self.copy_toast = Some(Instant::now());
+                            }
+                            if self
+                                .copy_toast
+                                .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                            {
+                                ui.colored_label(SUCCESS, "Copied");
+                            }
+                            if ui
+                                .button("Change port")
+                                .on_hover_text(
+                                    "Change the published game port. 27015 is reserved for the L4D2 client.",
+                                )
+                                .clicked()
+                            {
+                                self.port_popup = true;
+                                self.port_edit = self.profile.port.to_string();
+                            }
+                            if let Some(ping) = self.snapshot.ping_ms {
+                                ui.add_space(8.0);
+                                let (text, tint) = if ping > 5 {
+                                    (format!("response {ping} ms"), WARNING)
+                                } else {
+                                    (format!("response {ping} ms"), SUCCESS)
+                                };
+                                ui.label(egui::RichText::new(text).small().color(tint))
                                     .on_hover_text(
                                         "A2S round trip: two network trips plus the server's own frame time. Locally the network part is under 1 ms, so this is mostly server tick time.",
                                     );
-                                }
-                            });
-                        }
+                            }
+                        });
                     });
 
                     right_aligned(ui, |ui| {
@@ -2561,9 +2577,7 @@ impl ServerBoxApp {
             }
             ui.add_space(12.0);
             self.metrics_row(ui);
-            ui.add_space(16.0);
-            self.endpoint_card(ui);
-            ui.add_space(4.0);
+            ui.add_space(12.0);
             self.quick_settings_card(ui);
         });
     }
@@ -2605,45 +2619,6 @@ impl ServerBoxApp {
             stat_tile(ui, width, "Players", &players, SUCCESS);
             stat_tile(ui, width, "CPU", &cpu, MUTED);
             stat_tile(ui, width, "RAM", &ram, MUTED);
-        });
-    }
-
-    fn endpoint_card(&mut self, ui: &mut egui::Ui) {
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("LAN ADDRESS").size(11.0).color(MUTED));
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
-                            .monospace()
-                            .size(17.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                });
-                right_aligned(ui, |ui| {
-                    if ui
-                        .button("Change port")
-                        .on_hover_text(
-                            "Change the published game port. 27015 is reserved for the L4D2 client.",
-                        )
-                        .clicked()
-                    {
-                        self.port_popup = true;
-                        self.port_edit = self.profile.port.to_string();
-                    }
-                });
-            });
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!(
-                    "Share this address with LAN players. The L4D2 client always binds UDP 27015, so ServerBox publishes the server on port {}. Do not use 127.0.0.1.",
-                    self.profile.port
-                ))
-                .size(11.5)
-                .color(MUTED),
-            );
         });
     }
 

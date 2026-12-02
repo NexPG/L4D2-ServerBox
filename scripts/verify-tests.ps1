@@ -187,6 +187,13 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/rcon.rs'
+        Find = 'let start = response.find(": \"")? + 3;'
+        Replace = 'let start = response.find(": \"")?;'
+        Test = 'rcon::tests::parses_sourcemod_string_cvars'
+        Why = 'the live game mode comes from sm_cvar mp_gamemode'
+    },
+    @{
+        File = 'crates/serverbox-core/src/rcon.rs'
         Find = 'if !line.starts_with(&prefix) {'
         Replace = 'if false {'
         Test = 'rcon::tests::parses_cvar_strings_from_rcon_replies'

@@ -443,6 +443,14 @@ pub fn parse_cvar(response: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Parse a SourceMod string cvar reply: `[SM] Value of cvar "x": "versus"`.
+pub fn parse_sm_cvar_string(response: &str) -> Option<String> {
+    let start = response.find(": \"")? + 3;
+    let rest = &response[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
 /// Parse the reply to `sv_tickrate`: `"sv_tickrate" = "100"`.
 pub fn parse_tickrate(response: &str) -> Option<u8> {
     parse_cvar(response, "sv_tickrate")?.parse().ok()
@@ -467,6 +475,15 @@ mod tests {
             map_command("c8m1_apartment", "survival"),
             "map c8m1_apartment survival"
         );
+    }
+
+    #[test]
+    fn parses_sourcemod_string_cvars() {
+        assert_eq!(
+            parse_sm_cvar_string("[SM] Value of cvar \"mp_gamemode\": \"survival\"\n"),
+            Some("survival".to_string())
+        );
+        assert_eq!(parse_sm_cvar_string("Unknown command"), None);
     }
 
     #[test]
