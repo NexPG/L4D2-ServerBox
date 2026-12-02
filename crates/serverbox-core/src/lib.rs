@@ -7,6 +7,7 @@
 pub mod addons;
 pub mod catalog;
 pub mod config;
+pub mod cpu;
 pub mod docker;
 pub mod error;
 pub mod jobs;
@@ -16,7 +17,7 @@ pub mod status;
 pub mod steam;
 pub mod tickrate;
 
-pub const VERSION: &str = "0.0.6-alpha";
+pub const VERSION: &str = "0.1.0-beta";
 pub const AUTHOR: &str = "NexPG";
 pub const REPOSITORY: &str = "https://github.com/NexPG/L4D2-ServerBox";
 
@@ -28,7 +29,7 @@ mod tests {
 
     #[test]
     fn version_is_current() {
-        assert_eq!(VERSION, "0.0.6-alpha");
+        assert_eq!(VERSION, "0.1.0-beta");
         assert_eq!(AUTHOR, "NexPG");
     }
 }

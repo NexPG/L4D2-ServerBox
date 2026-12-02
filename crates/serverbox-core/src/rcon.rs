@@ -429,18 +429,24 @@ pub fn live_commands() -> &'static [&'static str] {
     ]
 }
 
-/// Parse the reply to `sv_tickrate`: `"sv_tickrate" = "100"`.
-pub fn parse_tickrate(response: &str) -> Option<u8> {
+/// Read a quoted string cvar from an RCON reply.
+pub fn parse_cvar(response: &str, name: &str) -> Option<String> {
+    let prefix = format!("\"{name}\"");
     response.lines().find_map(|line| {
         let line = line.trim();
-        if !line.starts_with("\"sv_tickrate\"") {
+        if !line.starts_with(&prefix) {
             return None;
         }
         let start = line.find("= \"")? + 3;
         let rest = &line[start..];
         let end = rest.find('"')?;
-        rest[..end].parse().ok()
+        Some(rest[..end].to_string())
     })
+}
+
+/// Parse the reply to `sv_tickrate`: `"sv_tickrate" = "100"`.
+pub fn parse_tickrate(response: &str) -> Option<u8> {
+    parse_cvar(response, "sv_tickrate")?.parse().ok()
 }
 
 /// Live RCON command for the Steam group. An empty value or `0` disables it,
@@ -462,6 +468,14 @@ mod tests {
             map_command("c8m1_apartment", "survival"),
             "map c8m1_apartment survival"
         );
+    }
+
+    #[test]
+    fn parses_cvar_strings_from_rcon_replies() {
+        let reply = "\"sv_tickrate\" = \"100\"\n\"mp_gamemode\" = \"versus\"\n";
+        assert_eq!(parse_cvar(reply, "mp_gamemode"), Some("versus".into()));
+        assert_eq!(parse_cvar(reply, "sv_tickrate"), Some("100".into()));
+        assert_eq!(parse_cvar(reply, "missing"), None);
     }
 
     #[test]

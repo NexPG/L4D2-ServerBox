@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/serverbox-core", "crates/serverbox-cli", "apps/desktop"]
 
 [workspace.package]
-version = "0.0.6-alpha"
+version = "0.1.0-beta"
 edition = "2024"
 license = "GPL-3.0-only"
 authors = ["NexPG"]
@@ -21,6 +21,7 @@ futures-util = "0.3"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 if-addrs = "0.13"
+num_cpus = "1"
 egui = "0.37"
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 rfd = "0.18"

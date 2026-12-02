@@ -60,8 +60,12 @@ struct Snapshot {
     ping_ms: Option<u32>,
     /// `sv_tickrate` reported by the running server.
     tickrate: Option<u8>,
+    /// `mp_gamemode` reported by the running server.
+    live_mode: Option<String>,
     /// The engine is stuck in Steam initialization before loading the map.
     steam_stall: bool,
+    /// A Docker container scan actually completed (not a timeout fallback).
+    scan_ok: bool,
 }
 
 struct ServerBoxApp {
@@ -461,6 +465,14 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
+                let live_mode = if query.map.is_some() {
+                    rcon::command("127.0.0.1", port, &rcon_password, "mp_gamemode")
+                        .await
+                        .ok()
+                        .and_then(|reply| rcon::parse_cvar(&reply, "mp_gamemode"))
+                } else {
+                    None
+                };
                 let steam_stall =
                     query.map.is_none() && logs.as_deref().is_some_and(docker::is_steam_stall);
                 let install = logs.as_deref().and_then(docker::steamcmd_progress);
@@ -484,7 +496,9 @@ impl ServerBoxApp {
                     crash,
                     ping_ms,
                     tickrate,
+                    live_mode,
                     steam_stall,
+                    scan_ok: true,
                 }
             })
             .await
@@ -1018,9 +1032,9 @@ impl ServerBoxApp {
                     || old.rcon_password != self.profile.rcon_password
                     || old.steam_group != self.profile.steam_group
                     || old.disk_gb != self.profile.disk_gb
+                    || old.cpu_cores != self.profile.cpu_cores
                     || old_image != self.config.image;
-                let docker_update_needed = old.memory_mb != self.profile.memory_mb
-                    || old.cpu_cores != self.profile.cpu_cores;
+                let docker_update_needed = old.memory_mb != self.profile.memory_mb;
                 let live_rcon_needed = old.hostname != self.profile.hostname
                     || old.motd_enabled != self.profile.motd_enabled;
                 self.saved_profile = self.profile.clone();
@@ -2283,10 +2297,10 @@ impl ServerBoxApp {
                 "Start Docker Desktop once. ServerBox keeps everything else ready.".to_string(),
                 DANGER,
             )
-        } else if !self.snapshot_ready {
+        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
             (
-                "Checking the server…".to_string(),
-                "This takes a second on the first paint.".to_string(),
+                "Looking for an existing container…".to_string(),
+                "Docker is still starting up; checking what is already installed.".to_string(),
                 MUTED,
             )
         } else if !created {
@@ -2388,9 +2402,7 @@ impl ServerBoxApp {
                     });
 
                     right_aligned(ui, |ui| {
-                        if !self.snapshot_ready {
-                            ui.label(egui::RichText::new("Checking…").color(MUTED));
-                        } else if !self.docker_ok {
+                        if !self.docker_ok {
                             if ui.button("Retry").clicked() {
                                 self.check_docker();
                             }
@@ -2403,6 +2415,8 @@ impl ServerBoxApp {
                                     Err(error) => self.status = format!("Error: {error}"),
                                 }
                             }
+                        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
+                            ui.label(egui::RichText::new("Checking…").color(MUTED));
                         } else if !created {
                             if ui.add(primary_button("Create server")).clicked() {
                                 self.create_docker_container();
@@ -2613,6 +2627,50 @@ impl ServerBoxApp {
         card(ui, |ui| {
             section_label(ui, "Quick settings");
             ui.add_space(8.0);
+            if self.snapshot.state == "running"
+                && let Some(live_map) = self.snapshot.query.map.clone()
+            {
+                let live_mode = self.snapshot.live_mode.clone().unwrap_or_default();
+                let differs = live_map != self.profile.map
+                    || (!live_mode.is_empty() && live_mode != self.profile.game_mode);
+                ui.horizontal(|ui| {
+                    status_dot(ui, SUCCESS, 8.0);
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new("Now playing")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.label(egui::RichText::new(&live_map).strong());
+                    if !live_mode.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("· {live_mode}"))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                    if differs {
+                        right_aligned(ui, |ui| {
+                            if ui
+                                .small_button("Use these")
+                                .on_hover_text(
+                                    "Copy the map and mode that are running now into the saved settings",
+                                )
+                                .clicked()
+                            {
+                                self.profile.map = live_map.clone();
+                                if !live_mode.is_empty() {
+                                    self.profile.game_mode = live_mode.clone();
+                                }
+                                self.sync_campaign_indices();
+                                self.refresh_campaigns();
+                                self.dirty.insert("quick".to_string());
+                            }
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
             let map = self.profile.map.clone();
             ui.horizontal_top(|ui| {
                 self.map_preview(ui, &map);
@@ -2706,7 +2764,7 @@ impl ServerBoxApp {
                     }
                     help(
                         ui,
-                        "30 tick without addons: 1 core is enough. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count.",
+                        "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count.",
                     );
                 });
                 field_row(ui, "Disk", |ui| {
@@ -2812,7 +2870,9 @@ impl ServerBoxApp {
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        let (label, color) = if self.snapshot.created {
+                        let (label, color) = if !self.snapshot_ready || !self.snapshot.scan_ok {
+                            ("Looking for an existing container…", MUTED)
+                        } else if self.snapshot.created {
                             ("Container created", SUCCESS)
                         } else {
                             ("Container not created yet", DANGER)
@@ -2848,7 +2908,9 @@ impl ServerBoxApp {
                                     let action = if running { "stop" } else { "start" };
                                     self.docker_action(action, action);
                                 }
-                            } else if ui.add(primary_button("Create container")).clicked() {
+                            } else if self.snapshot.scan_ok
+                                && ui.add(primary_button("Create container")).clicked()
+                            {
                                 self.create_docker_container();
                             }
                         });
@@ -3743,7 +3805,10 @@ impl ServerBoxApp {
             );
 
             card(ui, |ui| {
+                let content_width = 300.0;
+                let pad = ((ui.available_width() - content_width) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
+                    ui.add_space(pad);
                     if let Some(icon) = self.app_icon_texture(ui.ctx()) {
                         ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(64.0, 64.0)));
                     }
@@ -3755,11 +3820,6 @@ impl ServerBoxApp {
                                 .color(MUTED),
                         );
                         ui.label(egui::RichText::new("by NexPG  ·  GPL-3.0-only").color(MUTED));
-                    });
-                    right_aligned(ui, |ui| {
-                        if ui.add(primary_button("GitHub")).clicked() {
-                            open_url(self, serverbox_core::REPOSITORY);
-                        }
                     });
                 });
             });

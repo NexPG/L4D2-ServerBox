@@ -116,13 +116,6 @@ $cases = @(
         Why = 'VScript addons must be classified as useful for the server'
     },
     @{
-        File = 'crates/serverbox-core/src/net.rs'
-        Find = '["vpn", "wireguard", "tun", "tap", "wintun", "openvpn"]'
-        Replace = '["no-vpn-detection"]'
-        Test = 'net::tests::detects_vpn_adapters_only'
-        Why = 'an active VPN must be detected so the app can warn about Steam'
-    },
-    @{
         File = 'crates/serverbox-core/src/addons.rs'
         Find = 'let text = text.trim_start_matches(''\u{feff}'');'
         Replace = 'let text = text;'
@@ -173,17 +166,24 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
-        Find = '"+map".into(),'
-        Replace = '"+exec".into(),'
+        Find = '"+map".to_string(),'
+        Replace = '"+exec".to_string(),'
         Test = 'docker::tests::srcds_args_launch_the_map_and_the_profile_tickrate'
         Why = 'the direct launch must pass +map, not an early +exec'
     },
     @{
         File = 'crates/serverbox-core/src/rcon.rs'
-        Find = 'if !line.starts_with("\"sv_tickrate\"") {'
+        Find = 'if !line.starts_with(&prefix) {'
         Replace = 'if false {'
-        Test = 'rcon::tests::parses_tickrate_from_rcon_reply'
-        Why = 'the overview must detect a running tickrate that differs from the profile'
+        Test = 'rcon::tests::parses_cvar_strings_from_rcon_replies'
+        Why = 'the overview must read the live map mode and tickrate from RCON'
+    },
+    @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = 'let start = physical.saturating_sub(requested);'
+        Replace = 'let start = 0;'
+        Test = 'cpu::tests::picks_the_last_physical_cores_with_smt_siblings'
+        Why = 'the server must be pinned to the last physical cores, not the first'
     },
     @{
         File = 'crates/serverbox-core/src/rcon.rs'

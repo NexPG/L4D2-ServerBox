@@ -490,7 +490,21 @@ impl DockerClient {
                 ]),
                 port_bindings: Some(port_bindings),
                 memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
-                nano_cpus: Some(i64::from(profile.cpu_cores) * 1_000_000_000),
+                // Pin the container to the last physical cores (plus their SMT
+                // siblings). The first cores stay free for Windows and the game.
+                cpuset_cpus: {
+                    let physical = num_cpus::get_physical() as u32;
+                    let logical = num_cpus::get() as u32;
+                    let cpuset =
+                        crate::cpu::last_cores_cpuset(profile.cpu_cores, physical, logical);
+                    (!cpuset.is_empty()).then_some(cpuset)
+                },
+                nano_cpus: {
+                    let physical = num_cpus::get_physical() as u32;
+                    let logical = num_cpus::get() as u32;
+                    let threads = crate::cpu::logical_threads(profile.cpu_cores, physical, logical);
+                    Some(i64::from(threads) * 1_000_000_000)
+                },
                 storage_opt: Some(HashMap::from([(
                     "size".to_string(),
                     format!("{}G", profile.disk_gb),
@@ -598,7 +612,12 @@ impl DockerClient {
 
         let body = ContainerUpdateBody {
             memory: Some(i64::from(memory_mb) * 1024 * 1024),
-            nano_cpus: Some(i64::from(cpu_cores) * 1_000_000_000),
+            nano_cpus: {
+                let physical = num_cpus::get_physical() as u32;
+                let logical = num_cpus::get() as u32;
+                let threads = crate::cpu::logical_threads(cpu_cores, physical, logical);
+                Some(i64::from(threads) * 1_000_000_000)
+            },
             ..ContainerUpdateBody::default()
         };
         self.inner.update_container(name, body).await?;
