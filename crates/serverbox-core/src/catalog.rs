@@ -290,40 +290,38 @@ pub fn campaigns_from_game(game_root: Option<&Path>) -> Vec<Campaign> {
     result
 }
 
-fn mode_map_ids(mode: &str) -> Option<&'static [&'static str]> {
-    // L4D2 can run almost any campaign map with survival or scavenge rules
-    // (the mode comes from `mp_gamemode`, not a fixed map list). Restricting
-    // the list hid valid chapters, so keep the full map pool for these modes.
-    let _ = mode;
-    None
+/// Make sure `campaigns` contains `map`, so the UI can show the map the user
+/// actually saved. Custom campaign VPKs are often incomplete (they may expose
+/// only one chapter), and dropping the saved map silently is worse than
+/// showing a synthetic chapter for it.
+pub fn ensure_campaign_for_map(campaigns: &mut Vec<Campaign>, map: &str) -> String {
+    let id = campaign_id(map);
+    if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.id == id) {
+        if !campaign.chapters.iter().any(|chapter| chapter.map == map) {
+            campaign.chapters.push(Chapter {
+                map: map.to_string(),
+                label: map.to_string(),
+            });
+        }
+    } else {
+        campaigns.push(Campaign {
+            id: id.clone(),
+            title: map.to_string(),
+            chapters: vec![Chapter {
+                map: map.to_string(),
+                label: map.to_string(),
+            }],
+        });
+    }
+    id
 }
 
-/// Filter campaigns to maps that support the selected game mode. Coop,
-/// versus and realism use all campaign maps; survival and scavenge use their
-/// dedicated map pools (plus any custom map whose name mentions the mode).
+/// Filter campaigns for the selected game mode. L4D2 runs survival and
+/// scavenge on the same campaign maps (the mode changes the rules, there are
+/// no separate map files), so every mode keeps the full map pool.
 pub fn campaigns_for_mode(campaigns: Vec<Campaign>, mode: &str) -> Vec<Campaign> {
-    let Some(allowed) = mode_map_ids(mode) else {
-        return campaigns;
-    };
-    let original = campaigns.clone();
-    let mut result: Vec<Campaign> = campaigns
-        .into_iter()
-        .filter_map(|mut campaign| {
-            campaign.chapters.retain(|chapter| {
-                allowed.contains(&chapter.map.as_str()) || chapter.map.contains(mode)
-            });
-            if campaign.chapters.is_empty() {
-                None
-            } else {
-                Some(campaign)
-            }
-        })
-        .collect();
-    if result.is_empty() {
-        return original;
-    }
-    result.sort_by_key(|campaign| campaign.id.clone());
-    result
+    let _ = mode;
+    campaigns
 }
 
 /// Official maps plus custom maps from the local game, de-duplicated.
@@ -575,6 +573,41 @@ pub fn campaigns_from_vpks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ensure_campaign_keeps_an_unknown_map_visible() {
+        let mut list = campaigns();
+        let id = ensure_campaign_for_map(&mut list, "wow_map1");
+        assert_eq!(id, "wow");
+        let campaign = list
+            .iter()
+            .find(|campaign| campaign.id == "wow")
+            .expect("an unknown map must get its own campaign entry");
+        assert!(
+            campaign
+                .chapters
+                .iter()
+                .any(|chapter| chapter.map == "wow_map1"),
+            "the saved map must stay selectable"
+        );
+    }
+
+    #[test]
+    fn ensure_campaign_adds_a_missing_chapter_to_a_known_campaign() {
+        let mut list = campaigns();
+        ensure_campaign_for_map(&mut list, "c1m9_custom");
+        let campaign = list
+            .iter()
+            .find(|campaign| campaign.id == "c1")
+            .expect("official campaign c1");
+        assert!(
+            campaign
+                .chapters
+                .iter()
+                .any(|chapter| chapter.map == "c1m9_custom"),
+            "a map from a known campaign must be appended instead of replaced"
+        );
+    }
 
     #[test]
     fn survival_keeps_all_chapters() {

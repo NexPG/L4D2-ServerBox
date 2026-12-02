@@ -54,17 +54,31 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
-        Find = 'args.push("-insecure".into());'
-        Replace = 'args.push("-insecure-disabled".into());'
-        Test = 'docker::tests::lan_mode_and_gslt_are_passed_to_the_launch'
-        Why = 'LAN mode must launch srcds with -insecure'
+        Find = 'if !gslt.is_empty() {'
+        Replace = 'if false {'
+        Test = 'docker::tests::gslt_is_passed_to_the_launch_before_the_map'
+        Why = 'a configured GSLT must be passed to srcds'
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = 'u8::from(profile.lan_mode),'
-        Replace = '0u8,'
-        Test = 'config::tests::lan_mode_is_written_to_and_read_from_the_cfg'
-        Why = 'LAN mode must be written as sv_lan 1'
+        Find = 'set_cfg_value(&text, "sv_lan", Some("0"))'
+        Replace = 'set_cfg_value(&text, "sv_lan", Some("1"))'
+        Test = 'config::tests::server_cfg_stays_online_for_internet_players'
+        Why = 'sv_lan must stay 0 so friends outside the LAN can join'
+    },
+    @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = 'raw / host_threads as f32 * allowed_threads as f32'
+        Replace = 'raw'
+        Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allowed_threads'
+        Why = 'Docker CPU percent must be scaled to the server thread count'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '"coop" => "Campaign".to_string(),'
+        Replace = '"coop" => "Coop".to_string(),'
+        Test = 'tests::live_mode_and_difficulty_labels_are_human_readable'
+        Why = 'the Overview must show Campaign, not the raw coop cvar'
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
@@ -103,6 +117,13 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'args.extend(["+map".to_string(), profile.map.clone()]);'
+        Replace = 'args.extend(["+map".to_string(), profile.map.clone(), profile.game_mode.clone()]);'
+        Test = 'docker::tests::srcds_args_launch_the_map_and_the_profile_tickrate'
+        Why = 'nothing may follow the +map argument or srcds ignores later + commands'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
         Find = 'if restarts < 1 {'
         Replace = 'if false {'
         Test = 'docker::tests::recovery_restarts_then_recreates_then_gives_up'
@@ -121,6 +142,20 @@ $cases = @(
         Replace = '&& true'
         Test = 'docker::tests::detects_a_steam_initialization_stall'
         Why = 'a server that reached VAC/map is not in a Steam stall'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'let id = campaign_id(map);'
+        Replace = 'let id = campaigns.first().map(|c| c.id.clone()).unwrap_or_default();'
+        Test = 'catalog::tests::ensure_campaign_keeps_an_unknown_map_visible'
+        Why = 'an unknown map must keep its own campaign instead of falling back to the first one'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'if !campaign.chapters.iter().any(|chapter| chapter.map == map) {'
+        Replace = 'if false {'
+        Test = 'catalog::tests::ensure_campaign_adds_a_missing_chapter_to_a_known_campaign'
+        Why = 'a map missing from a known campaign must be appended, not lost'
     },
     @{
         File = 'crates/serverbox-core/src/catalog.rs'

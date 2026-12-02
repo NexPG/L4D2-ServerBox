@@ -116,13 +116,7 @@ pub struct ServerProfile {
     pub steam_group: String,
     /// Show the message of the day when a player connects (`motd_enabled`).
     pub motd_enabled: bool,
-    /// LAN mode: `sv_lan 1` and `-insecure`, so the server does not use Steam
-    /// authentication. Intended for players on the same network.
-    pub lan_mode: bool,
-    /// Disable VAC (`-insecure`) without switching the server to LAN mode.
-    pub insecure: bool,
-    /// Optional Steam Game Server Login Token (`sv_setsteamaccount`). Strongly
-    /// recommended when the client and server share one public IP.
+    /// Optional Steam Game Server Login Token (`sv_setsteamaccount`).
     pub gslt: String,
     pub extra_args: String,
 }
@@ -146,8 +140,6 @@ impl Default for ServerProfile {
             rcon_password: String::new(),
             steam_group: String::new(),
             motd_enabled: true,
-            lan_mode: false,
-            insecure: false,
             gslt: String::new(),
             extra_args: String::new(),
         }
@@ -404,7 +396,7 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          hostname \"{hostname}\"\n\
          rcon_password \"{password}\"\n\
          sv_region 255\n\
-         sv_lan {}\n\
+         sv_lan 0\n\
          sv_allow_lobby_connect_only 0\n\
          sv_consistency 0\n\
          {}\n\
@@ -416,7 +408,6 @@ pub fn default_server_cfg(profile: &ServerProfile) -> String {
          sm_cvar sv_maxplayers {}\n\
          sv_timeout 65\n\
          // Tickrate is a launch option (-tickrate N), not a server.cfg convar.\n",
-        u8::from(profile.lan_mode),
         motd_cvar(profile.motd_enabled),
         profile.game_mode,
         profile.difficulty,
@@ -459,7 +450,6 @@ pub fn apply_cfg_to_profile(paths: &AppPaths, profile: &ServerProfile) -> Result
             "mp_gamemode" => result.game_mode = value.to_string(),
             "z_difficulty" => result.difficulty = value.to_string(),
             "motd_enabled" => result.motd_enabled = value.parse::<u8>().unwrap_or(1) != 0,
-            "sv_lan" => result.lan_mode = value.parse::<u8>().unwrap_or(0) != 0,
             "sv_steamgroup" => result.steam_group = value.to_string(),
             _ => {}
         }
@@ -514,11 +504,7 @@ pub fn sync_cfg_from_profile(paths: &AppPaths, profile: &ServerProfile) -> Resul
         "motd_enabled",
         Some(if profile.motd_enabled { "1" } else { "0" }),
     );
-    text = set_cfg_value(
-        &text,
-        "sv_lan",
-        Some(if profile.lan_mode { "1" } else { "0" }),
-    );
+    text = set_cfg_value(&text, "sv_lan", Some("0"));
     // Never keep sv_steamgroup in server.cfg: during startup it makes srcds
     // talk to Steam before loading the map and it hangs when Steam is slow.
     // The app sets it live through RCON once the server answers.
@@ -548,10 +534,7 @@ pub fn ensure_managed_cfg_lines(paths: &AppPaths, profile: &ServerProfile) -> Re
             format!("\"{}\"", profile.rcon_password.replace('"', "\\\"")),
         ),
         ("sv_region", "255".to_string()),
-        (
-            "sv_lan",
-            if profile.lan_mode { "1" } else { "0" }.to_string(),
-        ),
+        ("sv_lan", "0".to_string()),
         ("sv_allow_lobby_connect_only", "0".to_string()),
         // Clients with custom addons must be able to join: consistency
         // checking kicks them for mismatched files.
@@ -962,18 +945,17 @@ mod tests {
     }
 
     #[test]
-    fn lan_mode_is_written_to_and_read_from_the_cfg() {
-        let dir = temp_dir("lan_mode");
+    fn server_cfg_stays_online_for_internet_players() {
+        let dir = temp_dir("online_sv_lan");
         let paths = AppPaths { root: dir.clone() };
-        let profile = ServerProfile {
-            lan_mode: true,
-            ..ServerProfile::default()
-        };
+        let profile = ServerProfile::default();
         ensure_default_cfg(&paths, &profile).unwrap();
+        sync_cfg_from_profile(&paths, &profile).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(text.contains("sv_lan 1"));
-        let loaded = apply_cfg_to_profile(&paths, &profile).unwrap();
-        assert!(loaded.lan_mode);
+        assert!(
+            text.contains("sv_lan 0"),
+            "sv_lan 1 would block players outside the local network"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

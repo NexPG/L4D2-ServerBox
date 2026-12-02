@@ -119,6 +119,23 @@ pub fn manual_cpuset(set: &str, cores: u32, entries: &[CpuCore]) -> Option<Strin
     Some(normalized)
 }
 
+/// Normalize Docker's CPU percent (100 % per host thread) to the share of the
+/// threads this server is allowed to use.
+pub fn normalize_cpu_percent(raw: f32, host_threads: u32, allowed_threads: u32) -> f32 {
+    if host_threads == 0 || allowed_threads == 0 {
+        return raw;
+    }
+    raw / host_threads as f32 * allowed_threads as f32
+}
+
+/// Logical threads the profile may use (manual cpuset or automatic cores).
+pub fn allowed_threads_for(profile: &crate::config::ServerProfile) -> u32 {
+    if let Some(set) = manual_cpuset(&profile.cpu_set, profile.cpu_cores, &available_cores()) {
+        return set.split(',').count() as u32;
+    }
+    server_cpuset(profile.cpu_cores).1
+}
+
 /// Every logical CPU with its core type, for the manual core picker.
 pub fn available_cores() -> Vec<CpuCore> {
     #[cfg(windows)]
@@ -541,6 +558,14 @@ mod tests {
         assert_eq!(last_cores_cpuset(4, 2, 4), "0,1,2,3");
         assert_eq!(last_cores_cpuset(2, 1, 1), "0");
         assert_eq!(last_cores_cpuset(2, 0, 0), "");
+    }
+
+    #[test]
+    fn cpu_percent_is_normalized_to_the_allowed_threads() {
+        assert_eq!(normalize_cpu_percent(160.0, 16, 4), 40.0);
+        assert_eq!(normalize_cpu_percent(40.0, 16, 4), 10.0);
+        assert_eq!(normalize_cpu_percent(100.0, 8, 8), 100.0);
+        assert_eq!(normalize_cpu_percent(50.0, 0, 4), 50.0);
     }
 
     #[test]

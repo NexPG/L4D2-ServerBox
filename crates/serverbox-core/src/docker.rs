@@ -556,7 +556,7 @@ impl DockerClient {
 
     /// One-shot resource sample. CPU is an approximation based on the Docker
     /// cumulative counters; it is intentionally displayed as approximate.
-    pub async fn resource_stats(&self, name: &str) -> Result<ResourceStats> {
+    pub async fn resource_stats(&self, name: &str, allowed_threads: u32) -> Result<ResourceStats> {
         let options = StatsOptionsBuilder::default()
             .stream(false)
             .one_shot(true)
@@ -597,7 +597,12 @@ impl DockerClient {
             }
             let cpu_delta = total_now.checked_sub(total_before)?;
             let cores = current.online_cpus.unwrap_or(1) as f64;
-            Some(((cpu_delta as f64 / system_delta as f64) * cores * 100.0) as f32)
+            let raw = ((cpu_delta as f64 / system_delta as f64) * cores * 100.0) as f32;
+            Some(crate::cpu::normalize_cpu_percent(
+                raw,
+                num_cpus::get() as u32,
+                allowed_threads,
+            ))
         })();
 
         Ok(ResourceStats {
@@ -778,21 +783,17 @@ pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
         "+motd_enabled".into(),
         u8::from(profile.motd_enabled).to_string(),
         "+sv_lan".into(),
-        u8::from(profile.lan_mode).to_string(),
+        "0".into(),
     ];
-    if profile.lan_mode || profile.insecure {
-        // VAC off. Many "No Steam logon" reports disappear in insecure mode.
-        args.push("-insecure".into());
-    }
     args.extend(
         extra_args_for(profile)
             .split_whitespace()
             .map(str::to_string),
     );
     let gslt = profile.gslt.trim();
-    if !profile.lan_mode && !gslt.is_empty() {
-        // A GSLT gives the server a stable Steam identity. This is the usual
-        // fix for "No Steam logon" when the client and server share one IP.
+    if !gslt.is_empty() {
+        // A GSLT gives the server a stable Steam identity instead of an
+        // anonymous game-server login.
         args.push("+sv_setsteamaccount".into());
         args.push(gslt.to_string());
     }
@@ -810,11 +811,7 @@ pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
     args.extend(["+mp_gamemode".to_string(), profile.game_mode.clone()]);
     // `+map` must be last: the engine starts the level as soon as it sees it,
     // and any `+` command placed after it may never be applied.
-    args.extend([
-        "+map".to_string(),
-        profile.map.clone(),
-        profile.game_mode.clone(),
-    ]);
+    args.extend(["+map".to_string(), profile.map.clone()]);
     args
 }
 
@@ -1037,10 +1034,14 @@ mod tests {
         let args = srcds_args(&profile);
         assert_eq!(args.first().map(String::as_str), Some("+sv_logecho"));
         assert!(
-            args.windows(3).any(|pair| pair[0] == "+map"
-                && pair[1] == "c8m1_apartment"
-                && pair[2] == "survival"),
-            "the direct launch must pass the map and mode as separate +map arguments"
+            args.windows(2)
+                .any(|pair| pair[0] == "+map" && pair[1] == "c8m1_apartment"),
+            "the direct launch must pass the map to +map"
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("c8m1_apartment"),
+            "nothing may follow the map argument: srcds ignores later + commands"
         );
         assert_eq!(
             args.iter().filter(|arg| *arg == "+map").count(),
@@ -1075,27 +1076,12 @@ mod tests {
     }
 
     #[test]
-    fn lan_mode_and_gslt_are_passed_to_the_launch() {
-        let lan = ServerProfile {
-            lan_mode: true,
-            gslt: "ABC123".to_string(),
-            ..Default::default()
-        };
-        let args = srcds_args(&lan);
-        assert!(args.contains(&"-insecure".to_string()));
-        assert!(args.contains(&"+sv_lan".to_string()));
-        assert!(args.contains(&"1".to_string()));
-        assert!(
-            !args.contains(&"+sv_setsteamaccount".to_string()),
-            "LAN mode does not use a Steam token"
-        );
-
+    fn gslt_is_passed_to_the_launch_before_the_map() {
         let online = ServerProfile {
             gslt: "ABC123".to_string(),
             ..Default::default()
         };
         let args = srcds_args(&online);
-        assert!(!args.contains(&"-insecure".to_string()));
         assert!(args.contains(&"+sv_setsteamaccount".to_string()));
         assert!(args.contains(&"ABC123".to_string()));
         let token = args
@@ -1108,11 +1094,11 @@ mod tests {
             "the token must be applied before the map starts"
         );
 
-        let insecure = ServerProfile {
-            insecure: true,
-            ..Default::default()
-        };
-        assert!(srcds_args(&insecure).contains(&"-insecure".to_string()));
+        let online = ServerProfile::default();
+        assert!(
+            !srcds_args(&online).contains(&"+sv_setsteamaccount".to_string()),
+            "an empty token must not be passed"
+        );
     }
 
     #[test]

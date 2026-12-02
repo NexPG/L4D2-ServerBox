@@ -372,7 +372,12 @@ async fn main() -> Result<()> {
                 "not created".to_string()
             };
             let resources = if created {
-                docker.resource_stats(&profile.container_name).await?
+                docker
+                    .resource_stats(
+                        &profile.container_name,
+                        serverbox_core::cpu::allowed_threads_for(&profile),
+                    )
+                    .await?
             } else {
                 Default::default()
             };

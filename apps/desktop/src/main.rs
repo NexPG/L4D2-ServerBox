@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -62,6 +64,8 @@ struct Snapshot {
     tickrate: Option<u8>,
     /// `mp_gamemode` reported by the running server.
     live_mode: Option<String>,
+    /// `z_difficulty` reported by the running server.
+    live_difficulty: Option<String>,
     /// The engine is stuck in Steam initialization before loading the map.
     steam_stall: bool,
     /// A Docker container scan actually completed (not a timeout fallback).
@@ -191,6 +195,9 @@ struct ServerBoxApp {
     snapshot: Snapshot,
     snapshot_ready: bool,
     last_snapshot: Instant,
+    /// Guards against overlapping Docker/RCON snapshot jobs when the UI asks
+    /// for a fresh sample faster than the previous one can finish.
+    snapshot_in_flight: Arc<AtomicBool>,
 }
 
 impl ServerBoxApp {
@@ -367,6 +374,7 @@ impl ServerBoxApp {
             snapshot: Snapshot::default(),
             snapshot_ready: false,
             last_snapshot: Instant::now() - Duration::from_secs(5),
+            snapshot_in_flight: Arc::new(AtomicBool::new(false)),
         };
         app.players_edit = app.profile.max_players.to_string();
         app.addon_titles = paths.load_titles();
@@ -425,7 +433,6 @@ impl ServerBoxApp {
     }
 
     fn refresh_snapshot(&mut self) {
-        self.last_snapshot = Instant::now();
         let stx = self.stx.clone();
         let repaint = self.repaint.clone();
         if !self.docker_ok {
@@ -436,9 +443,15 @@ impl ServerBoxApp {
             let _ = stx.send(Snapshot::default());
             return;
         };
+        if self.snapshot_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_snapshot = Instant::now();
         let name = self.profile.container_name.clone();
         let port = self.profile.port;
         let rcon_password = self.profile.rcon_password.clone();
+        let allowed_threads = serverbox_core::cpu::allowed_threads_for(&self.profile);
+        let in_flight = self.snapshot_in_flight.clone();
         self.runtime.spawn(async move {
             let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
                 let created = tokio::time::timeout(Duration::from_secs(2), docker.exists(&name))
@@ -454,11 +467,14 @@ impl ServerBoxApp {
                     "not created".to_string()
                 };
                 let resources = if created {
-                    tokio::time::timeout(Duration::from_secs(3), docker.resource_stats(&name))
-                        .await
-                        .ok()
-                        .and_then(|result| result.ok())
-                        .unwrap_or_default()
+                    tokio::time::timeout(
+                        Duration::from_secs(3),
+                        docker.resource_stats(&name, allowed_threads),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .unwrap_or_default()
                 } else {
                     ResourceStats::default()
                 };
@@ -491,23 +507,32 @@ impl ServerBoxApp {
                 };
                 // Live cvars are a bonus: never let a slow RCON reply discard
                 // the whole snapshot (state/players/resources must stay fresh).
-                let (tickrate, live_mode) = if query.map.is_some() {
+                let (tickrate, live_mode, live_difficulty) = if query.map.is_some() {
                     let probe = async {
-                        let (tick, mode) = tokio::join!(
+                        let (tick, mode, difficulty) = tokio::join!(
                             rcon::command("127.0.0.1", port, &rcon_password, "sv_tickrate"),
                             rcon::command("127.0.0.1", port, &rcon_password, "sm_cvar mp_gamemode"),
+                            rcon::command(
+                                "127.0.0.1",
+                                port,
+                                &rcon_password,
+                                "sm_cvar z_difficulty"
+                            ),
                         );
                         (
                             tick.ok().and_then(|reply| rcon::parse_tickrate(&reply)),
                             mode.ok()
                                 .and_then(|reply| rcon::parse_sm_cvar_string(&reply)),
+                            difficulty
+                                .ok()
+                                .and_then(|reply| rcon::parse_sm_cvar_string(&reply)),
                         )
                     };
                     tokio::time::timeout(Duration::from_secs(2), probe)
                         .await
-                        .unwrap_or((None, None))
+                        .unwrap_or((None, None, None))
                 } else {
-                    (None, None)
+                    (None, None, None)
                 };
                 let steam_stall =
                     query.map.is_none() && logs.as_deref().is_some_and(docker::is_steam_stall);
@@ -537,6 +562,7 @@ impl ServerBoxApp {
                     ping_ms,
                     tickrate,
                     live_mode,
+                    live_difficulty,
                     steam_stall,
                     scan_ok: true,
                 }
@@ -544,6 +570,7 @@ impl ServerBoxApp {
             .await
             .unwrap_or_default();
             let _ = stx.send(snapshot);
+            in_flight.store(false, Ordering::SeqCst);
             if let Some(ctx) = repaint {
                 ctx.request_repaint();
             }
@@ -1074,8 +1101,6 @@ impl ServerBoxApp {
                     || old.disk_gb != self.profile.disk_gb
                     || old.cpu_cores != self.profile.cpu_cores
                     || old.cpu_set != self.profile.cpu_set
-                    || old.lan_mode != self.profile.lan_mode
-                    || old.insecure != self.profile.insecure
                     || old.gslt != self.profile.gslt
                     || old_image != self.config.image;
                 let docker_update_needed = old.memory_mb != self.profile.memory_mb;
@@ -1287,20 +1312,10 @@ impl ServerBoxApp {
             self.campaign_scan_done = true;
             self.textures.retain(|key, _| !key.starts_with("map:"));
             self.no_texture.retain(|key| !key.starts_with("map:"));
-            let selected_map = self.profile.map.clone();
-            let available = self
-                .campaigns
-                .iter()
-                .flat_map(|campaign| campaign.chapters.iter())
-                .any(|chapter| chapter.map == selected_map);
-            if !available
-                && let Some(first) = self
-                    .campaigns
-                    .first()
-                    .and_then(|campaign| campaign.chapters.first())
-            {
-                self.profile.map = first.map.clone();
-            }
+            // Never replace the saved map just because the scan did not list
+            // it: custom campaigns are often incomplete in the VPK directory.
+            // `sync_campaign_indices` adds a synthetic chapter instead, so the
+            // selectors show the real map instead of the first official one.
             self.sync_campaign_indices();
         }
         while let Ok(snapshot) = self.srx.try_recv() {
@@ -1492,7 +1507,10 @@ impl ServerBoxApp {
     /// Keep the campaign/chapter selectors in sync with the profile's map.
     fn sync_campaign_indices(&mut self) {
         let map = self.profile.map.clone();
-        let campaign_id = catalog::campaign_for_map(&map);
+        // The async VPK scan can miss a map (for example when a custom
+        // campaign VPK only exposes one chapter). Never silently fall back to
+        // the first official campaign: show the map that is actually saved.
+        let campaign_id = catalog::ensure_campaign_for_map(&mut self.campaigns, &map);
         self.campaign_index = self
             .campaigns
             .iter()
@@ -1919,8 +1937,6 @@ impl ServerBoxApp {
                 || p.rcon_password != s.rcon_password
                 || p.steam_group != s.steam_group
                 || p.motd_enabled != s.motd_enabled
-                || p.lan_mode != s.lan_mode
-                || p.insecure != s.insecure
                 || p.gslt != s.gslt
                 || p.port != s.port,
         );
@@ -2276,11 +2292,15 @@ impl ServerBoxApp {
             labeled_field(&mut columns[0], "Mode", |ui| {
                 egui::ComboBox::from_id_salt("mode")
                     .width(ui.available_width())
-                    .selected_text(self.profile.game_mode.clone())
+                    .selected_text(mode_label(&self.profile.game_mode))
                     .show_ui(ui, |ui| {
                         for mode in modes {
                             if ui
-                                .selectable_value(&mut self.profile.game_mode, mode.clone(), mode)
+                                .selectable_value(
+                                    &mut self.profile.game_mode,
+                                    mode.clone(),
+                                    mode_label(&mode),
+                                )
                                 .changed()
                             {
                                 self.refresh_campaigns();
@@ -2297,7 +2317,7 @@ impl ServerBoxApp {
                     egui::ComboBox::from_id_salt("difficulty")
                         .width(ui.available_width())
                         .selected_text(if allowed {
-                            self.profile.difficulty.clone()
+                            difficulty_label(&self.profile.difficulty)
                         } else {
                             "n/a".to_string()
                         })
@@ -2307,7 +2327,7 @@ impl ServerBoxApp {
                                     .selectable_value(
                                         &mut self.profile.difficulty,
                                         difficulty.clone(),
-                                        difficulty,
+                                        difficulty_label(&difficulty),
                                     )
                                     .changed()
                                 {
@@ -2572,7 +2592,7 @@ impl ServerBoxApp {
                     ui,
                     WARNING,
                     "Waiting for Steam — nothing is downloading",
-                    "The server process is up, but Steam has not accepted its login yet, so the map cannot load. Anonymous logins are rate-limited; wait a few minutes or restart Docker Desktop.",
+                    "The server process is up, but Steam has not finished its login yet, so the map cannot load. This can take a few minutes; restarting Docker Desktop is the only manual step we have tested.",
                 );
             }
             ui.add_space(12.0);
@@ -2582,26 +2602,23 @@ impl ServerBoxApp {
         });
     }
 
-    /// Four equal tiles: map, players, CPU and RAM.
+    /// Four equal tiles: players, tickrate, CPU and RAM.
     fn metrics_row(&mut self, ui: &mut egui::Ui) {
         let gap = 8.0;
         let width = ((ui.available_width() - gap * 3.0) / 4.0).floor();
-        let map = self
-            .snapshot
-            .query
-            .map
-            .clone()
-            .unwrap_or_else(|| self.profile.map.clone());
-        let map = if map.chars().count() > 18 {
-            format!("{}…", map.chars().take(17).collect::<String>())
-        } else {
-            map
-        };
         let players = format!(
             "{}/{}",
             self.snapshot.query.players.unwrap_or(0),
             self.profile.max_players
         );
+        // Show the cvar the server actually runs with. The value in the
+        // client's net_graph can read 101-105 because it is measured with
+        // timing jitter, not because the tickrate changed.
+        let tickrate = self
+            .snapshot
+            .tickrate
+            .unwrap_or(self.profile.tickrate)
+            .to_string();
         let cpu = self
             .snapshot
             .resources
@@ -2615,9 +2632,13 @@ impl ServerBoxApp {
             .map(|v| format!("{v:.0} MB"))
             .unwrap_or_else(|| "n/a".to_string());
         ui.horizontal(|ui| {
-            stat_tile(ui, width, "Map", &map, ACCENT);
             stat_tile(ui, width, "Players", &players, SUCCESS);
-            stat_tile(ui, width, "CPU", &cpu, MUTED);
+            stat_tile(ui, width, "Tickrate", &tickrate, ACCENT).on_hover_text(
+                "The tickrate the server runs with (sv_tickrate). The client's net_graph can show 101-105 because it measures timing jitter, not a different tickrate.",
+            );
+            stat_tile(ui, width, "CPU", &cpu, MUTED).on_hover_text(
+                "Share of the CPU threads allowed for this server (the cpuset), not of the whole PC.",
+            );
             stat_tile(ui, width, "RAM", &ram, MUTED);
         });
     }
@@ -2630,22 +2651,33 @@ impl ServerBoxApp {
                 && let Some(live_map) = self.snapshot.query.map.clone()
             {
                 let live_mode = self.snapshot.live_mode.clone().unwrap_or_default();
+                let live_difficulty = self.snapshot.live_difficulty.clone().unwrap_or_default();
                 let differs = live_map != self.profile.map
-                    || (!live_mode.is_empty() && live_mode != self.profile.game_mode);
+                    || (!live_mode.is_empty() && live_mode != self.profile.game_mode)
+                    || (!live_difficulty.is_empty() && live_difficulty != self.profile.difficulty);
                 ui.horizontal(|ui| {
                     status_dot(ui, SUCCESS, 8.0);
                     ui.add_space(2.0);
                     ui.label(
-                        egui::RichText::new("Now playing")
+                        egui::RichText::new("Server is running")
                             .size(11.5)
                             .color(MUTED),
                     );
-                    ui.label(egui::RichText::new(&live_map).strong());
                     if !live_mode.is_empty() {
                         ui.label(
-                            egui::RichText::new(format!("· {live_mode}"))
+                            egui::RichText::new(mode_label(&live_mode))
                                 .size(12.0)
-                                .color(MUTED),
+                                .strong(),
+                        );
+                    }
+                    if !live_difficulty.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "· {}",
+                                difficulty_label(&live_difficulty)
+                            ))
+                            .size(12.0)
+                            .color(MUTED),
                         );
                     }
                     if differs {
@@ -2653,13 +2685,16 @@ impl ServerBoxApp {
                             if ui
                                 .small_button("Use these")
                                 .on_hover_text(
-                                    "Copy the map and mode that are running now into the saved settings",
+                                    "Copy the running map, mode and difficulty into the saved settings",
                                 )
                                 .clicked()
                             {
                                 self.profile.map = live_map.clone();
                                 if !live_mode.is_empty() {
                                     self.profile.game_mode = live_mode.clone();
+                                }
+                                if !live_difficulty.is_empty() {
+                                    self.profile.difficulty = live_difficulty.clone();
                                 }
                                 self.sync_campaign_indices();
                                 self.refresh_campaigns();
@@ -2670,7 +2705,15 @@ impl ServerBoxApp {
                 });
                 ui.add_space(6.0);
             }
-            let map = self.profile.map.clone();
+            let map = if self.snapshot.state == "running" {
+                self.snapshot
+                    .query
+                    .map
+                    .clone()
+                    .unwrap_or_else(|| self.profile.map.clone())
+            } else {
+                self.profile.map.clone()
+            };
             ui.horizontal_top(|ui| {
                 self.map_preview(ui, &map);
                 ui.add_space(16.0);
@@ -2691,6 +2734,32 @@ impl ServerBoxApp {
                     self.map_chapter_row(ui);
                     ui.add_space(8.0);
                     self.mode_difficulty_row(ui);
+                    let mode = self.profile.game_mode.to_ascii_lowercase();
+                    if mode == "survival" || mode == "scavenge" {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Survival and Scavenge run on the same campaign maps: the mode changes the rules, there are no separate map files.",
+                            )
+                            .size(11.5)
+                            .color(MUTED),
+                        );
+                    }
+                    if (mode == "survival" || mode == "scavenge")
+                        && !catalog::official_maps().contains(&self.profile.map.as_str())
+                    {
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Custom campaigns may not contain survival/scavenge data. If the event does not start, pick an official map.",
+                                )
+                                .size(11.5)
+                                .color(WARNING),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
             });
             ui.add_space(12.0);
@@ -2859,62 +2928,33 @@ impl ServerBoxApp {
                     );
                 });
                 ui.add_space(6.0);
-                field_row(ui, "Steam group ID", |ui| {
+                field_row(ui, "Steam / GSLT", |ui| {
+                    ui.label(egui::RichText::new("Group").size(11.5).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile.steam_group)
-                            .desired_width(260.0)
-                            .hint_text("optional, leave empty to disable"),
+                            .desired_width(130.0)
+                            .hint_text("optional"),
                     );
                     help(
                         ui,
-                        "Optional. Applied live after the server starts and only affects browser/group listing. Empty or 0 disables it; the server stays visible on the LAN.",
+                        "Optional Steam group ID. Applied live after the server starts and only affects group/browser listing.",
                     );
-                });
-                ui.add_space(6.0);
-                field_row(ui, "Game server token", |ui| {
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("GSLT").size(11.5).color(MUTED));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile.gslt)
-                            .desired_width(300.0)
-                            .hint_text("optional GSLT"),
+                            .desired_width(220.0)
+                            .hint_text("optional token"),
                     );
                     help(
                         ui,
-                        "Steam Game Server Login Token. Strongly recommended when the game client runs on the same PC/IP as the server: it fixes intermittent 'No Steam logon' kicks and makes the server visible. One token per server.",
+                        "Steam Game Server Login Token: a persistent identity for this server, generated on Steam's Game Server Account page. One token per server. It is optional and does not guarantee a fix for No Steam logon.",
                     );
                     external_link(
                         self,
                         ui,
                         "Get a token",
                         "https://steamcommunity.com/dev/managegameservers",
-                    );
-                });
-                ui.add_space(4.0);
-                field_row(ui, "LAN mode", |ui| {
-                    if ui
-                        .checkbox(
-                            &mut self.profile.lan_mode,
-                            "No Steam authentication, no VAC",
-                        )
-                        .changed()
-                    {
-                        self.dirty.insert("servers".to_string());
-                    }
-                    help(
-                        ui,
-                        "For playing on the same network: the server does not contact Steam for authentication and VAC is off. Connect with the LAN address, not through the public IP or Steam lobby. Steam browser listing is unavailable in this mode.",
-                    );
-                });
-                ui.add_space(4.0);
-                field_row(ui, "Disable VAC", |ui| {
-                    if ui
-                        .checkbox(&mut self.profile.insecure, "Insecure mode (-insecure)")
-                        .changed()
-                    {
-                        self.dirty.insert("servers".to_string());
-                    }
-                    help(
-                        ui,
-                        "Keeps a normal online server (Steam listing and lobby) but turns VAC off. Many players report that 'No Steam logon' kicks stop in insecure mode. Friends can still join through Steam or by direct connect.",
                     );
                 });
                 ui.add_space(8.0);
@@ -2925,6 +2965,17 @@ impl ServerBoxApp {
                     ))
                     .size(11.5)
                     .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Kicked with \"No Steam logon\"? Fully restart L4D2 on that PC, then connect again. It is a client Steam-ticket bug, not a server setting.",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(8.0);
                 right_aligned(ui, |ui| {
@@ -2954,8 +3005,10 @@ impl ServerBoxApp {
                     ui.horizontal(|ui| {
                         let (label, color) = if !self.snapshot_ready || !self.snapshot.scan_ok {
                             ("Looking for an existing container…", MUTED)
+                        } else if self.snapshot.state == "running" {
+                            ("Container running", SUCCESS)
                         } else if self.snapshot.created {
-                            ("Container created", SUCCESS)
+                            ("Container stopped", WARNING)
                         } else {
                             ("Container not created yet", DANGER)
                         };
@@ -4212,9 +4265,15 @@ fn primary_button(text: &str) -> egui::Button<'static> {
 }
 
 /// Equal-width summary tile: small caption on top, big value below.
-fn stat_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, color: egui::Color32) {
+fn stat_tile(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    value: &str,
+    color: egui::Color32,
+) -> egui::Response {
     let width = width.max(60.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 62.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 62.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect(
         rect,
@@ -4240,6 +4299,7 @@ fn stat_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, color: egu
         egui::FontId::new(19.0, body.family),
         color,
     );
+    response
 }
 
 /// Classify an addon the same way the server does: cosmetics have neither
@@ -4409,6 +4469,29 @@ fn notice_card(ui: &mut egui::Ui, color: egui::Color32, title: &str, text: &str)
             });
         });
     ui.add_space(8.0);
+}
+
+/// Display name for a live `mp_gamemode` value.
+fn mode_label(mode: &str) -> String {
+    match mode.to_ascii_lowercase().as_str() {
+        "coop" => "Campaign".to_string(),
+        "versus" => "Versus".to_string(),
+        "survival" => "Survival".to_string(),
+        "scavenge" => "Scavenge".to_string(),
+        "realism" => "Realism".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Display name for a live `z_difficulty` value.
+fn difficulty_label(difficulty: &str) -> String {
+    match difficulty.to_ascii_lowercase().as_str() {
+        "easy" => "Easy".to_string(),
+        "normal" => "Normal".to_string(),
+        "hard" => "Advanced".to_string(),
+        "impossible" => "Expert".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn copy_endpoint(ip: &str, port: u16) -> String {
@@ -4756,7 +4839,7 @@ impl eframe::App for ServerBoxApp {
                 repaint.request_repaint();
             });
         }
-        if self.last_snapshot.elapsed() > Duration::from_secs(5) {
+        if self.last_snapshot.elapsed() > Duration::from_secs(2) {
             self.refresh_snapshot();
         }
 
@@ -5436,6 +5519,15 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_mode_and_difficulty_labels_are_human_readable() {
+        assert_eq!(mode_label("coop"), "Campaign");
+        assert_eq!(mode_label("SURVIVAL"), "Survival");
+        assert_eq!(mode_label("custom"), "custom");
+        assert_eq!(difficulty_label("hard"), "Advanced");
+        assert_eq!(difficulty_label("Impossible"), "Expert");
+    }
 
     #[test]
     fn addon_badge_colors_map_green_scripts_blue_cosmetic_red() {
