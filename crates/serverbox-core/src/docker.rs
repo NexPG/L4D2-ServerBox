@@ -18,6 +18,21 @@ use futures_util::StreamExt;
 use crate::config::{AppPaths, LABEL_MANAGED, LABEL_PROFILE, ServerProfile};
 use crate::error::{Error, Result};
 
+/// Hide the console window that Windows would otherwise flash for every
+/// `docker` process spawned by the GUI.
+fn quiet(command: tokio::process::Command) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut command = command;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        command
+    }
+}
+
 /// Derived image that fixes the upstream image's symlinked `cfg`/`addons`
 /// directories and ships a 32-bit libstdc++/libgcc new enough for current
 /// MetaMod/SourceMod. The base image's 9 GB of game files are reused as layers.
@@ -224,7 +239,7 @@ impl DockerClient {
         .await?;
         let dockerfile = context.join("Dockerfile");
         tokio::fs::write(&dockerfile, runtime_dockerfile(base)).await?;
-        let output = tokio::process::Command::new("docker")
+        let output = quiet(tokio::process::Command::new("docker"))
             .arg("build")
             .arg("-t")
             .arg(&tag)
@@ -253,7 +268,7 @@ impl DockerClient {
     ) -> Result<()> {
         let volume = addons_volume_name(&profile.id);
         let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
-        let output = tokio::process::Command::new("docker")
+        let output = quiet(tokio::process::Command::new("docker"))
             .args([
                 "run",
                 "--rm",
@@ -291,7 +306,7 @@ impl DockerClient {
     ) -> Result<()> {
         let volume = cfg_volume_name(&profile.id);
         let host = crate::config::docker_host_path(&paths.cfg_dir(&profile.id));
-        let output = tokio::process::Command::new("docker")
+        let output = quiet(tokio::process::Command::new("docker"))
             .args([
                 "run",
                 "--rm",
@@ -329,7 +344,7 @@ impl DockerClient {
     ) -> Result<()> {
         let volume = addons_volume_name(&profile.id);
         let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
-        let output = tokio::process::Command::new("docker")
+        let output = quiet(tokio::process::Command::new("docker"))
             .args([
                 "run",
                 "--rm",

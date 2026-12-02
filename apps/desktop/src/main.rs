@@ -506,6 +506,10 @@ impl ServerBoxApp {
             return;
         }
         self.pending_action = Some(action.to_string());
+        if matches!(action, "start" | "restart") {
+            // A start/restart reloads the VPK list, so the hint is stale.
+            self.addons_restart_notice = false;
+        }
         if let Some(ctx) = &self.repaint {
             ctx.request_repaint();
         }
@@ -1984,6 +1988,21 @@ impl ServerBoxApp {
         None
     }
 
+    fn app_icon_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if let Some(texture) = self.textures.get("app:icon") {
+            return Some(texture.clone());
+        }
+        let icon = window_icon()?;
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [icon.width as usize, icon.height as usize],
+            &icon.rgba,
+        );
+        let texture = ctx.load_texture("app:icon", image, egui::TextureOptions::LINEAR);
+        self.textures
+            .insert("app:icon".to_string(), texture.clone());
+        Some(texture)
+    }
+
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
         let side = 112.0;
         let size = egui::vec2(side, side);
@@ -2986,13 +3005,13 @@ impl ServerBoxApp {
                     ),
                 );
             }
-            if self.addons_restart_notice {
+            if self.addons_restart_notice && self.snapshot.state == "running" {
                 ui.add_space(10.0);
                 notice_card(
                     ui,
                     WARNING,
                     "Restart needed",
-                    "Restart the server (or change the map) to apply addon changes.",
+                    "New addon files load when the next map starts — restart the server or change the map.",
                 );
             }
             if !self.game_path_is_valid() && !self.local_game_path.trim().is_empty() {
@@ -3216,10 +3235,11 @@ impl ServerBoxApp {
 
     fn config_tab(&mut self, ui: &mut egui::Ui) {
         page_scope(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             page_header(
                 ui,
                 "Config",
-                "Profiles, the tick preset, launch arguments and the raw cfg files.",
+                "Profiles, tick preset, launch arguments and cfg files. Changes apply automatically.",
             );
 
             card(ui, |ui| {
@@ -3272,39 +3292,39 @@ impl ServerBoxApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Settings apply automatically; the container is recreated when needed.",
-                    )
-                    .size(11.5)
-                    .color(MUTED),
-                );
             });
 
             card(ui, |ui| {
                 section_label(ui, "Tick preset");
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    let current = self.profile.tickrate;
+                    let casual = if current == 30 {
+                        primary_button("30 tick  ·  casual")
+                    } else {
+                        egui::Button::new("30 tick  ·  casual")
+                    };
                     let setup30 = ui
-                        .add_sized(
-                            [200.0, 44.0],
-                            egui::Button::new("30 tick  ·  casual"),
-                        )
+                        .add_sized([210.0, 42.0], casual)
                         .on_hover_text(
-                            "Stages the 30 tick config and removes -tickrate 100. Click Save to apply.",
+                            "Stages the 30 tick config and removes -tickrate 100.",
                         );
                     if setup30.clicked() {
                         self.stage_tickrate_preset(30);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
+                    let recommended = if current == 100 {
+                        primary_button("100 tick  ·  recommended")
+                    } else {
+                        egui::Button::new("100 tick  ·  recommended")
+                    };
                     let setup100 = ui
-                        .add_enabled(
-                            !self.install_100tick_active,
-                            primary_button("100 tick  ·  recommended"),
-                        )
+                        .add_enabled_ui(!self.install_100tick_active, |ui| {
+                            ui.add_sized([210.0, 42.0], recommended)
+                        })
+                        .inner
                         .on_hover_text(
-                            "Stages 100 tick config + -tickrate 100. Click Save to apply; required components are installed automatically.",
+                            "Stages 100 tick config + -tickrate 100. Required components are installed automatically.",
                         );
                     if setup100.clicked() {
                         self.stage_tickrate_preset(100);
@@ -3321,7 +3341,7 @@ impl ServerBoxApp {
                     }
                 });
                 if self.install_100tick_active {
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                     let total = self.install_100tick_total.max(1);
                     let done = self.install_100tick_done.min(total);
                     ui.add(
@@ -3329,7 +3349,7 @@ impl ServerBoxApp {
                             .text(format!("{done}/{total} {}", self.install_100tick_status)),
                     );
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
                         "CR master-aligned: applies the config, adds -tickrate 100 and installs MetaMod/SourceMod/L4DToolZ/CR fixes automatically.",
@@ -3341,12 +3361,13 @@ impl ServerBoxApp {
 
             card(ui, |ui| {
                 section_label(ui, "Launch arguments");
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 240.0).max(220.0);
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.profile.extra_args)
-                                .desired_width(f32::INFINITY),
+                                .desired_width(width),
                         )
                         .changed()
                     {
@@ -3356,18 +3377,15 @@ impl ServerBoxApp {
                         ui,
                         "Extra srcds arguments (e.g. -tickrate 100). Requires a container recreate.",
                     );
-                });
-                ui.add_space(10.0);
-                right_aligned(ui, |ui| {
-                    self.saved_check(ui, "args");
                     let save = ui.add_enabled(
                         self.dirty.contains("args"),
-                        primary_button("Save launch arguments"),
+                        primary_button("Save arguments"),
                     );
                     if save.clicked() {
                         self.save_profile();
                         self.mark_saved("args");
                     }
+                    self.saved_check(ui, "args");
                 });
             });
 
@@ -3486,15 +3504,15 @@ impl ServerBoxApp {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("motd_editor")
-                    .max_height(260.0)
-                    .min_scrolled_height(260.0)
+                    .max_height(420.0)
+                    .min_scrolled_height(420.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if ui
                             .add(
                                 egui::TextEdit::multiline(&mut self.motd_text)
                                     .desired_width(f32::INFINITY)
-                                    .desired_rows(14)
+                                    .desired_rows(26)
                                     .code_editor(),
                             )
                             .changed()
@@ -3664,48 +3682,87 @@ impl ServerBoxApp {
             page_header(
                 ui,
                 "Info",
-                "About this utility and how the dedicated server is installed.",
+                "About L4D2 ServerBox and how the dedicated server is installed.",
             );
 
             card(ui, |ui| {
-                section_label(ui, "Application");
-                ui.add_space(8.0);
-                info_row(ui, "Version", serverbox_core::VERSION);
-                info_row(ui, "Author", serverbox_core::AUTHOR);
-                info_row(ui, "License", "GPL-3.0-only");
+                ui.horizontal(|ui| {
+                    if let Some(icon) = self.app_icon_texture(ui.ctx()) {
+                        ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(64.0, 64.0)));
+                    }
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("L4D2 ServerBox").size(24.0).strong());
+                        ui.label(
+                            egui::RichText::new(format!("Version {}", serverbox_core::VERSION))
+                                .color(MUTED),
+                        );
+                        ui.label(egui::RichText::new("by NexPG  ·  GPL-3.0-only").color(MUTED));
+                    });
+                    right_aligned(ui, |ui| {
+                        if ui.add(primary_button("GitHub")).clicked() {
+                            open_url(self, serverbox_core::REPOSITORY);
+                        }
+                    });
+                });
+            });
+
+            let gap = 8.0;
+            let width = ((ui.available_width() - gap * 2.0) / 3.0).floor();
+            ui.horizontal(|ui| {
+                stat_tile(ui, width, "Version", serverbox_core::VERSION, ACCENT);
+                ui.add_space(gap);
+                stat_tile(
+                    ui,
+                    width,
+                    "Author",
+                    serverbox_core::AUTHOR,
+                    egui::Color32::WHITE,
+                );
+                ui.add_space(gap);
+                stat_tile(ui, width, "License", "GPL-3.0-only", MUTED);
+            });
+            ui.add_space(10.0);
+
+            card(ui, |ui| {
+                section_label(ui, "Project");
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     key_label(ui, "Repository");
-                    external_link(
-                        self,
-                        ui,
-                        "NexPG/L4D2-ServerBox on GitHub",
-                        serverbox_core::REPOSITORY,
-                    );
+                    external_link(self, ui, "GitHub", serverbox_core::REPOSITORY);
                 });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(
+                        "The source code, release notes and issue tracker are on GitHub.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                );
             });
 
             card(ui, |ui| {
                 section_label(ui, "How the server is installed");
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with an anonymous login. No Steam account is required.",
+                        "On first start the Docker image provides the left4dead2 dedicated-server files (app 222860). SteamCMD keeps them updated with an anonymous login; no Steam account is required.",
                     )
                     .size(12.5)
                     .color(MUTED),
                 );
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "The download happens once per container, not once per PC. Removing the container also removes its game files; configs, profiles and addons stay on this PC.",
+                        "Game files live in the Docker image, so recreating the container reuses them. Your configs, profiles and addons stay on this PC.",
                     )
                     .size(12.5)
                     .color(MUTED),
                 );
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "You only need to point the Addons tab at your installed Left 4 Dead 2 folder if you want to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be installed and running.",
+                        "Point the Addons tab at your installed Left 4 Dead 2 folder to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be running.",
                     )
                     .size(12.5)
                     .color(MUTED),
@@ -3714,17 +3771,17 @@ impl ServerBoxApp {
 
             card(ui, |ui| {
                 section_label(ui, "Legal");
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new("Copyright (C) 2026 NexPG")
-                        .size(12.5)
+                        .size(12.0)
                         .color(MUTED),
                 );
                 ui.label(
                     egui::RichText::new(
                         "Not affiliated with Valve Corporation. Left 4 Dead 2 and its content belong to Valve.",
                     )
-                    .size(12.5)
+                    .size(12.0)
                     .color(MUTED),
                 );
             });
@@ -3803,12 +3860,14 @@ impl ServerBoxApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(">").monospace().color(SUCCESS));
                         let width = (ui.available_width() - 90.0).max(120.0);
-                        ui.add(
+                        let input = ui.add(
                             egui::TextEdit::singleline(&mut self.console_input)
                                 .id_source("rcon_input")
-                                .desired_width(width)
-                                .hint_text("sv_tickrate"),
+                                .desired_width(width),
                         );
+                        if ui.memory(|memory| memory.focused().is_none()) {
+                            input.request_focus();
+                        }
                         if ui.add(primary_button("Send")).clicked() || enter {
                             self.send_console_command();
                         }
@@ -4105,14 +4164,6 @@ fn nav_item(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     ui.add(button.corner_radius(7).min_size(egui::vec2(width, 34.0)))
 }
 
-/// Key/value line used by the Info page.
-fn info_row(ui: &mut egui::Ui, key: &str, value: &str) {
-    ui.horizontal(|ui| {
-        key_label(ui, key);
-        ui.label(value);
-    });
-}
-
 /// Title row of a list panel, with the item count next to the title.
 fn list_header(ui: &mut egui::Ui, title: &str, count: usize) {
     ui.horizontal(|ui| {
@@ -4364,31 +4415,29 @@ fn set_dirty(dirty: &mut HashSet<String>, key: &str, value: bool) {
 }
 
 fn help(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new("?")
-            .color(egui::Color32::from_rgba_unmultiplied(130, 200, 255, 150))
-            .small(),
-    )
-    .on_hover_text(text);
+    ui.label(egui::RichText::new("?").color(MUTED).small())
+        .on_hover_text(text);
 }
 
-/// Clickable link that really opens the default browser on Windows.
-/// `egui::hyperlink_to` alone is not wired up in this minimal eframe build.
+fn open_url(app: &mut ServerBoxApp, url: &str) {
+    #[cfg(windows)]
+    let opened = std::process::Command::new("explorer").arg(url).spawn();
+    #[cfg(not(windows))]
+    let opened = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(error) = opened {
+        app.report_error("cannot open browser", error);
+    }
+}
+
+/// Clickable link that really opens the default browser without flashing a
+/// console window on Windows.
 fn external_link(app: &mut ServerBoxApp, ui: &mut egui::Ui, label: &str, url: &str) {
     let response = ui.add(
-        egui::Label::new(
-            egui::RichText::new(label)
-                .color(egui::Color32::from_rgb(90, 180, 255))
-                .underline(),
-        )
-        .sense(egui::Sense::click()),
+        egui::Label::new(egui::RichText::new(label).color(ACCENT).underline())
+            .sense(egui::Sense::click()),
     );
-    if response.clicked()
-        && let Err(error) = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-    {
-        app.report_error("cannot open browser", error);
+    if response.clicked() {
+        open_url(app, url);
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -16,6 +16,20 @@ pub struct InstallReport {
     pub tickrate_fixes: String,
 }
 
+fn quiet_std(command: Command) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = command;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        command
+    }
+}
+
 fn http_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("L4D2ServerBox/0.0.5-alpha")
@@ -59,7 +73,7 @@ async fn fetch_text(url: &str) -> Result<String> {
 
 fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     std::fs::create_dir_all(dest)?;
-    let output = Command::new("tar")
+    let output = quiet_std(Command::new("tar"))
         .arg("-xf")
         .arg(archive)
         .arg("-C")
