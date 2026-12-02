@@ -186,6 +186,27 @@ $cases = @(
         Why = 'the server must be pinned to the last physical cores, not the first'
     },
     @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = 'if groups.len() as u32 > cores.max(1) {'
+        Replace = 'if false {'
+        Test = 'cpu::tests::manual_cpuset_respects_the_core_limit'
+        Why = 'a manual affinity must never exceed the physical-core limit'
+    },
+    @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = 'ids.retain(|id| *id < 8192);'
+        Replace = 'ids.retain(|id| *id < 0);'
+        Test = 'cpu::tests::normalizes_manual_cpu_sets'
+        Why = 'a manually chosen cpuset must survive normalization'
+    },
+    @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = 'let take = cores.max(1).min(grouped.len() as u32) as usize;'
+        Replace = 'let take = 0;'
+        Test = 'cpu::tests::exact_core_map_selects_last_performance_cores'
+        Why = 'the exact P/E map must select P-cores, never E-cores'
+    },
+    @{
         File = 'crates/serverbox-core/src/rcon.rs'
         Find = '_ => "sv_steamgroup 0".to_string(),'
         Replace = '_ => "sv_steamgroup 1".to_string(),'

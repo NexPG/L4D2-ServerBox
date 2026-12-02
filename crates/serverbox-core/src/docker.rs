@@ -470,6 +470,16 @@ impl DockerClient {
         self.sync_cfg_volume(profile, paths, &image).await?;
         let volume = addons_volume_name(&profile.id);
         let cfg_volume = cfg_volume_name(&profile.id);
+        let (auto_set, auto_threads) = crate::cpu::server_cpuset(profile.cpu_cores);
+        let available = crate::cpu::available_cores();
+        let (cpuset, threads) =
+            match crate::cpu::manual_cpuset(&profile.cpu_set, profile.cpu_cores, &available) {
+                Some(manual) => {
+                    let count = manual.split(',').count() as u32;
+                    (manual, count)
+                }
+                None => (auto_set, auto_threads),
+            };
         let body = ContainerCreateBody {
             image: Some(image),
             cmd: Some(srcds_args(profile)),
@@ -490,21 +500,11 @@ impl DockerClient {
                 ]),
                 port_bindings: Some(port_bindings),
                 memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
-                // Pin the container to the last physical cores (plus their SMT
-                // siblings). The first cores stay free for Windows and the game.
-                cpuset_cpus: {
-                    let physical = num_cpus::get_physical() as u32;
-                    let logical = num_cpus::get() as u32;
-                    let cpuset =
-                        crate::cpu::last_cores_cpuset(profile.cpu_cores, physical, logical);
-                    (!cpuset.is_empty()).then_some(cpuset)
-                },
-                nano_cpus: {
-                    let physical = num_cpus::get_physical() as u32;
-                    let logical = num_cpus::get() as u32;
-                    let threads = crate::cpu::logical_threads(profile.cpu_cores, physical, logical);
-                    Some(i64::from(threads) * 1_000_000_000)
-                },
+                // Pin the container to the last performance cores (plus their
+                // SMT siblings). The first cores stay free for Windows and the
+                // game; on Intel hybrid CPUs the exact P/E map is used.
+                cpuset_cpus: (!cpuset.is_empty()).then_some(cpuset),
+                nano_cpus: Some(i64::from(threads) * 1_000_000_000),
                 storage_opt: Some(HashMap::from([(
                     "size".to_string(),
                     format!("{}G", profile.disk_gb),
@@ -613,9 +613,7 @@ impl DockerClient {
         let body = ContainerUpdateBody {
             memory: Some(i64::from(memory_mb) * 1024 * 1024),
             nano_cpus: {
-                let physical = num_cpus::get_physical() as u32;
-                let logical = num_cpus::get() as u32;
-                let threads = crate::cpu::logical_threads(cpu_cores, physical, logical);
+                let (_, threads) = crate::cpu::server_cpuset(cpu_cores);
                 Some(i64::from(threads) * 1_000_000_000)
             },
             ..ContainerUpdateBody::default()

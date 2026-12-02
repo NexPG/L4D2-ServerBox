@@ -170,6 +170,9 @@ struct ServerBoxApp {
     saved_motd_text: String,
     image_url_popup: bool,
     motd_preview_open: bool,
+    cpu_picker_open: bool,
+    cpu_picker_cores: Vec<serverbox_core::cpu::CpuCore>,
+    cpu_picker_selected: HashSet<u32>,
     art_preloaded: bool,
     image_url_edit: String,
     motd_images: Vec<String>,
@@ -342,6 +345,9 @@ impl ServerBoxApp {
             saved_motd_text: String::new(),
             image_url_popup: false,
             motd_preview_open: false,
+            cpu_picker_open: false,
+            cpu_picker_cores: Vec::new(),
+            cpu_picker_selected: HashSet::new(),
             art_preloaded: false,
             image_url_edit: String::new(),
             motd_images: Vec::new(),
@@ -364,6 +370,16 @@ impl ServerBoxApp {
         };
         app.players_edit = app.profile.max_players.to_string();
         app.addon_titles = paths.load_titles();
+        if std::env::var("SERVERBOX_CPU_PICKER").is_ok() {
+            app.tab = Tab::Containers;
+            app.cpu_picker_cores = serverbox_core::cpu::available_cores();
+            app.cpu_picker_selected = serverbox_core::cpu::server_cpuset(app.profile.cpu_cores)
+                .0
+                .split(',')
+                .filter_map(|id| id.parse::<u32>().ok())
+                .collect();
+            app.cpu_picker_open = true;
+        }
         if let Ok(tab) = std::env::var("SERVERBOX_TAB") {
             app.tab = match tab.as_str() {
                 "server" => Tab::Containers,
@@ -1037,6 +1053,7 @@ impl ServerBoxApp {
                     || old.steam_group != self.profile.steam_group
                     || old.disk_gb != self.profile.disk_gb
                     || old.cpu_cores != self.profile.cpu_cores
+                    || old.cpu_set != self.profile.cpu_set
                     || old_image != self.config.image;
                 let docker_update_needed = old.memory_mb != self.profile.memory_mb;
                 let live_rcon_needed = old.hostname != self.profile.hostname
@@ -1884,7 +1901,10 @@ impl ServerBoxApp {
         set_dirty(
             &mut self.dirty,
             "resources",
-            p.memory_mb != s.memory_mb || p.cpu_cores != s.cpu_cores || p.disk_gb != s.disk_gb,
+            p.memory_mb != s.memory_mb
+                || p.cpu_cores != s.cpu_cores
+                || p.cpu_set != s.cpu_set
+                || p.disk_gb != s.disk_gb,
         );
         set_dirty(&mut self.dirty, "args", p.extra_args != s.extra_args);
         set_dirty(
@@ -2758,11 +2778,47 @@ impl ServerBoxApp {
                         .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
                         .changed()
                     {
+                        // A manual affinity may span more cores than the new
+                        // limit allows; fall back to automatic instead.
+                        self.profile.cpu_set.clear();
                         self.dirty.insert("resources".to_string());
                     }
                     help(
                         ui,
                         "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones. On Intel hybrid CPUs the last performance cores are used, not the E-cores.",
+                    );
+                });
+                field_row(ui, "CPU affinity", |ui| {
+                    let label = if self.profile.cpu_set.trim().is_empty() {
+                        "Auto — last performance cores".to_string()
+                    } else {
+                        format!("Manual: {}", self.profile.cpu_set)
+                    };
+                    ui.label(egui::RichText::new(label).size(12.0).color(MUTED));
+                    if ui.button("Choose cores…").clicked() {
+                        self.cpu_picker_cores = serverbox_core::cpu::available_cores();
+                        let source = if self.profile.cpu_set.trim().is_empty() {
+                            serverbox_core::cpu::server_cpuset(self.profile.cpu_cores).0
+                        } else {
+                            self.profile.cpu_set.clone()
+                        };
+                        self.cpu_picker_selected = serverbox_core::cpu::normalize_cpuset(&source)
+                            .map(|set| {
+                                set.split(',')
+                                    .filter_map(|id| id.parse::<u32>().ok())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.cpu_picker_open = true;
+                    }
+                    if !self.profile.cpu_set.trim().is_empty() && ui.small_button("Auto").clicked()
+                    {
+                        self.profile.cpu_set.clear();
+                        self.dirty.insert("resources".to_string());
+                    }
+                    help(
+                        ui,
+                        "Automatic picks the last performance cores. Choose cores… opens a list where you can pin the server to any cores.",
                     );
                 });
                 field_row(ui, "Disk", |ui| {
@@ -4936,6 +4992,156 @@ impl eframe::App for ServerBoxApp {
                 self.pending_profile_switch = None;
             }
         }
+        if self.cpu_picker_open {
+            let mut open = true;
+            let max_eff = self
+                .cpu_picker_cores
+                .iter()
+                .map(|core| core.efficiency)
+                .max()
+                .unwrap_or(0);
+            let min_eff = self
+                .cpu_picker_cores
+                .iter()
+                .map(|core| core.efficiency)
+                .min()
+                .unwrap_or(0);
+            let hybrid = max_eff != min_eff;
+            let mut groups: std::collections::BTreeMap<(u16, u32), (u8, Vec<u32>)> =
+                std::collections::BTreeMap::new();
+            for core in &self.cpu_picker_cores {
+                groups
+                    .entry((core.group, core.core))
+                    .or_insert_with(|| (core.efficiency, Vec::new()))
+                    .1
+                    .push(core.logical);
+            }
+            let limit = self.profile.cpu_cores as usize;
+            let selected_cores = groups
+                .iter()
+                .filter(|(_, (_, ids))| ids.iter().any(|id| self.cpu_picker_selected.contains(id)))
+                .count();
+            egui::Window::new("CPU cores")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(500.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "Pick the cores the server may use. Auto uses the last performance cores.",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("cpu_picker_scroll")
+                        .max_height(340.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, ((_group, _core), (efficiency, ids))) in
+                                groups.iter().enumerate()
+                            {
+                                let tag = if hybrid {
+                                    if *efficiency == max_eff { "P" } else { "E" }
+                                } else {
+                                    "CPU"
+                                };
+                                let core_selected = ids
+                                    .iter()
+                                    .any(|id| self.cpu_picker_selected.contains(id));
+                                for (thread, id) in ids.iter().enumerate() {
+                                    let mut checked = self.cpu_picker_selected.contains(id);
+                                    let can_toggle = checked
+                                        || core_selected
+                                        || selected_cores < limit;
+                                    let label = if hybrid {
+                                        format!(
+                                            "Core {} · Thread {}   ({tag}, CPU {id})",
+                                            index + 1,
+                                            thread
+                                        )
+                                    } else {
+                                        format!(
+                                            "Core {} · Thread {}   (CPU {id})",
+                                            index + 1,
+                                            thread
+                                        )
+                                    };
+                                    ui.add_enabled_ui(can_toggle, |ui| {
+                                        if ui.checkbox(&mut checked, label).changed() {
+                                            if checked {
+                                                self.cpu_picker_selected.insert(*id);
+                                            } else {
+                                                self.cpu_picker_selected.remove(id);
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_disabled_hover_text(format!(
+                                        "Limit: {} physical core(s). Uncheck another core first.",
+                                        limit
+                                    ));
+                                }
+                                ui.add_space(2.0);
+                            }
+                        });
+                    ui.add_space(8.0);
+                    let count = self.cpu_picker_selected.len();
+                    let over_limit = selected_cores > limit;
+                    let color = if over_limit { DANGER } else { MUTED };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} core{} · {count} thread{} · limit {} core{}",
+                            selected_cores,
+                            if selected_cores == 1 { "" } else { "s" },
+                            if count == 1 { "" } else { "s" },
+                            limit,
+                            if limit == 1 { "" } else { "s" },
+                        ))
+                        .color(color),
+                    );
+                    if over_limit {
+                        ui.label(
+                            egui::RichText::new(
+                                "Too many physical cores selected. Uncheck a core or raise the CPU cores limit.",
+                            )
+                            .size(11.5)
+                            .color(DANGER),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Auto (last cores)").clicked() {
+                            self.profile.cpu_set.clear();
+                            self.dirty.insert("resources".to_string());
+                            self.cpu_picker_open = false;
+                            self.save_profile();
+                        }
+                        let apply = ui.add_enabled(
+                            count > 0 && !over_limit,
+                            primary_button("Apply and recreate"),
+                        );
+                        if apply.clicked() {
+                            let mut ids: Vec<u32> =
+                                self.cpu_picker_selected.iter().copied().collect();
+                            ids.sort_unstable();
+                            self.profile.cpu_set =
+                                ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+                            self.dirty.insert("resources".to_string());
+                            self.cpu_picker_open = false;
+                            self.save_profile();
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.cpu_picker_open = false;
+                        }
+                    });
+                });
+            if !open {
+                self.cpu_picker_open = false;
+            }
+        }
+
         if self.create_profile_open {
             let mut open = true;
             egui::Window::new("New profile")

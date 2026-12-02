@@ -106,6 +106,9 @@ pub struct ServerProfile {
     pub memory_mb: u32,
     /// Docker CPU limit in cores. srcds mainly uses one thread.
     pub cpu_cores: u32,
+    /// Manual Docker cpuset (comma separated logical CPU ids). Empty = auto:
+    /// the last performance cores.
+    pub cpu_set: String,
     /// Docker writable-layer size in GB.
     pub disk_gb: u32,
     pub rcon_password: String,
@@ -130,6 +133,7 @@ impl Default for ServerProfile {
             tickrate: 30,
             memory_mb: 4608,
             cpu_cores: 2,
+            cpu_set: String::new(),
             disk_gb: 30,
             rcon_password: String::new(),
             steam_group: String::new(),
