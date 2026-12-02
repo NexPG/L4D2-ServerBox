@@ -424,7 +424,7 @@ impl ServerBoxApp {
         let port = self.profile.port;
         let rcon_password = self.profile.rcon_password.clone();
         self.runtime.spawn(async move {
-            let snapshot = tokio::time::timeout(Duration::from_secs(4), async {
+            let snapshot = tokio::time::timeout(Duration::from_secs(15), async {
                 let created = docker.exists(&name).await;
                 let state = if created {
                     docker
@@ -457,21 +457,25 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
-                let tickrate = if query.map.is_some() {
-                    rcon::command("127.0.0.1", port, &rcon_password, "sv_tickrate")
+                // Live cvars are a bonus: never let a slow RCON reply discard
+                // the whole snapshot (state/players/resources must stay fresh).
+                let (tickrate, live_mode) = if query.map.is_some() {
+                    let probe = async {
+                        let (tick, mode) = tokio::join!(
+                            rcon::command("127.0.0.1", port, &rcon_password, "sv_tickrate"),
+                            rcon::command("127.0.0.1", port, &rcon_password, "mp_gamemode"),
+                        );
+                        (
+                            tick.ok().and_then(|reply| rcon::parse_tickrate(&reply)),
+                            mode.ok()
+                                .and_then(|reply| rcon::parse_cvar(&reply, "mp_gamemode")),
+                        )
+                    };
+                    tokio::time::timeout(Duration::from_secs(3), probe)
                         .await
-                        .ok()
-                        .and_then(|reply| rcon::parse_tickrate(&reply))
+                        .unwrap_or((None, None))
                 } else {
-                    None
-                };
-                let live_mode = if query.map.is_some() {
-                    rcon::command("127.0.0.1", port, &rcon_password, "mp_gamemode")
-                        .await
-                        .ok()
-                        .and_then(|reply| rcon::parse_cvar(&reply, "mp_gamemode"))
-                } else {
-                    None
+                    (None, None)
                 };
                 let steam_stall =
                     query.map.is_none() && logs.as_deref().is_some_and(docker::is_steam_stall);
@@ -2328,10 +2332,7 @@ impl ServerBoxApp {
                         .as_deref()
                         .unwrap_or(&self.profile.map),
                     self.snapshot.query.players.unwrap_or(0),
-                    self.snapshot
-                        .query
-                        .max_players
-                        .unwrap_or(self.profile.max_players),
+                    self.profile.max_players,
                     self.profile.tickrate
                 ),
                 SUCCESS,
@@ -2559,10 +2560,7 @@ impl ServerBoxApp {
         let players = format!(
             "{}/{}",
             self.snapshot.query.players.unwrap_or(0),
-            self.snapshot
-                .query
-                .max_players
-                .unwrap_or(self.profile.max_players)
+            self.profile.max_players
         );
         let cpu = self
             .snapshot
@@ -3818,14 +3816,16 @@ impl ServerBoxApp {
                         );
                         ui.label(egui::RichText::new("by NexPG  ·  GPL-3.0-only").color(MUTED));
                     });
+                    // Force the row (and therefore the card) to the full page
+                    // width, otherwise the short hero content makes it narrower
+                    // than the other cards.
+                    ui.add_space(ui.available_width().max(0.0));
                 });
             });
 
-            let gap = 8.0;
-            let width = ((ui.available_width() - gap * 2.0) / 3.0).floor();
+            let width = ((ui.available_width() - 16.0) / 3.0).floor();
             ui.horizontal(|ui| {
                 stat_tile(ui, width, "Version", serverbox_core::VERSION, ACCENT);
-                ui.add_space(gap);
                 stat_tile(
                     ui,
                     width,
@@ -3833,7 +3833,6 @@ impl ServerBoxApp {
                     serverbox_core::AUTHOR,
                     egui::Color32::WHITE,
                 );
-                ui.add_space(gap);
                 stat_tile(ui, width, "License", "GPL-3.0-only", MUTED);
             });
             ui.add_space(10.0);
@@ -4659,7 +4658,7 @@ impl eframe::App for ServerBoxApp {
             let tx = self.tx.clone();
             let repaint = ui.ctx().clone();
             self.runtime.spawn(async move {
-                let result = tokio::time::timeout(Duration::from_secs(4), async {
+                let result = tokio::time::timeout(Duration::from_secs(8), async {
                     let docker = DockerClient::connect()?;
                     docker.ping().await
                 })
