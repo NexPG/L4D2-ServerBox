@@ -177,13 +177,27 @@ $cases = @(
         Replace = '_ => "sv_steamgroup 1".to_string(),'
         Test = 'rcon::tests::steam_group_command_disables_on_empty_or_zero'
         Why = 'an empty Steam group field must disable the group'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '} else if has_scripts {'
+        Replace = '} else if false {'
+        Test = 'tests::addon_badge_colors_map_green_scripts_blue_cosmetic_red'
+        Why = 'addon lists must label scripts blue instead of calling them maps'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '112 + (hash % 48) as u8,'
+        Replace = '40 + (hash % 74) as u8,'
+        Test = 'tests::fallback_preview_colors_stay_warm'
+        Why = 'fallback map art must follow the warm beige palette'
     }
 )
 
 function Invoke-CargoTest([string]$name) {
     Push-Location $root
     try {
-        & cmd /c "cargo test -p serverbox-core $name -- --exact >nul 2>&1"
+        & cmd /c "cargo test --workspace $name -- --exact >nul 2>&1"
         return $LASTEXITCODE
     } finally {
         Pop-Location

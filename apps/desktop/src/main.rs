@@ -2,7 +2,7 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,8 @@ struct ServerBoxApp {
     motd_text: String,
     saved_motd_text: String,
     image_url_popup: bool,
+    motd_preview_open: bool,
+    art_preloaded: bool,
     image_url_edit: String,
     motd_images: Vec<String>,
     motd_image_url_prefix: String,
@@ -179,7 +181,6 @@ struct ServerBoxApp {
     no_texture: HashSet<String>,
     snapshot: Snapshot,
     snapshot_ready: bool,
-    cpu_history: VecDeque<(Instant, f32)>,
     last_snapshot: Instant,
 }
 
@@ -335,6 +336,8 @@ impl ServerBoxApp {
             motd_text: String::new(),
             saved_motd_text: String::new(),
             image_url_popup: false,
+            motd_preview_open: false,
+            art_preloaded: false,
             image_url_edit: String::new(),
             motd_images: Vec::new(),
             motd_image_url_prefix: String::new(),
@@ -352,7 +355,6 @@ impl ServerBoxApp {
             no_texture: HashSet::new(),
             snapshot: Snapshot::default(),
             snapshot_ready: false,
-            cpu_history: VecDeque::new(),
             last_snapshot: Instant::now() - Duration::from_secs(5),
         };
         app.players_edit = app.profile.max_players.to_string();
@@ -867,7 +869,6 @@ impl ServerBoxApp {
             .and_then(|c| c.chapters.iter().position(|ch| ch.map == self.profile.map))
             .unwrap_or(0);
         self.snapshot = Snapshot::default();
-        self.cpu_history.clear();
         self.refresh_config_files();
         self.sync_profile_from_cfg();
         self.refresh_server_addons();
@@ -1243,17 +1244,6 @@ impl ServerBoxApp {
                     self.profile.port
                 );
                 self.recreate_docker_container();
-            }
-            if let Some(cpu) = self.snapshot.resources.cpu_percent {
-                let now = Instant::now();
-                self.cpu_history.push_back((now, cpu));
-                while self
-                    .cpu_history
-                    .front()
-                    .is_some_and(|(when, _)| now.duration_since(*when) > Duration::from_secs(600))
-                {
-                    self.cpu_history.pop_front();
-                }
             }
         }
         while let Ok(message) = self.trx.try_recv() {
@@ -1907,7 +1897,7 @@ impl ServerBoxApp {
             && saved_key == key
             && when.elapsed() < Duration::from_secs(2)
         {
-            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "Saved!");
+            ui.colored_label(SUCCESS, "Saved!");
         }
     }
 
@@ -1995,7 +1985,7 @@ impl ServerBoxApp {
     }
 
     fn map_preview(&mut self, ui: &mut egui::Ui, map: &str) {
-        let side = 96.0;
+        let side = 112.0;
         let size = egui::vec2(side, side);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
@@ -2044,19 +2034,31 @@ impl ServerBoxApp {
         }
         let painter = ui.painter_at(rect);
         let (r, g, b) = color_for(map);
-        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(r, g, b));
-        let font = ui.style().text_styles[&egui::TextStyle::Body].clone();
+        painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(r, g, b));
+        let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
+        let name = if map.chars().count() > 14 {
+            format!("{}…", map.chars().take(13).collect::<String>())
+        } else {
+            map.to_string()
+        };
         painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            map,
+            egui::pos2(rect.left() + 8.0, rect.top() + 7.0),
+            egui::Align2::LEFT_TOP,
+            "MAP",
+            font.clone(),
+            egui::Color32::from_white_alpha(150),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0),
+            egui::Align2::LEFT_BOTTOM,
+            name,
             font,
             egui::Color32::WHITE,
         );
     }
 
     fn addon_icon(&mut self, ui: &mut egui::Ui, name: &str) {
-        let size = egui::vec2(44.0, 44.0);
+        let size = egui::vec2(22.0, 22.0);
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let ctx = ui.ctx().clone();
         let mut candidates = addons::addon_preview_paths(
@@ -2094,7 +2096,7 @@ impl ServerBoxApp {
     }
 
     fn map_chapter_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.columns(2, |columns| {
             let campaigns: Vec<(usize, String)> = self
                 .campaigns
                 .iter()
@@ -2105,24 +2107,27 @@ impl ServerBoxApp {
                 .get(self.campaign_index)
                 .map(|c| c.1.clone())
                 .unwrap_or_default();
-            egui::ComboBox::from_label("Campaign")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for (index, title) in campaigns {
-                                if ui
-                                    .selectable_value(&mut self.campaign_index, index, title)
-                                    .changed()
-                                {
-                                    self.chapter_index = 0;
-                                    self.dirty.insert("quick".to_string());
+            labeled_field(&mut columns[0], "Campaign", |ui| {
+                egui::ComboBox::from_id_salt("campaign")
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for (index, title) in campaigns {
+                                    if ui
+                                        .selectable_value(&mut self.campaign_index, index, title)
+                                        .changed()
+                                    {
+                                        self.chapter_index = 0;
+                                        self.dirty.insert("quick".to_string());
+                                    }
                                 }
-                            }
-                        });
-                });
-            ui.add_space(8.0);
+                            });
+                    });
+            });
+
             let chapters: Vec<(usize, String, String)> = self
                 .campaigns
                 .get(self.campaign_index)
@@ -2139,17 +2144,25 @@ impl ServerBoxApp {
                 .get(self.chapter_index)
                 .map(|c| c.2.clone())
                 .unwrap_or_default();
-            egui::ComboBox::from_label("Chapter")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(260.0)
-                        .show(ui, |ui| {
-                            for (index, _, label) in chapters {
-                                ui.selectable_value(&mut self.chapter_index, index, label);
-                            }
-                        });
-                });
+            labeled_field(&mut columns[1], "Chapter", |ui| {
+                egui::ComboBox::from_id_salt("chapter")
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(260.0)
+                            .show(ui, |ui| {
+                                for (index, _, label) in chapters {
+                                    if ui
+                                        .selectable_value(&mut self.chapter_index, index, label)
+                                        .changed()
+                                    {
+                                        self.dirty.insert("quick".to_string());
+                                    }
+                                }
+                            });
+                    });
+            });
         });
         if let Some(chapter) = self
             .campaigns
@@ -2158,127 +2171,72 @@ impl ServerBoxApp {
         {
             self.profile.map = chapter.map.clone();
         }
-        self.map_preview(ui, &self.profile.map.clone());
     }
 
     fn mode_difficulty_row(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.columns(3, |columns| {
             let modes = self.mode_options.clone();
-            egui::ComboBox::from_label("Mode")
-                .selected_text(self.profile.game_mode.clone())
-                .show_ui(ui, |ui| {
-                    for mode in modes {
-                        if ui
-                            .selectable_value(&mut self.profile.game_mode, mode.clone(), mode)
-                            .changed()
-                        {
-                            self.refresh_campaigns();
-                            self.dirty.insert("quick".to_string());
-                        }
-                    }
-                });
-            ui.add_space(8.0);
-            let allowed = catalog::difficulty_allowed(&self.profile.game_mode);
-            ui.add_enabled_ui(allowed, |ui| {
-                let difficulties = self.difficulty_options.clone();
-                egui::ComboBox::from_label("Difficulty")
-                    .selected_text(if allowed {
-                        self.profile.difficulty.clone()
-                    } else {
-                        "n/a".to_string()
-                    })
+            labeled_field(&mut columns[0], "Mode", |ui| {
+                egui::ComboBox::from_id_salt("mode")
+                    .width(ui.available_width())
+                    .selected_text(self.profile.game_mode.clone())
                     .show_ui(ui, |ui| {
-                        for difficulty in difficulties {
+                        for mode in modes {
                             if ui
-                                .selectable_value(
-                                    &mut self.profile.difficulty,
-                                    difficulty.clone(),
-                                    difficulty,
-                                )
+                                .selectable_value(&mut self.profile.game_mode, mode.clone(), mode)
                                 .changed()
                             {
+                                self.refresh_campaigns();
                                 self.dirty.insert("quick".to_string());
                             }
                         }
                     });
             });
+
+            let allowed = catalog::difficulty_allowed(&self.profile.game_mode);
+            let difficulties = self.difficulty_options.clone();
+            labeled_field(&mut columns[1], "Difficulty", |ui| {
+                ui.add_enabled_ui(allowed, |ui| {
+                    egui::ComboBox::from_id_salt("difficulty")
+                        .width(ui.available_width())
+                        .selected_text(if allowed {
+                            self.profile.difficulty.clone()
+                        } else {
+                            "n/a".to_string()
+                        })
+                        .show_ui(ui, |ui| {
+                            for difficulty in difficulties {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.profile.difficulty,
+                                        difficulty.clone(),
+                                        difficulty,
+                                    )
+                                    .changed()
+                                {
+                                    self.dirty.insert("quick".to_string());
+                                }
+                            }
+                        });
+                });
+            });
+
+            labeled_field(&mut columns[2], "Max players", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.players_edit)
+                        .desired_width(ui.available_width()),
+                )
+                .on_hover_text("Maximum number of players on this server");
+                let parsed = self.players_edit.trim().parse::<u8>().ok();
+                if let Some(value) = parsed
+                    && value >= 1
+                    && self.profile.max_players != value
+                {
+                    self.profile.max_players = value;
+                    self.dirty.insert("quick".to_string());
+                }
+            });
         });
-    }
-
-    fn cpu_graph(&self, ui: &mut egui::Ui, outer: egui::Rect) {
-        let painter = ui.painter_at(outer);
-        let left = outer.min.x + 38.0;
-        let right = outer.max.x - 6.0;
-        let top = outer.min.y + 10.0;
-        let bottom = outer.max.y - 14.0;
-        let plot = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
-        painter.rect_stroke(
-            plot,
-            3.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(60, 72, 84)),
-            egui::StrokeKind::Inside,
-        );
-
-        let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
-        let max = self
-            .cpu_history
-            .iter()
-            .map(|(_, value)| *value)
-            .fold(100.0f32, f32::max)
-            .max(100.0);
-        for (label, y) in [
-            ("100%", plot.min.y),
-            ("50%", plot.center().y),
-            ("0%", plot.max.y),
-        ] {
-            painter.line_segment(
-                [egui::pos2(plot.min.x, y), egui::pos2(plot.max.x, y)],
-                egui::Stroke::new(
-                    1.0,
-                    egui::Color32::from_rgba_unmultiplied(120, 140, 160, 70),
-                ),
-            );
-            painter.text(
-                egui::pos2(plot.min.x - 3.0, y),
-                egui::Align2::RIGHT_CENTER,
-                label,
-                font.clone(),
-                egui::Color32::GRAY,
-            );
-        }
-        painter.text(
-            egui::pos2(plot.min.x, plot.max.y + 7.0),
-            egui::Align2::LEFT_CENTER,
-            "-10m",
-            font.clone(),
-            egui::Color32::GRAY,
-        );
-        painter.text(
-            egui::pos2(plot.max.x, plot.max.y + 7.0),
-            egui::Align2::RIGHT_CENTER,
-            "now",
-            font.clone(),
-            egui::Color32::GRAY,
-        );
-
-        if self.cpu_history.len() < 2 {
-            return;
-        }
-        let now = Instant::now();
-        let points: Vec<egui::Pos2> = self
-            .cpu_history
-            .iter()
-            .map(|(when, value)| {
-                let elapsed = now.duration_since(*when).as_secs_f32().min(600.0);
-                let x = plot.max.x - (elapsed / 600.0) * plot.width();
-                let y = plot.max.y - (value / max).clamp(0.0, 1.0) * plot.height();
-                egui::pos2(x, y)
-            })
-            .collect();
-        painter.add(egui::Shape::line(
-            points,
-            egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 190, 255)),
-        ));
     }
 
     /// One plain-language card at the top of the Overview: what is happening,
@@ -2290,26 +2248,26 @@ impl ServerBoxApp {
             (
                 "Docker is not running".to_string(),
                 "Start Docker Desktop once. ServerBox keeps everything else ready.".to_string(),
-                egui::Color32::from_rgb(255, 110, 110),
+                DANGER,
             )
         } else if !self.snapshot_ready {
             (
-                "Checking the server...".to_string(),
+                "Checking the server…".to_string(),
                 "This takes a second on the first paint.".to_string(),
-                egui::Color32::GRAY,
+                MUTED,
             )
         } else if !created {
             (
                 "Server is not set up yet".to_string(),
                 "One click creates the container with the 100 tick setup already applied."
                     .to_string(),
-                egui::Color32::from_rgb(255, 190, 90),
+                WARNING,
             )
         } else if running && self.snapshot.query.map.is_none() {
             (
                 "Server is starting…".to_string(),
                 "Waiting for the game to answer. The first start can take a minute.".to_string(),
-                egui::Color32::from_rgb(255, 190, 90),
+                WARNING,
             )
         } else if running {
             (
@@ -2328,33 +2286,42 @@ impl ServerBoxApp {
                         .unwrap_or(self.profile.max_players),
                     self.profile.tickrate
                 ),
-                egui::Color32::from_rgb(80, 220, 120),
+                SUCCESS,
             )
         } else {
             (
                 "Server is stopped".to_string(),
                 "Start it to play. The map, 100 tick and player count are already saved."
                     .to_string(),
-                egui::Color32::from_rgb(255, 190, 90),
+                WARNING,
             )
         };
 
-        egui::Frame::group(ui.style())
-            .inner_margin(16.0)
+        egui::Frame::default()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(18, 16))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    status_dot(ui, color, 13.0);
+                    ui.add_space(6.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(title).size(20.0).strong().color(color));
-                        ui.label(egui::RichText::new(subtitle).small());
+                        ui.label(egui::RichText::new(title).size(19.0).strong().color(color));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(subtitle).size(12.5).color(MUTED))
+                                .wrap(),
+                        );
                         if running {
-                            ui.add_space(4.0);
+                            ui.add_space(8.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
                                         .monospace()
-                                        .size(16.0),
+                                        .size(16.0)
+                                        .strong(),
                                 );
-                                if ui.button("Copy connect address").clicked() {
+                                if ui.button("Copy address").clicked() {
                                     let endpoint = copy_endpoint(&self.ip, self.profile.port);
                                     if let Ok(mut clipboard) = arboard::Clipboard::new() {
                                         let _ = clipboard.set_text(endpoint.clone());
@@ -2366,43 +2333,34 @@ impl ServerBoxApp {
                                     .copy_toast
                                     .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
                                 {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(80, 220, 120),
-                                        "Copied",
+                                    ui.colored_label(SUCCESS, "Copied");
+                                }
+                                if let Some(ping) = self.snapshot.ping_ms {
+                                    ui.add_space(8.0);
+                                    let (text, tint) = if ping > 5 {
+                                        (format!("response {ping} ms"), WARNING)
+                                    } else {
+                                        (format!("response {ping} ms"), SUCCESS)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(text).small().color(tint),
+                                    )
+                                    .on_hover_text(
+                                        "A2S round trip: two network trips plus the server's own frame time. Locally the network part is under 1 ms, so this is mostly server tick time.",
                                     );
                                 }
                             });
-                            if let Some(ping) = self.snapshot.ping_ms {
-                                // A2S round trip: two network trips plus the
-                                // server's own frame time. Locally the network
-                                // part is under 1 ms, so this number is mostly
-                                // srcds frame/tick time, not internet latency.
-                                let text = if ping > 5 {
-                                    format!(
-                                        "Server response: {ping} ms. Normal for a local 100 tick server: the real network path is under 1 ms, the rest is the server frame."
-                                    )
-                                } else {
-                                    format!("Server response: {ping} ms")
-                                };
-                                ui.label(
-                                    egui::RichText::new(text)
-                                        .small()
-                                        .color(if ping > 5 {
-                                            egui::Color32::from_rgb(255, 190, 120)
-                                        } else {
-                                            egui::Color32::from_rgb(80, 220, 120)
-                                        }),
-                                );
-                            }
                         }
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+
+                    right_aligned(ui, |ui| {
                         if !self.snapshot_ready {
-                            ui.colored_label(egui::Color32::GRAY, "Checking...");
+                            ui.label(egui::RichText::new("Checking…").color(MUTED));
                         } else if !self.docker_ok {
                             if ui.button("Retry").clicked() {
                                 self.check_docker();
                             }
+                            ui.add_space(6.0);
                             if ui.button("Start Docker Desktop").clicked() {
                                 match docker::launch_desktop() {
                                     Ok(()) => {
@@ -2412,29 +2370,25 @@ impl ServerBoxApp {
                                 }
                             }
                         } else if !created {
-                            if ui
-                                .button(egui::RichText::new("Set up server").strong())
-                                .clicked()
-                            {
-                                self.tab = Tab::Containers;
+                            if ui.add(primary_button("Create server")).clicked() {
+                                self.create_docker_container();
                             }
                         } else if running {
                             if ui.button("Stop").clicked() {
                                 self.docker_action("stop", "stop");
                             }
-                        } else if ui
-                            .button(egui::RichText::new("Start server").strong())
-                            .clicked()
-                        {
+                        } else if ui.add(primary_button("Start server")).clicked() {
                             self.docker_action("start", "start");
                         }
                         if let Some(action) = &self.pending_action {
                             let text = match action.as_str() {
-                                "stop" => "Stopping...",
-                                "start" => "Starting...",
-                                _ => "Working...",
+                                "stop" => "Stopping…",
+                                "start" => "Starting…",
+                                "restart" => "Restarting…",
+                                "create" => "Creating…",
+                                _ => "Working…",
                             };
-                            ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
+                            ui.label(egui::RichText::new(text).color(WARNING));
                         }
                     });
                 });
@@ -2442,140 +2396,32 @@ impl ServerBoxApp {
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(ui.available_width());
-        ui.heading(format!("Server: {}", self.profile.hostname));
-        ui.add_space(8.0);
-        self.connection_card(ui);
-        ui.add_space(12.0);
-
-        // Lifecycle buttons live directly under the status card, where the
-        // user looks first.
-        egui::Frame::group(ui.style())
-            .inner_margin(12.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if !self.docker_ok {
-                        ui.colored_label(egui::Color32::GRAY, "Start Docker to control the server");
-                    } else {
-                        let running = self.snapshot.state == "running";
-                        let created = self.snapshot.created;
-                        let start = ui.add_enabled(created && !running, egui::Button::new("start"));
-                        if start.on_hover_text("Start a stopped container").clicked() {
-                            self.docker_action("start", "start");
-                        }
-                        ui.add_space(12.0);
-                        let stop = ui.add_enabled(running, egui::Button::new("stop"));
-                        if stop.on_hover_text("Stop a running container").clicked() {
-                            self.docker_action("stop", "stop");
-                        }
-                        ui.add_space(12.0);
-                        let restart = ui.add_enabled(running, egui::Button::new("restart"));
-                        if restart
-                            .on_hover_text("Restart a running container")
-                            .clicked()
-                        {
-                            self.docker_action("restart", "restart");
-                        }
-                        ui.add_space(12.0);
-                    }
-                    if let Some(action) = &self.pending_action {
-                        let text = match action.as_str() {
-                            "stop" => "Stopping...",
-                            "start" => "Starting...",
-                            "restart" => "Restarting...",
-                            "remove" => "Removing...",
-                            "create" => "Creating...",
-                            _ => "Working...",
-                        };
-                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
-                    }
-                });
-                if self.pull_active || self.pull_total > 0 {
-                    ui.add_space(8.0);
-                    let fraction = if self.pull_total == 0 {
-                        0.0
-                    } else {
-                        self.pull_current as f32 / self.pull_total as f32
-                    };
-                    let text = format!(
-                        "{} MB / {} MB {}",
-                        self.pull_current / 1_000_000,
-                        self.pull_total / 1_000_000,
-                        self.pull_speed
-                    );
-                    ui.add(egui::ProgressBar::new(fraction).text(text));
-                }
-                if !self.vpn_adapters.is_empty()
-                    && self.snapshot.state == "running"
-                    && self.snapshot.query.map.is_none()
-                {
-                    ui.add_space(6.0);
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 90),
-                        format!(
-                            "VPN is on ({}). Steam may not initialize while it is active: the game client needs UDP to Steam. Turn the VPN off, or add Docker/Steam to its split tunneling.",
-                            self.vpn_adapters.join(", ")
-                        ),
-                    );
-                }
-            });
-        ui.add_space(12.0);
-
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                let top = ui.cursor().min.y + 8.0;
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(format!(
-                            "Map: {}",
-                            self.snapshot
-                                .query
-                                .map
-                                .as_deref()
-                                .unwrap_or(&self.profile.map)
-                        ));
-                        ui.add_space(12.0);
-                        ui.label(format!(
-                            "Players: {}/{}",
-                            self.snapshot.query.players.unwrap_or(0),
-                            self.snapshot
-                                .query
-                                .max_players
-                                .unwrap_or(self.profile.max_players)
-                        ));
-                        ui.add_space(12.0);
-                        ui.label(format!(
-                            "CPU: ~{}%",
-                            self.snapshot
-                                .resources
-                                .cpu_percent
-                                .map(|v| format!("{v:.0}"))
-                                .unwrap_or_else(|| "n/a".to_string())
-                        ));
-                        ui.add_space(12.0);
-                        ui.label(format!(
-                            "RAM: {} MB",
-                            self.snapshot
-                                .resources
-                                .memory_mb
-                                .map(|v| format!("{v:.0}"))
-                                .unwrap_or_else(|| "n/a".to_string())
-                        ));
-                    });
-                });
-                let graph_x = ui.cursor().min.x + 12.0;
-                let graph =
-                    egui::Rect::from_min_size(egui::pos2(graph_x, top), egui::vec2(180.0, 48.0));
-                self.cpu_graph(ui, graph);
-                ui.allocate_rect(graph, egui::Sense::hover());
-            });
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                &self.profile.hostname,
+                "Your Left 4 Dead 2 dedicated server at a glance.",
+            );
+            self.connection_card(ui);
+            if self.pull_active || self.pull_total > 0 {
+                ui.add_space(8.0);
+                let fraction = if self.pull_total == 0 {
+                    0.0
+                } else {
+                    self.pull_current as f32 / self.pull_total as f32
+                };
+                ui.add(egui::ProgressBar::new(fraction).text(format!(
+                    "Downloading image: {} MB / {} MB {}",
+                    self.pull_current / 1_000_000,
+                    self.pull_total / 1_000_000,
+                    self.pull_speed
+                )));
+            }
             if let Some((current, total)) = self.snapshot.install
                 && current < total
             {
-                ui.add_space(6.0);
-                let width = (ui.available_width() - 12.0).max(200.0);
-                ui.add_sized(
-                    [width, 18.0],
+                ui.add_space(8.0);
+                ui.add(
                     egui::ProgressBar::new(current as f32 / total as f32).text(format!(
                         "Installing server: {} / {} MB",
                         current / 1000,
@@ -2583,125 +2429,190 @@ impl ServerBoxApp {
                     )),
                 );
             }
-        });
-
-        ui.add_space(12.0);
-        ui.group(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("LAN IP: {}", self.ip));
+            if !self.vpn_adapters.is_empty()
+                && self.snapshot.state == "running"
+                && self.snapshot.query.map.is_none()
+            {
                 ui.add_space(8.0);
-                ui.label(format!("Port: {}", self.profile.port));
-                if ui
-                    .button("Change port")
-                    .on_hover_text(
-                        "Change the published game port. 27015 is reserved for the L4D2 client.",
-                    )
-                    .clicked()
-                {
-                    self.port_popup = true;
-                    self.port_edit = self.profile.port.to_string();
-                }
-                ui.add_space(6.0);
-                if ui
-                    .button("Copy LAN")
-                    .on_hover_text("Copy LAN IP:port to clipboard")
-                    .clicked()
-                {
-                    let endpoint = copy_endpoint(&self.ip, self.profile.port);
-                    if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                        let _ = clipboard.set_text(endpoint.clone());
+                notice_card(
+                    ui,
+                    WARNING,
+                    "VPN is active",
+                    &format!(
+                        "{} may block the Steam connection the server needs. Turn the VPN off or add Docker to its split tunneling.",
+                        self.vpn_adapters.join(", ")
+                    ),
+                );
+            }
+            ui.add_space(12.0);
+            self.metrics_row(ui);
+            ui.add_space(16.0);
+            self.endpoint_card(ui);
+            ui.add_space(4.0);
+            self.quick_settings_card(ui);
+        });
+    }
+
+    /// Four equal tiles: map, players, CPU and RAM.
+    fn metrics_row(&mut self, ui: &mut egui::Ui) {
+        let gap = 8.0;
+        let width = ((ui.available_width() - gap * 3.0) / 4.0).floor();
+        let map = self
+            .snapshot
+            .query
+            .map
+            .clone()
+            .unwrap_or_else(|| self.profile.map.clone());
+        let map = if map.chars().count() > 18 {
+            format!("{}…", map.chars().take(17).collect::<String>())
+        } else {
+            map
+        };
+        let players = format!(
+            "{}/{}",
+            self.snapshot.query.players.unwrap_or(0),
+            self.snapshot
+                .query
+                .max_players
+                .unwrap_or(self.profile.max_players)
+        );
+        let cpu = self
+            .snapshot
+            .resources
+            .cpu_percent
+            .map(|v| format!("{v:.0}%"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let ram = self
+            .snapshot
+            .resources
+            .memory_mb
+            .map(|v| format!("{v:.0} MB"))
+            .unwrap_or_else(|| "n/a".to_string());
+        ui.horizontal(|ui| {
+            stat_tile(ui, width, "Map", &map, ACCENT);
+            stat_tile(ui, width, "Players", &players, SUCCESS);
+            stat_tile(ui, width, "CPU", &cpu, MUTED);
+            stat_tile(ui, width, "RAM", &ram, MUTED);
+        });
+    }
+
+    fn endpoint_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("LAN ADDRESS").size(11.0).color(MUTED));
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
+                            .monospace()
+                            .size(17.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                });
+                right_aligned(ui, |ui| {
+                    if ui
+                        .button("Change port")
+                        .on_hover_text(
+                            "Change the published game port. 27015 is reserved for the L4D2 client.",
+                        )
+                        .clicked()
+                    {
+                        self.port_popup = true;
+                        self.port_edit = self.profile.port.to_string();
                     }
-                    ui.ctx().copy_text(endpoint);
-                    self.copy_toast = Some(Instant::now());
-                }
-                if self
-                    .copy_toast
-                    .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
-                {
-                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "Copied");
-                }
+                });
             });
+            ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "Use the LAN address above from this PC and from LAN players. The L4D2 client always binds UDP 27015, so ServerBox publishes the server on port {port} instead. Do not use 127.0.0.1.",
-                    port = self.profile.port
+                    "Share this address with LAN players. The L4D2 client always binds UDP 27015, so ServerBox publishes the server on port {}. Do not use 127.0.0.1.",
+                    self.profile.port
                 ))
-                .small()
-                .color(egui::Color32::from_rgb(255, 190, 120)),
+                .size(11.5)
+                .color(MUTED),
             );
         });
+    }
 
-        ui.add_space(16.0);
-        ui.heading("Quick settings");
-        ui.add_space(8.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Hostname");
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.profile.hostname)
-                                .desired_width(420.0),
-                        )
-                        .changed()
-                    {
-                        self.dirty.insert("quick".to_string());
-                    }
+    fn quick_settings_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            section_label(ui, "Quick settings");
+            ui.add_space(8.0);
+            let map = self.profile.map.clone();
+            ui.horizontal_top(|ui| {
+                self.map_preview(ui, &map);
+                ui.add_space(16.0);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    labeled_field(ui, "Hostname", |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.profile.hostname)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("quick".to_string());
+                        }
+                    });
+                    ui.add_space(8.0);
+                    self.map_chapter_row(ui);
+                    ui.add_space(8.0);
+                    self.mode_difficulty_row(ui);
                 });
-                ui.add_space(12.0);
-                self.map_chapter_row(ui);
-                ui.add_space(12.0);
-                self.mode_difficulty_row(ui);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label("Max players")
-                        .on_hover_text("Maximum number of players on this server");
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut self.players_edit).desired_width(80.0))
-                        .changed()
-                    {
-                        self.dirty.insert("quick".to_string());
-                    }
-                });
-                ui.add_space(12.0);
+            });
+            ui.add_space(12.0);
+            right_aligned(ui, |ui| {
+                self.saved_check(ui, "quick");
                 let save = ui.add_enabled(
                     self.dirty.contains("quick"),
-                    egui::Button::new("Save quick settings"),
+                    primary_button("Save quick settings"),
                 );
                 if save.clicked() {
                     self.save_profile();
                     self.mark_saved("quick");
                 }
-                self.saved_check(ui, "quick");
             });
+        });
     }
 
     fn containers_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Server");
-        ui.label(
-            "One server in one container. Profiles with different configs live in the Config tab.",
-        );
-        ui.add_space(10.0);
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                "Server",
+                "One server in one container. Different configs live in the Config tab.",
+            );
 
-        egui::Frame::group(ui.style())
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.heading("Server settings");
-                ui.add_space(6.0);
-                ui.label("Docker container name");
-                ui.text_edit_singleline(&mut self.profile.container_name);
+            card(ui, |ui| {
+                section_label(ui, "Identification");
                 ui.add_space(8.0);
-                ui.label("Server image");
-                ui.text_edit_singleline(&mut self.image);
-                ui.add_space(10.0);
-                ui.label("Container resources");
-                ui.horizontal(|ui| {
+                ui.columns(2, |columns| {
+                    labeled_field(&mut columns[0], "Docker container name", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.profile.container_name)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                    labeled_field(&mut columns[1], "Server image", |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.image)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Container resources");
+                ui.add_space(8.0);
+                field_row(ui, "RAM", |ui| {
                     if ui
                         .add(
                             egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
                                 .step_by(512.0)
-                                .text("RAM (MB)"),
+                                .suffix(" MB"),
                         )
                         .changed()
                     {
@@ -2712,24 +2623,24 @@ impl ServerBoxApp {
                         "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
                     );
                 });
-                ui.horizontal(|ui| {
+                field_row(ui, "CPU cores", |ui| {
                     if ui
-                        .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2).text("CPU cores"))
+                        .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
                         .changed()
                     {
                         self.dirty.insert("resources".to_string());
                     }
                     help(
                         ui,
-                        "30 tick without addons: 1 core is enough. 30 tick with many addons: 2 cores. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count. More cores only help several servers.",
+                        "30 tick without addons: 1 core is enough. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count.",
                     );
                 });
-                ui.horizontal(|ui| {
+                field_row(ui, "Disk", |ui| {
                     if ui
                         .add(
                             egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
                                 .step_by(5.0)
-                                .text("Disk (GB)"),
+                                .suffix(" GB"),
                         )
                         .changed()
                     {
@@ -2737,26 +2648,32 @@ impl ServerBoxApp {
                     }
                     help(
                         ui,
-                        "Disk space for the Docker writable layer. 30 GB is the default; the game files live in the image and do not use this space.",
+                        "Disk space for the Docker writable layer. 30 GB is the default; game files live in the image and do not use it.",
                     );
                 });
-                let apply = ui.add_enabled(
-                    self.snapshot.created && self.dirty.contains("resources"),
-                    egui::Button::new("Save & apply limits"),
-                );
-                if apply
-                    .on_hover_text(
-                        "Saves resource limits and recreates the container to apply them automatically",
-                    )
-                    .clicked()
-                {
-                    self.save_profile();
-                    self.mark_saved("resources");
-                }
-                self.saved_check(ui, "resources");
+                ui.add_space(10.0);
+                right_aligned(ui, |ui| {
+                    self.saved_check(ui, "resources");
+                    let apply = ui.add_enabled(
+                        self.snapshot.created && self.dirty.contains("resources"),
+                        primary_button("Save & apply limits"),
+                    );
+                    if apply
+                        .on_hover_text(
+                            "Saves resource limits and recreates the container to apply them",
+                        )
+                        .clicked()
+                    {
+                        self.save_profile();
+                        self.mark_saved("resources");
+                    }
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Access");
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("RCON password");
+                field_row(ui, "RCON password", |ui| {
                     let reveal = ui
                         .button("Show")
                         .on_hover_text("Hold to reveal the RCON password")
@@ -2771,22 +2688,11 @@ impl ServerBoxApp {
                     );
                     help(
                         ui,
-                        "Password for the RCON console (remote server administration). Use a strong one if the server is online; friends do not need it to join.",
+                        "Password for the RCON console. Friends do not need it to join.",
                     );
                 });
-                ui.add_space(10.0);
-                ui.separator();
-                ui.heading("Internet access");
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Friends connect to your public IP:{port}. Forward UDP and TCP {port} on your router and allow it in Windows Firewall. A Steam group is optional — leave it empty to disable — and the server stays visible on the LAN either way.",
-                        port = self.profile.port
-                    ))
-                    .small(),
-                );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Steam group ID");
+                field_row(ui, "Steam group ID", |ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.profile.steam_group)
                             .desired_width(260.0)
@@ -2794,210 +2700,315 @@ impl ServerBoxApp {
                     );
                     help(
                         ui,
-                        "Optional. Numeric ID of your Steam group; it is applied live after the server starts and only affects browser/group listing. Leave it empty (or 0) to disable — the server works without it and is still visible on the LAN.",
+                        "Optional. Applied live after the server starts and only affects browser/group listing. Empty or 0 disables it; the server stays visible on the LAN.",
                     );
                 });
-                ui.add_space(10.0);
-                let save = ui.add_enabled(
-                    self.dirty.contains("servers"),
-                    egui::Button::new("Save server settings"),
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Friends connect to your public IP:{} . Forward UDP and TCP {} on your router and allow it in Windows Firewall.",
+                        self.profile.port, self.profile.port
+                    ))
+                    .size(11.5)
+                    .color(MUTED),
                 );
-                if save.clicked() {
-                    self.save_profile();
-                    self.mark_saved("servers");
-                }
-                self.saved_check(ui, "servers");
+                ui.add_space(8.0);
+                right_aligned(ui, |ui| {
+                    self.saved_check(ui, "servers");
+                    let save = ui.add_enabled(
+                        self.dirty.contains("servers"),
+                        primary_button("Save server settings"),
+                    );
+                    if save.clicked() {
+                        self.save_profile();
+                        self.mark_saved("servers");
+                    }
+                });
             });
 
-        ui.add_space(16.0);
-        egui::Frame::group(ui.style())
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.heading("Docker container of this server");
-                ui.add_space(6.0);
+            card(ui, |ui| {
+                section_label(ui, "Container status");
+                ui.add_space(8.0);
                 if !self.docker_ok {
-                    ui.colored_label(
-                        egui::Color32::GRAY,
-                        "Docker is not running — start it to manage the container",
+                    notice_card(
+                        ui,
+                        DANGER,
+                        "Docker is not running",
+                        "Start Docker Desktop to manage the container.",
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label("Status");
-                        if self.snapshot.created {
-                            ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "CREATED");
+                        let (label, color) = if self.snapshot.created {
+                            ("Container created", SUCCESS)
                         } else {
-                            ui.colored_label(egui::Color32::from_rgb(255, 110, 110), "NOT CREATED");
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(action) = &self.pending_action {
-                        let text = match action.as_str() {
-                            "create" => "Creating container and installing the server...",
-                            "remove" => "Removing container...",
-                            "start" => "Starting...",
-                            "stop" => "Stopping...",
-                            "restart" => "Restarting...",
-                            _ => "Working...",
+                            ("Container not created yet", DANGER)
                         };
-                        ui.colored_label(egui::Color32::from_rgb(255, 190, 90), text);
-                        ui.add_space(6.0);
-                    }
-                    ui.horizontal(|ui| {
-                        let create = ui.add_enabled(
-                            !self.snapshot.created,
-                            egui::Button::new("Create container"),
-                        );
-                        if create
-                            .on_hover_text("Create and start this server in Docker")
-                            .clicked()
-                        {
-                            self.create_docker_container();
-                        }
-                        ui.add_space(10.0);
-                        let remove = ui.add_enabled(
-                            self.snapshot.created,
-                            egui::Button::new("Remove container"),
-                        );
-                        if remove
-                            .on_hover_text("Delete the Docker container (game files inside container are removed; host cfg/addons are kept)")
-                            .clicked()
-                        {
-                            self.confirm_remove_container = true;
-                        }
+                        status_dot(ui, color, 10.0);
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(label).strong().color(color));
+                        right_aligned(ui, |ui| {
+                            let remove =
+                                ui.add_enabled(self.snapshot.created, egui::Button::new("Remove"));
+                            if remove
+                                .on_hover_text("Delete the container. Host cfg/addons are kept.")
+                                .clicked()
+                            {
+                                self.confirm_remove_container = true;
+                            }
+                            ui.add_space(6.0);
+                            if self.snapshot.created {
+                                let running = self.snapshot.state == "running";
+                                if ui
+                                    .add_enabled(running, egui::Button::new("Restart"))
+                                    .clicked()
+                                {
+                                    self.docker_action("restart", "restart");
+                                }
+                                ui.add_space(6.0);
+                                let toggle = if running {
+                                    ui.button("Stop")
+                                } else {
+                                    ui.add(primary_button("Start"))
+                                };
+                                if toggle.clicked() {
+                                    let action = if running { "stop" } else { "start" };
+                                    self.docker_action(action, action);
+                                }
+                            } else if ui.add(primary_button("Create container")).clicked() {
+                                self.create_docker_container();
+                            }
+                        });
                     });
+                    if let Some(action) = &self.pending_action {
+                        ui.add_space(6.0);
+                        let text = match action.as_str() {
+                            "create" => "Creating container and installing the server…",
+                            "remove" => "Removing container…",
+                            "start" => "Starting…",
+                            "stop" => "Stopping…",
+                            "restart" => "Restarting…",
+                            _ => "Working…",
+                        };
+                        ui.label(egui::RichText::new(text).color(WARNING));
+                    }
                 }
             });
+        });
     }
 
     fn addons_tab(&mut self, ui: &mut egui::Ui) {
-        // The page is taller than most windows once both addon lists are shown,
-        // so keep it scrollable.
-        egui::ScrollArea::vertical()
-            .id_salt("addons_page")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.addons_page(ui));
+        // Load workshop thumbnails once, when the page is first opened.
+        if !self.art_preloaded && !self.local_addons.is_empty() {
+            self.art_preloaded = true;
+            self.preload_addon_art();
+        }
+        // Addon lists scroll inside their own frames; the page itself is fixed.
+        self.addons_page(ui);
     }
 
     fn addons_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Addons");
-        ui.label(
-            egui::RichText::new(
-                "The server needs map packs and VScript addons (they change game logic), and one click copies your whole library anyway. Only pure cosmetic addons are optional: they are labelled \"no maps\" and merely cost some memory.",
-            ),
-        );
-        ui.add_space(6.0);
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                "Addons",
+                "Map packs and VScript addons shape the server; cosmetic addons are optional. One click copies your whole library.",
+            );
 
-        ui.horizontal(|ui| {
-            match &self.sync_diff {
-                Some(diff) if diff.synced() => {
-                    ui.colored_label(egui::Color32::from_rgb(80, 220, 120), "All synced!");
-                }
-                Some(diff) => {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 190, 90),
-                        format!(
-                            "Not synced: missing {} / extra {}",
-                            diff.missing, diff.extra
-                        ),
-                    );
-                }
-                None => {
-                    ui.colored_label(egui::Color32::GRAY, "Sync status unknown");
-                }
-            }
-            ui.add_space(12.0);
-            if ui.button("Refresh status").clicked() {
-                self.refresh_server_addons();
-            }
-            ui.add_space(12.0);
-            let game = PathBuf::from(self.local_game_path.trim());
-            let server = self.paths.addons_dir(&self.profile.id);
-            let backups = self.paths.backups_dir(&self.profile.id);
-            let ptx = self.ptx.clone();
-            let sync = ui
-                .add_enabled(
-                    !self.local_addons.is_empty() && !self.syncing,
-                    egui::Button::new("Sync all addons from my game")
-                        .min_size(egui::vec2(0.0, 28.0)),
-                )
-                .on_hover_text(
-                    "Copies every addon from your game to the server and removes server-only leftovers.",
-                );
-            if sync.clicked() {
-                self.syncing = true;
-                self.sync_done = 0;
-                self.sync_total = 0;
-                self.dispatch("sync", async move {
-                    let report = addons::sync_all(&game, &server, &backups, move |done, total| {
-                        let _ = ptx.send((done, total));
-                    })?;
-                    Ok(report.to_string())
+            // Status and the two page-level actions.
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    match &self.sync_diff {
+                        Some(diff) if diff.synced() => {
+                            status_dot(ui, SUCCESS, 9.0);
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new("All synced").color(SUCCESS));
+                        }
+                        Some(diff) => {
+                            status_dot(ui, WARNING, 9.0);
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Not synced: missing {} / extra {}",
+                                    diff.missing, diff.extra
+                                ))
+                                .color(WARNING),
+                            );
+                        }
+                        None => {
+                            status_dot(ui, MUTED, 9.0);
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new("Sync status unknown").color(MUTED));
+                        }
+                    }
+                    right_aligned(ui, |ui| {
+                        let game = PathBuf::from(self.local_game_path.trim());
+                        let server = self.paths.addons_dir(&self.profile.id);
+                        let backups = self.paths.backups_dir(&self.profile.id);
+                        let ptx = self.ptx.clone();
+                        let sync = ui
+                            .add_enabled(
+                                !self.local_addons.is_empty() && !self.syncing,
+                                primary_button("Sync all from my game"),
+                            )
+                            .on_hover_text(
+                                "Copies every addon from your game to the server and removes server-only leftovers.",
+                            );
+                        if sync.clicked() {
+                            self.syncing = true;
+                            self.sync_done = 0;
+                            self.sync_total = 0;
+                            self.dispatch("sync", async move {
+                                let report =
+                                    addons::sync_all(&game, &server, &backups, move |done, total| {
+                                        let _ = ptx.send((done, total));
+                                    })?;
+                                Ok(report.to_string())
+                            });
+                            self.addons_restart_notice = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Refresh").clicked() {
+                            self.refresh_server_addons();
+                        }
+                    });
                 });
-                self.addons_restart_notice = true;
+            });
+
+            // What the server currently has, as three colored counters.
+            let total = self.server_addons.len();
+            let maps = self.map_pack_titles.len().min(total);
+            let scripts = self.server_scripts.len();
+            let cosmetic = total.saturating_sub(maps).saturating_sub(scripts);
+            let gap = 8.0;
+            let width = ((ui.available_width() - gap * 3.0) / 4.0).floor();
+            ui.horizontal(|ui| {
+                stat_tile(
+                    ui,
+                    width,
+                    "On the server",
+                    &total.to_string(),
+                    egui::Color32::WHITE,
+                );
+                stat_tile(ui, width, "Maps", &maps.to_string(), SUCCESS);
+                stat_tile(ui, width, "Scripts", &scripts.to_string(), SCRIPT);
+                stat_tile(ui, width, "Cosmetic", &cosmetic.to_string(), DANGER);
+            });
+            ui.add_space(12.0);
+
+            self.addon_lists(ui);
+
+            if self.sync_total > 0 {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
+                        format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
+                    ),
+                );
+            }
+            if self.art_total > 0 {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(self.art_loaded as f32 / self.art_total as f32).text(
+                        format!("Loading addon art {}/{}", self.art_loaded, self.art_total),
+                    ),
+                );
+                ui.ctx().request_repaint();
+            }
+
+            // Tools are secondary, so they stay folded; the lists above never do.
+            egui::CollapsingHeader::new("Addon tools and local folder")
+                .default_open(false)
+                .id_salt("addon_tools")
+                .show(ui, |ui| {
+                    let mut advanced = |ui: &mut egui::Ui| {
+                        ui.columns(2, |columns| {
+                            columns[0].group(|ui| {
+                                ui.label("Local game folder");
+                                ui.horizontal(|ui| {
+                                    let width = (ui.available_width() - 100.0).max(120.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.local_game_path)
+                                                .desired_width(width),
+                                        )
+                                        .changed()
+                                    {
+                                        self.game_path_warning = !self.game_path_is_valid();
+                                    }
+                                    ui.add_space(6.0);
+                                    if ui.button("Auto-detect").clicked() {
+                                        self.detect_game();
+                                    }
+                                });
+                                if !self.game_path_is_valid() {
+                                    ui.colored_label(
+                                        DANGER,
+                                        "Game folder not found — specify the path to Left 4 Dead 2 (or Auto-detect). Only the game folder is needed; Steam and Docker paths are detected automatically.",
+                                    );
+                                }
+                            });
+                            columns[1].group(|ui| {
+                                ui.label("Drop .vpk here to install on this server");
+                                if ui.button("Choose .vpk file...").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("VPK", &["vpk"])
+                                        .pick_file()
+                                {
+                                    self.install_paths(vec![path]);
+                                }
+                            });
+                        });
+                    };
+                    advanced(ui);
+                });
+
+            if !self.local_client_only_scanned && !self.local_addons.is_empty() {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Scanning addons for maps…")
+                        .small()
+                        .color(MUTED),
+                );
+            }
+            if self.snapshot.crash {
+                ui.add_space(10.0);
+                notice_card(
+                    ui,
+                    DANGER,
+                    "The server stopped unexpectedly",
+                    &format!(
+                        "Last map: {}. Disable the addon you added last in the list above, then start the server again.",
+                        self.snapshot
+                            .query
+                            .map
+                            .as_deref()
+                            .unwrap_or(&self.profile.map)
+                    ),
+                );
+            }
+            if self.addons_restart_notice {
+                ui.add_space(10.0);
+                notice_card(
+                    ui,
+                    WARNING,
+                    "Restart needed",
+                    "Restart the server (or change the map) to apply addon changes.",
+                );
+            }
+            if !self.game_path_is_valid() && !self.local_game_path.trim().is_empty() {
+                ui.add_space(10.0);
+                notice_card(
+                    ui,
+                    DANGER,
+                    "Left 4 Dead 2 folder not found",
+                    "Open Addon tools and set the path, or press Auto-detect.",
+                );
             }
         });
+    }
 
-        // Plain summary of what the server has, without opening Advanced.
-        let mut map_packs = self.map_pack_titles.clone();
-        map_packs.sort();
-        ui.add_space(6.0);
-        if self.server_addons.is_empty() {
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 190, 90),
-                "The server has no addons yet. Click \"Sync all addons from my game\".",
-            );
-        } else if !self.campaign_scan_done {
-            ui.label(
-                egui::RichText::new(format!(
-                    "On the server: {} addons, scanning for maps...",
-                    self.server_addons.len()
-                ))
-                .small()
-                .color(egui::Color32::GRAY),
-            );
-        } else {
-            let scripts = self.server_scripts.len();
-            let cosmetic = self
-                .server_addons
-                .len()
-                .saturating_sub(map_packs.len())
-                .saturating_sub(scripts);
-            let mut text = format!("On the server: {} addons", self.server_addons.len());
-            if map_packs.is_empty() {
-                text.push_str(" (no map packs yet)");
-            } else {
-                let shown: Vec<String> = map_packs.iter().take(3).cloned().collect();
-                let extra = map_packs.len().saturating_sub(shown.len());
-                text.push_str(&format!(", maps: {}", shown.join(", ")));
-                if extra > 0 {
-                    text.push_str(&format!(" and {extra} more"));
-                }
-            }
-            if scripts > 0 {
-                text.push_str(&format!(" • {scripts} script addons"));
-            }
-            if cosmetic > 0 {
-                text.push_str(&format!(" • {cosmetic} cosmetic"));
-            }
-            ui.label(
-                egui::RichText::new(text)
-                    .small()
-                    .color(egui::Color32::from_rgb(80, 220, 120)),
-            );
-        }
-        if !self.game_path_is_valid() && !self.local_game_path.trim().is_empty() {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 110, 110),
-                    "Left 4 Dead 2 folder not found.",
-                );
-                if ui.button("Auto-detect").clicked() {
-                    self.detect_game();
-                }
-            });
-        }
-
+    /// The two always-visible addon lists: local game and server.
+    fn addon_lists(&mut self, ui: &mut egui::Ui) {
         let dropped: Vec<PathBuf> = ui
             .ctx()
             .input(|input| input.raw.dropped_files.clone())
@@ -3013,73 +3024,22 @@ impl ServerBoxApp {
             self.install_paths(dropped);
         }
 
-        ui.add_space(8.0);
-        let advanced = egui::CollapsingHeader::new("Advanced: manage every addon file")
-            .default_open(false)
-            .show(ui, |ui| {
-        if self.art_total > 0 {
-            ui.add(
-                egui::ProgressBar::new(self.art_loaded as f32 / self.art_total as f32).text(
-                    format!("Loading addon art {}/{}", self.art_loaded, self.art_total),
-                ),
-            );
-            ui.ctx().request_repaint();
-        }
-        ui.columns(2, |columns| {
-            columns[0].group(|ui| {
-                ui.label("Local game folder");
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 100.0).max(120.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.local_game_path)
-                                .desired_width(width),
-                        )
-                        .changed()
-                    {
-                        self.game_path_warning = !self.game_path_is_valid();
-                    }
-                    ui.add_space(6.0);
-                    if ui.button("Auto-detect").clicked() {
-                        self.detect_game();
-                    }
-                });
-                if !self.game_path_is_valid() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(255, 110, 110),
-                        "Game folder not found — specify the path to Left 4 Dead 2 (or Auto-detect). Only the game folder is needed; Steam and Docker paths are detected automatically.",
-                    );
-                }
-            });
-            columns[1].group(|ui| {
-                ui.label("Drop .vpk here to install on this server");
-                if ui.button("Choose .vpk file...").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("VPK", &["vpk"])
-                        .pick_file()
-                {
-                    self.install_paths(vec![path]);
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-        ui.add_space(6.0);
+        let row_height = 30.0;
         let game_root_for_actions = PathBuf::from(self.local_game_path.trim());
         let server_dir_for_actions = self.paths.addons_dir(&self.profile.id);
         let selected_game_vec: Vec<String> = self.selected_game.iter().cloned().collect();
         let selected_server_vec: Vec<String> = self.selected_server.iter().cloned().collect();
+        let list_fill = ui.visuals().extreme_bg_color;
+        let list_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+
         ui.columns(2, |columns| {
-            columns[0].heading("In the game");
+            list_header(&mut columns[0], "In the game", self.local_addons.len());
+            let mut all = self.selected_game.len() == self.local_addons.len()
+                && !self.local_addons.is_empty();
             columns[0].horizontal(|ui| {
-                ui.label(format!("{} addons", self.local_addons.len()));
-                ui.add_space(8.0);
-                if ui.button("Refresh game list").clicked() {
+                if ui.button("Refresh").clicked() {
                     self.refresh_local_addons();
                 }
-                ui.add_space(8.0);
-                let mut all = self.selected_game.len() == self.local_addons.len()
-                    && !self.local_addons.is_empty();
                 if ui.checkbox(&mut all, "Select all").changed() {
                     if all {
                         self.selected_game =
@@ -3089,59 +3049,61 @@ impl ServerBoxApp {
                     }
                 }
             });
+            columns[0].add_space(4.0);
             let game_entries = self.local_addons.clone();
             let game_titles = self.addon_titles.clone();
             let game_selected = self.selected_game.clone();
-            let row_height = 36.0;
-            egui::ScrollArea::vertical()
-                .id_salt("game_addons_scroll")
-                .max_height(300.0)
-                .auto_shrink([false, false])
-                .show_rows(
-                    &mut columns[0],
-                    row_height,
-                    game_entries.len(),
-                    |ui, rows| {
-                        for index in rows {
-                            let entry = &game_entries[index];
-                            ui.horizontal(|ui| {
-                                ui.set_height(row_height);
-                                ui.label(format!("{}.", index + 1));
-                                let mut selected = game_selected.contains(&entry.path);
-                                if ui.checkbox(&mut selected, "").changed() {
-                                    self.toggle_game(&entry.path, selected);
-                                }
-                                self.addon_icon(ui, &entry.path);
-                                if self.local_scripts.contains(&entry.path) {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(120, 190, 255),
-                                        "scripts",
-                                    )
-                                    .on_hover_text(
-                                        "This addon ships VScripts, which the server can run.",
+            let game_scanned = self.local_client_only_scanned;
+            let game_title_width = (columns[0].available_width() - 155.0).max(60.0);
+            egui::Frame::default()
+                .fill(list_fill)
+                .stroke(list_stroke)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(6.0)
+                .show(&mut columns[0], |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("game_addons_scroll")
+                        .max_height(380.0)
+                        .min_scrolled_height(380.0)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_height, game_entries.len(), |ui, rows| {
+                            for index in rows {
+                                let entry = &game_entries[index];
+                                let kind = addon_badge(
+                                    self.local_client_only.contains(&entry.path),
+                                    self.local_scripts.contains(&entry.path),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row_height);
+                                    let mut selected = game_selected.contains(&entry.path);
+                                    if ui.checkbox(&mut selected, "").changed() {
+                                        self.toggle_game(&entry.path, selected);
+                                    }
+                                    self.addon_icon(ui, &entry.path);
+                                    badge_sized(ui, kind, game_scanned);
+                                    let title = title_for(&entry.path, &game_titles);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(game_title_width, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(title).size(12.5),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(entry.path.as_str());
+                                        },
                                     );
-                                }
-                                if self.local_client_only.contains(&entry.path) {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 190, 120),
-                                        "no maps",
-                                    )
-                                    .on_hover_text(
-                                        "Cosmetic addon: no maps and no scripts, so the server does not need it, but it is copied and works.",
-                                    );
-                                }
-                                let title = title_for(&entry.path, &game_titles);
-                                ui.add(egui::Label::new(title).truncate())
-                                    .on_hover_text(entry.path.as_str());
-                            });
-                        }
-                    },
-                );
+                                });
+                            }
+                        });
+                });
             columns[0].add_space(8.0);
             columns[0].horizontal(|ui| {
                 let copy = ui.add_enabled(
                     !selected_game_vec.is_empty(),
-                    egui::Button::new("Copy selected to server"),
+                    primary_button("Copy selected to server"),
                 );
                 if copy.clicked() {
                     self.syncing = true;
@@ -3165,16 +3127,13 @@ impl ServerBoxApp {
                 }
             });
 
-            columns[1].heading("On the server");
+            list_header(&mut columns[1], "On the server", self.server_addons.len());
+            let mut all = self.selected_server.len() == self.server_addons.len()
+                && !self.server_addons.is_empty();
             columns[1].horizontal(|ui| {
-                ui.label(format!("{} addons", self.server_addons.len()));
-                ui.add_space(8.0);
                 if ui.button("Refresh").clicked() {
                     self.refresh_server_addons();
                 }
-                ui.add_space(8.0);
-                let mut all = self.selected_server.len() == self.server_addons.len()
-                    && !self.server_addons.is_empty();
                 if ui.checkbox(&mut all, "Select all").changed() {
                     if all {
                         self.selected_server =
@@ -3184,564 +3143,1024 @@ impl ServerBoxApp {
                     }
                 }
             });
+            columns[1].add_space(4.0);
             let server_entries = self.server_addons.clone();
             let server_titles = self.addon_titles.clone();
             let server_selected = self.selected_server.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("server_addons_scroll")
-                .max_height(300.0)
-                .auto_shrink([false, false])
-                .show_rows(
-                    &mut columns[1],
-                    row_height,
-                    server_entries.len(),
-                    |ui, rows| {
-                        for index in rows {
-                            let entry = &server_entries[index];
-                            ui.horizontal(|ui| {
-                                ui.set_height(row_height);
-                                ui.label(format!("{}.", index + 1));
-                                let mut selected = server_selected.contains(&entry.path);
-                                if ui.checkbox(&mut selected, "").changed() {
-                                    self.toggle_server(&entry.path, selected);
-                                }
-                                self.addon_icon(ui, &entry.path);
-                                if self.server_scripts.contains(&entry.path) {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(120, 190, 255),
-                                        "scripts",
-                                    )
-                                    .on_hover_text(
-                                        "This addon ships VScripts. The server runs them, so it is useful server-side.",
+            let server_scanned = self.server_client_only_scanned;
+            let server_title_width = (columns[1].available_width() - 155.0).max(60.0);
+            egui::Frame::default()
+                .fill(list_fill)
+                .stroke(list_stroke)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(6.0)
+                .show(&mut columns[1], |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("server_addons_scroll")
+                        .max_height(380.0)
+                        .min_scrolled_height(380.0)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_height, server_entries.len(), |ui, rows| {
+                            for index in rows {
+                                let entry = &server_entries[index];
+                                let kind = addon_badge(
+                                    self.server_client_only.contains(&entry.path),
+                                    self.server_scripts.contains(&entry.path),
+                                );
+                                ui.horizontal(|ui| {
+                                    ui.set_height(row_height);
+                                    let mut selected = server_selected.contains(&entry.path);
+                                    if ui.checkbox(&mut selected, "").changed() {
+                                        self.toggle_server(&entry.path, selected);
+                                    }
+                                    self.addon_icon(ui, &entry.path);
+                                    badge_sized(ui, kind, server_scanned);
+                                    let title = title_for(&entry.path, &server_titles);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(server_title_width, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(title).size(12.5),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(entry.path.as_str());
+                                        },
                                     );
-                                }
-                                if self.server_client_only.contains(&entry.path) {
-                                    ui.colored_label(
-                                        egui::Color32::from_rgb(255, 190, 120),
-                                        "no maps",
-                                    )
-                                    .on_hover_text(
-                                        "Cosmetic addon: no maps and no scripts. The server loads it anyway; it only costs extra memory.",
-                                    );
-                                }
-                                let title = title_for(&entry.path, &server_titles);
-                                ui.add(egui::Label::new(title).truncate())
-                                    .on_hover_text(entry.path.as_str());
-                            });
-                        }
-                    },
-                );
+                                });
+                            }
+                        });
+                });
             columns[1].add_space(8.0);
             columns[1].horizontal(|ui| {
                 let delete = ui.add_enabled(
                     !selected_server_vec.is_empty(),
-                    egui::Button::new("Delete selected from server"),
+                    egui::Button::new("Delete selected"),
                 );
                 if delete.clicked() {
                     self.confirm_delete_selected_addons = true;
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 let delete_all = ui.add_enabled(
                     !self.server_addons.is_empty(),
-                    egui::Button::new("Delete all from server"),
+                    egui::Button::new("Delete all"),
                 );
                 if delete_all.clicked() {
                     self.confirm_delete_all_addons = true;
                 }
             });
         });
-            });
-        if advanced.header_response.clicked() {
-            self.preload_addon_art();
-        }
-
-        if !self.local_client_only_scanned && !self.local_addons.is_empty() {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Scanning addons for maps...")
-                    .small()
-                    .color(egui::Color32::GRAY),
-            );
-        }
-        if !self.local_client_only.is_empty() {
-            ui.add_space(10.0);
-            ui.separator();
-            egui::CollapsingHeader::new(format!(
-                "{} addons without maps (cosmetic)",
-                self.local_client_only.len()
-            ))
-            .default_open(false)
-            .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "They are copied and loaded like the rest. A server does not need them, so they only add memory use; keep them if you want the same visuals on the server.",
-                )
-                .small(),
-            );
-            let mut paths: Vec<String> = self.local_client_only.iter().cloned().collect();
-            paths.sort();
-            egui::ScrollArea::vertical()
-                .id_salt("client_only_addons")
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for path in paths {
-                        let title = title_for(&path, &self.addon_titles);
-                        ui.label(format!("- {title} ({path})"));
-                    }
-                });
-            });
-        }
-        if self.snapshot.crash {
-            ui.add_space(10.0);
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 110, 110),
-                "The server stopped unexpectedly.",
-            );
-            ui.label(
-                egui::RichText::new(format!(
-                    "Last map: {}. Open Advanced and disable the addon you added last (its checkbox), then start the server again.",
-                    self.snapshot
-                        .query
-                        .map
-                        .as_deref()
-                        .unwrap_or(&self.profile.map)
-                ))
-                .small(),
-            );
-        }
-        if self.addons_restart_notice {
-            ui.add_space(8.0);
-            ui.colored_label(
-                egui::Color32::from_rgb(255, 190, 90),
-                "Restart the server to apply addon changes (or change the map).",
-            );
-        }
-        if self.sync_total > 0 {
-            let width = (ui.available_width() - 24.0).max(240.0);
-            ui.add_sized(
-                [width, 18.0],
-                egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
-                    format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
-                ),
-            );
-        }
     }
 
     fn config_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Profile");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let profiles: Vec<(String, String)> = self
-                .profiles
-                .iter()
-                .map(|p| (p.id.clone(), p.hostname.clone()))
-                .collect();
-            let selected = profiles
-                .iter()
-                .find(|(id, _)| id == &self.profile.id)
-                .map(|(_, name)| name.clone())
-                .unwrap_or_default();
-            let mut chosen_id = self.profile.id.clone();
-            egui::ComboBox::from_label("Active profile")
-                .selected_text(selected)
-                .show_ui(ui, |ui| {
-                    for (id, name) in profiles {
-                        ui.selectable_value(&mut chosen_id, id, name);
-                    }
-                });
-            if chosen_id != self.profile.id {
-                if self.dirty.is_empty() {
-                    self.switch_server(&chosen_id);
-                } else {
-                    self.pending_profile_switch = Some(chosen_id);
-                }
-            }
-            ui.add_space(8.0);
-            if ui.button("New profile...").clicked() {
-                self.new_profile_name.clear();
-                self.create_profile_open = true;
-            }
-            ui.add_space(8.0);
-            if ui.button("Rename...").clicked() {
-                self.rename_profile_text = self.profile.hostname.clone();
-                self.rename_profile_open = true;
-            }
-            ui.add_space(8.0);
-            let delete =
-                ui.add_enabled(self.profiles.len() > 1, egui::Button::new("Delete profile"));
-            if delete.clicked() {
-                self.delete_profile_open = true;
-            }
-        });
-        ui.label(
-            egui::RichText::new(
-                "Server settings are applied automatically: the app recreates and starts the container when needed. Config file edits on disk apply after restart/recreate.",
-            )
-            .small(),
-        );
-        ui.add_space(10.0);
-        ui.heading("Quick presets");
-        ui.horizontal(|ui| {
-            let setup30 = ui
-                .button("Stage 30 tick (casual)")
-                .on_hover_text("Stages 30 tick config and removes -tickrate 100. Click Save to apply.");
-            if setup30.clicked() {
-                self.stage_tickrate_preset(30);
-            }
-            ui.add_space(8.0);
-            let setup_btn = ui
-                .add_enabled(
-                    !self.install_100tick_active,
-                    egui::Button::new("Stage 100 tick (ideal)"),
-                )
-                .on_hover_text("Stages 100 tick config + -tickrate 100. Click Save to apply; required components are installed automatically when needed.");
-            if setup_btn.clicked() {
-                self.stage_tickrate_preset(100);
-            }
-            let installed =
-                serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id);
-            if installed && !self.install_100tick_active {
-                ui.label(
-                    egui::RichText::new("All components installed")
-                        .color(egui::Color32::from_rgb(120, 200, 120)),
-                );
-            }
-        });
-        if self.install_100tick_active {
-            let total = self.install_100tick_total.max(1);
-            let done = self.install_100tick_done.min(total);
-            ui.add(
-                egui::ProgressBar::new(done as f32 / total as f32)
-                    .text(format!("{done}/{total} {}", self.install_100tick_status)),
-            );
-        }
-        ui.label(
-            egui::RichText::new(
-                "100 tick preset is CR master-aligned (Competitive Rework). Setup applies the config, adds -tickrate 100, installs current MetaMod/SourceMod/L4DToolZ/CR fixes, then recreates and starts the container automatically. Recreate reuses the image's game files.",
-            )
-            .small(),
-        );
-        ui.add_space(12.0);
-        ui.separator();
-        ui.heading("Launch arguments");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui
-                .add(egui::TextEdit::singleline(&mut self.profile.extra_args).desired_width(420.0))
-                .changed()
-            {
-                self.dirty.insert("args".to_string());
-            }
-            help(
+        page_scope(ui, |ui| {
+            page_header(
                 ui,
-                "Extra srcds arguments (e.g. -tickrate 100). Requires container recreate.",
+                "Config",
+                "Profiles, the tick preset, launch arguments and the raw cfg files.",
             );
-        });
-        let save = ui.add_enabled(
-            self.dirty.contains("args"),
-            egui::Button::new("Save launch arguments"),
-        );
-        if save.clicked() {
-            self.save_profile();
-            self.mark_saved("args");
-        }
-        self.saved_check(ui, "args");
-        ui.add_space(12.0);
-        ui.separator();
-        ui.heading("Config files");
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            let names = self.config_files.clone();
-            egui::ComboBox::from_label("File")
-                .selected_text(self.config_selected.clone())
-                .show_ui(ui, |ui| {
-                    for name in names {
-                        if ui
-                            .selectable_value(&mut self.config_selected, name.clone(), name)
-                            .changed()
-                        {
-                            let path = self
-                                .paths
-                                .cfg_dir(&self.profile.id)
-                                .join(&self.config_selected);
-                            match config::read_text(&path) {
-                                Ok(text) => {
-                                    self.config_text = text.clone();
-                                    self.saved_config_text = text;
-                                }
-                                Err(error) => {
-                                    self.report_error("cannot read config file", error);
-                                    self.config_text.clear();
-                                    self.saved_config_text.clear();
-                                }
+
+            card(ui, |ui| {
+                section_label(ui, "Profile");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let profiles: Vec<(String, String)> = self
+                        .profiles
+                        .iter()
+                        .map(|p| (p.id.clone(), p.hostname.clone()))
+                        .collect();
+                    let selected = profiles
+                        .iter()
+                        .find(|(id, _)| id == &self.profile.id)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_default();
+                    let mut chosen_id = self.profile.id.clone();
+                    egui::ComboBox::from_id_salt("active_profile")
+                        .width(230.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (id, name) in profiles {
+                                ui.selectable_value(&mut chosen_id, id, name);
                             }
+                        });
+                    if chosen_id != self.profile.id {
+                        if self.dirty.is_empty() {
+                            self.switch_server(&chosen_id);
+                        } else {
+                            self.pending_profile_switch = Some(chosen_id);
                         }
                     }
+                    right_aligned(ui, |ui| {
+                        let delete = ui.add_enabled(
+                            self.profiles.len() > 1,
+                            egui::Button::new("Delete profile"),
+                        );
+                        if delete.clicked() {
+                            self.delete_profile_open = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Rename…").clicked() {
+                            self.rename_profile_text = self.profile.hostname.clone();
+                            self.rename_profile_open = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("New profile…").clicked() {
+                            self.new_profile_name.clear();
+                            self.create_profile_open = true;
+                        }
+                    });
                 });
-            ui.add_space(8.0);
-            if ui
-                .button("Reload from file")
-                .on_hover_text("Re-read the config and update GUI settings from it")
-                .clicked()
-            {
-                self.dirty.clear();
-                self.sync_profile_from_cfg();
-                self.refresh_config_files();
-            }
-            ui.add_space(8.0);
-            let save = ui.add_enabled(self.dirty.contains("config"), egui::Button::new("Save"));
-            if save.clicked() {
-                self.save_config_text();
-                self.mark_saved("config");
-            }
-            self.saved_check(ui, "config");
-        });
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if ui
-                .add(
-                    egui::TextEdit::multiline(&mut self.config_text)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(34)
-                        .code_editor(),
-                )
-                .changed()
-            {
-                self.dirty.insert("config".to_string());
-            }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Settings apply automatically; the container is recreated when needed.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                );
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Tick preset");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let setup30 = ui
+                        .add_sized(
+                            [200.0, 44.0],
+                            egui::Button::new("30 tick  ·  casual"),
+                        )
+                        .on_hover_text(
+                            "Stages the 30 tick config and removes -tickrate 100. Click Save to apply.",
+                        );
+                    if setup30.clicked() {
+                        self.stage_tickrate_preset(30);
+                    }
+                    ui.add_space(8.0);
+                    let setup100 = ui
+                        .add_enabled(
+                            !self.install_100tick_active,
+                            primary_button("100 tick  ·  recommended"),
+                        )
+                        .on_hover_text(
+                            "Stages 100 tick config + -tickrate 100. Click Save to apply; required components are installed automatically.",
+                        );
+                    if setup100.clicked() {
+                        self.stage_tickrate_preset(100);
+                    }
+                    let installed = serverbox_core::tickrate::is_100tick_installed(
+                        &self.paths,
+                        &self.profile.id,
+                    );
+                    if installed && !self.install_100tick_active {
+                        ui.add_space(8.0);
+                        status_dot(ui, SUCCESS, 9.0);
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new("Components installed").color(SUCCESS));
+                    }
+                });
+                if self.install_100tick_active {
+                    ui.add_space(8.0);
+                    let total = self.install_100tick_total.max(1);
+                    let done = self.install_100tick_done.min(total);
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total as f32)
+                            .text(format!("{done}/{total} {}", self.install_100tick_status)),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "CR master-aligned: applies the config, adds -tickrate 100 and installs MetaMod/SourceMod/L4DToolZ/CR fixes automatically.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                );
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Launch arguments");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.profile.extra_args)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.dirty.insert("args".to_string());
+                    }
+                    help(
+                        ui,
+                        "Extra srcds arguments (e.g. -tickrate 100). Requires a container recreate.",
+                    );
+                });
+                ui.add_space(10.0);
+                right_aligned(ui, |ui| {
+                    self.saved_check(ui, "args");
+                    let save = ui.add_enabled(
+                        self.dirty.contains("args"),
+                        primary_button("Save launch arguments"),
+                    );
+                    if save.clicked() {
+                        self.save_profile();
+                        self.mark_saved("args");
+                    }
+                });
+            });
+
+            let editor_height = (ui.max_rect().bottom() - ui.cursor().top() - 110.0).max(120.0);
+            card(ui, |ui| {
+                section_label(ui, "Config files");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let names = self.config_files.clone();
+                    egui::ComboBox::from_id_salt("config_file")
+                        .width(230.0)
+                        .selected_text(self.config_selected.clone())
+                        .show_ui(ui, |ui| {
+                            for name in names {
+                                if ui
+                                    .selectable_value(&mut self.config_selected, name.clone(), name)
+                                    .changed()
+                                {
+                                    let path = self
+                                        .paths
+                                        .cfg_dir(&self.profile.id)
+                                        .join(&self.config_selected);
+                                    match config::read_text(&path) {
+                                        Ok(text) => {
+                                            self.config_text = text.clone();
+                                            self.saved_config_text = text;
+                                        }
+                                        Err(error) => {
+                                            self.report_error("cannot read config file", error);
+                                            self.config_text.clear();
+                                            self.saved_config_text.clear();
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    right_aligned(ui, |ui| {
+                        self.saved_check(ui, "config");
+                        let save = ui.add_enabled(
+                            self.dirty.contains("config"),
+                            primary_button("Save file"),
+                        );
+                        if save.clicked() {
+                            self.save_config_text();
+                            self.mark_saved("config");
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .button("Reload from file")
+                            .on_hover_text("Re-read the config and update GUI settings from it")
+                            .clicked()
+                        {
+                            self.dirty.clear();
+                            self.sync_profile_from_cfg();
+                            self.refresh_config_files();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cfg_editor")
+                    .max_height(editor_height)
+                    .min_scrolled_height(editor_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.config_text)
+                                    .desired_width(f32::INFINITY)
+                                    .code_editor(),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("config".to_string());
+                        }
+                    });
+            });
         });
     }
 
     fn motd_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("News of the day (MOTD)");
-        ui.label(
-            egui::RichText::new(
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                "News of the day",
                 "Shown when a player connects. HTML: h1-h3, p, b, i, br, font color, links and images. Saved to cfg/motd.txt.",
-            )
-            .small(),
-        );
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.profile.motd_enabled,
-                "Enable news of the day on the server",
             );
-            ui.add_space(8.0);
-            let save = ui.add_enabled(self.dirty.contains("servers"), egui::Button::new("Save"));
-            if save.clicked() {
-                self.save_profile();
-                self.mark_saved("servers");
-            }
-        });
-        ui.add_space(8.0);
-        ui.columns(2, |columns| {
-            columns[0].heading("Editor");
-            let editor_width = columns[0].available_width();
-            if columns[0]
-                .add_sized(
-                    [editor_width, 360.0],
-                    egui::TextEdit::multiline(&mut self.motd_text)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                )
-                .changed()
-            {
-                self.dirty.insert("motd".to_string());
-            }
-            columns[0].add_space(8.0);
-            columns[0].horizontal(|ui| {
-                let save = ui.add_enabled(self.dirty.contains("motd"), egui::Button::new("Save MOTD"));
-                if save.clicked() {
-                    self.save_motd();
-                }
-                self.saved_check(ui, "motd");
-                ui.add_space(8.0);
-                if ui.button("Upload image").clicked() {
-                    self.upload_motd_image();
-                }
-                ui.add_space(8.0);
-                if ui.button("Insert image URL").clicked() {
-                    self.image_url_popup = true;
-                }
-            });
-            columns[0].colored_label(
-                egui::Color32::GRAY,
-                "Images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix below.",
-            );
-            columns[0].horizontal(|ui| {
-                ui.label("Image URL prefix");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.motd_image_url_prefix)
-                        .desired_width(240.0),
-                );
-                help(
-                    ui,
-                    "Public http URL of the folder with uploaded images, e.g. http://example.com/motd_images. Empty = relative path (preview only).",
-                );
-            });
-            columns[0].add_space(4.0);
-            columns[0].label("Uploaded images:");
-            let images = self.motd_images.clone();
-            egui::ScrollArea::vertical()
-                .id_salt("motd_images")
-                .max_height(90.0)
-                .show(&mut columns[0], |ui| {
-                    for name in images {
-                        ui.horizontal(|ui| {
-                            ui.label(&name);
-                            if ui.button("Insert").clicked() {
-                                self.insert_motd_image(&name);
-                            }
-                            if ui.button("Delete").clicked() {
-                                self.confirm_delete_motd_image = Some(name.clone());
-                            }
-                        });
-                    }
-                });
-            if self.image_url_popup {
-                egui::Window::new("Insert image URL")
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(columns[0].ctx(), |ui| {
-                        ui.label("Direct URL to the image:");
-                        ui.text_edit_singleline(&mut self.image_url_edit);
-                        ui.horizontal(|ui| {
-                            if ui.button("Insert").clicked() {
-                                let url = self.image_url_edit.trim();
-                                if !url.is_empty() {
-                                    self.motd_text.push_str(&format!(
-                                        "\n<img src=\"{url}\" style=\"width:100%;height:100%;\">\n"
-                                    ));
-                                    self.dirty.insert("motd".to_string());
-                                }
-                                self.image_url_edit.clear();
-                                self.image_url_popup = false;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                self.image_url_popup = false;
-                            }
-                        });
-                    });
-            }
 
-            columns[1].heading("Preview (fixed 760 px, similar to in-game 2:1 panel)");
-            egui::ScrollArea::horizontal()
-                .id_salt("motd_preview_hscroll")
-                .show(&mut columns[1], |ui| {
-                    egui::Frame::group(ui.style())
-                        .fill(egui::Color32::from_rgb(24, 28, 32))
-                        .inner_margin(14.0)
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.profile.motd_enabled,
+                            "Show the news panel when a player connects",
+                        )
+                        .changed()
+                    {
+                        self.dirty.insert("servers".to_string());
+                    }
+                    right_aligned(ui, |ui| {
+                        self.saved_check(ui, "servers");
+                        let save = ui.add_enabled(
+                            self.dirty.contains("servers"),
+                            primary_button("Save setting"),
+                        );
+                        if save.clicked() {
+                            self.save_profile();
+                            self.mark_saved("servers");
+                        }
+                    });
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Editor");
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("motd_editor")
+                    .max_height(260.0)
+                    .min_scrolled_height(260.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.motd_text)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(14)
+                                    .code_editor(),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("motd".to_string());
+                        }
+                    });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let save =
+                        ui.add_enabled(self.dirty.contains("motd"), primary_button("Save MOTD"));
+                    if save.clicked() {
+                        self.save_motd();
+                    }
+                    self.saved_check(ui, "motd");
+                    right_aligned(ui, |ui| {
+                        if ui.button("Preview").clicked() {
+                            self.motd_preview_open = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Insert image URL").clicked() {
+                            self.image_url_popup = true;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Upload image").clicked() {
+                            self.upload_motd_image();
+                        }
+                    });
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Images");
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                field_row(ui, "Image URL prefix", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.motd_image_url_prefix)
+                            .desired_width(320.0),
+                    );
+                    help(
+                        ui,
+                        "Public http URL of the folder with uploaded images, e.g. http://example.com/motd_images. Empty = relative path (preview only).",
+                    );
+                });
+                ui.add_space(8.0);
+                let images = self.motd_images.clone();
+                if images.is_empty() {
+                    ui.label(egui::RichText::new("No images uploaded yet.").color(MUTED));
+                } else {
+                    egui::Frame::default()
+                        .fill(ui.visuals().extreme_bg_color)
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(8.0)
                         .show(ui, |ui| {
-                            ui.set_width(760.0);
                             egui::ScrollArea::vertical()
-                                .max_height(332.0)
+                                .id_salt("motd_images")
+                                .max_height(140.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.add_space(4.0);
+                                    for name in images {
+                                        ui.horizontal(|ui| {
+                                            ui.label(egui::RichText::new(&name).monospace());
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.button("Delete").clicked() {
+                                                        self.confirm_delete_motd_image =
+                                                            Some(name.clone());
+                                                    }
+                                                    ui.add_space(6.0);
+                                                    if ui.button("Insert").clicked() {
+                                                        self.insert_motd_image(&name);
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                });
+                        });
+                }
+            });
+        });
+
+        if self.image_url_popup {
+            egui::Window::new("Insert image URL")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Direct URL to the image:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.image_url_edit).desired_width(460.0),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button("Insert")).clicked() {
+                            let url = self.image_url_edit.trim();
+                            if !url.is_empty() {
+                                self.motd_text.push_str(&format!(
+                                    "\n<img src=\"{url}\" style=\"width:100%;height:100%;\">\n"
+                                ));
+                                self.dirty.insert("motd".to_string());
+                            }
+                            self.image_url_edit.clear();
+                            self.image_url_popup = false;
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Cancel").clicked() {
+                            self.image_url_popup = false;
+                        }
+                    });
+                });
+        }
+
+        if self.motd_preview_open {
+            let mut open = true;
+            egui::Window::new("MOTD preview")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(820.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new("Fixed 760 px panel, similar to the in-game 2:1 view.")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("motd_preview_scroll")
+                        .max_height(440.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::default()
+                                .fill(egui::Color32::from_rgb(28, 24, 20))
+                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(16.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(760.0);
                                     let html = self.motd_text.clone();
                                     render_motd_html(self, ui, &html);
-                                    ui.add_space(8.0);
+                                    ui.add_space(10.0);
                                     ui.separator();
-                                    ui.colored_label(egui::Color32::GRAY, "Shown on connect");
+                                    ui.label(
+                                        egui::RichText::new("Shown on connect")
+                                            .size(11.5)
+                                            .color(MUTED),
+                                    );
                                 });
                         });
                 });
-        });
+            if !open {
+                self.motd_preview_open = false;
+            }
+        }
     }
-
     fn info_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("L4D2 ServerBox");
-        ui.add_space(10.0);
-        ui.label(format!("Version: {}", serverbox_core::VERSION));
-        ui.label(format!("Author: {}", serverbox_core::AUTHOR));
-        ui.label("License: GPL-3.0-only");
-        ui.horizontal(|ui| {
-            ui.label("Repository:");
-            external_link(
-                self,
+        page_scope(ui, |ui| {
+            page_header(
                 ui,
-                "NexPG/L4D2-ServerBox on GitHub",
-                serverbox_core::REPOSITORY,
+                "Info",
+                "About this utility and how the dedicated server is installed.",
             );
+
+            card(ui, |ui| {
+                section_label(ui, "Application");
+                ui.add_space(8.0);
+                info_row(ui, "Version", serverbox_core::VERSION);
+                info_row(ui, "Author", serverbox_core::AUTHOR);
+                info_row(ui, "License", "GPL-3.0-only");
+                ui.horizontal(|ui| {
+                    key_label(ui, "Repository");
+                    external_link(
+                        self,
+                        ui,
+                        "NexPG/L4D2-ServerBox on GitHub",
+                        serverbox_core::REPOSITORY,
+                    );
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "How the server is installed");
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with an anonymous login. No Steam account is required.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "The download happens once per container, not once per PC. Removing the container also removes its game files; configs, profiles and addons stay on this PC.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "You only need to point the Addons tab at your installed Left 4 Dead 2 folder if you want to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be installed and running.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Legal");
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Copyright (C) 2026 NexPG")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Not affiliated with Valve Corporation. Left 4 Dead 2 and its content belong to Valve.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            });
         });
-        ui.add_space(10.0);
-        ui.heading("How the server is installed");
-        ui.label(
-            "On first start the Docker image downloads the left4dead2 dedicated-server files (app 222860) from Valve's Steam servers using SteamCMD with anonymous login. No Steam account or login is required. The download happens once per container, not once per PC: if you remove the container, its installed game files are removed too and the next Create downloads them again. Your configs, profiles and addons stay on this PC.",
-        );
-        ui.label(
-            "You only need to point the Addons tab at your installed Left 4 Dead 2 folder if you want to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be installed and running.",
-        );
-        ui.add_space(10.0);
-        ui.label("Copyright (C) 2026 NexPG");
-        ui.label(
-            "Not affiliated with Valve Corporation. Left 4 Dead 2 and its content belong to Valve.",
-        );
     }
 
     fn console_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("RCON console");
-        ui.add_space(6.0);
-        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
-        let up = ui.input(|input| input.key_pressed(egui::Key::ArrowUp));
-        let down = ui.input(|input| input.key_pressed(egui::Key::ArrowDown));
-        if up && !self.console_history.is_empty() {
-            self.history_index = self.history_index.saturating_sub(1);
-            self.console_input = self.console_history[self.history_index].clone();
-        }
-        if down && self.history_index + 1 < self.console_history.len() {
-            self.history_index += 1;
-            self.console_input = self.console_history[self.history_index].clone();
-        }
-
-        let terminal_size = egui::vec2(
-            ui.available_width(),
-            (ui.available_height() - 8.0).max(260.0),
-        );
-        let (rect, _) = ui.allocate_exact_size(terminal_size, egui::Sense::hover());
-        ui.painter()
-            .rect_filled(rect, 8.0, egui::Color32::from_rgb(18, 20, 24));
-        ui.painter().rect_stroke(
-            rect,
-            8.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 80, 95)),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(14.0);
-        let mut terminal = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(inner)
-                .layout(egui::Layout::top_down(egui::Align::LEFT)),
-        );
-        let output_height = (inner.height() - 34.0).max(100.0);
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .max_height(output_height)
-            .auto_shrink([false, false])
-            .show(&mut terminal, |ui| {
-                for line in &self.console_lines {
-                    let color = if line.command {
-                        egui::Color32::from_rgb(120, 220, 140)
-                    } else {
-                        egui::Color32::from_rgb(200, 210, 220)
-                    };
-                    ui.colored_label(color, line.text.as_str());
-                }
-            });
-        terminal.add_space(6.0);
-        terminal.horizontal(|ui| {
-            ui.colored_label(egui::Color32::from_rgb(120, 220, 140), ">");
-            let width = (ui.available_width() - 90.0).max(120.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.console_input)
-                    .id_source("rcon_input")
-                    .desired_width(width),
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                "Console",
+                "Run RCON commands on the running server. Enter sends, up and down arrows repeat history.",
             );
-            if ui.button("Send").clicked() || enter {
-                self.send_console_command();
+
+            let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            let up = ui.input(|input| input.key_pressed(egui::Key::ArrowUp));
+            let down = ui.input(|input| input.key_pressed(egui::Key::ArrowDown));
+            if up && !self.console_history.is_empty() {
+                self.history_index = self.history_index.saturating_sub(1);
+                self.console_input = self.console_history[self.history_index].clone();
             }
+            if down && self.history_index + 1 < self.console_history.len() {
+                self.history_index += 1;
+                self.console_input = self.console_history[self.history_index].clone();
+            }
+
+            ui.horizontal(|ui| {
+                let running = self.snapshot.state == "running";
+                status_dot(ui, if running { SUCCESS } else { MUTED }, 9.0);
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(if running {
+                        "Connected to the server"
+                    } else {
+                        "Server is not running — commands will fail"
+                    })
+                    .color(if running { SUCCESS } else { MUTED }),
+                );
+                right_aligned(ui, |ui| {
+                    if ui.button("Clear").clicked() {
+                        self.console_lines.clear();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let height = (ui.available_height() - 8.0).max(260.0);
+            egui::Frame::default()
+                .fill(ui.visuals().extreme_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(12.0)
+                .show(ui, |ui| {
+                    ui.set_min_height(height - 24.0);
+                    egui::ScrollArea::vertical()
+                        .stick_to_bottom(true)
+                        .max_height(height - 70.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for line in &self.console_lines {
+                                let (color, text) = if line.command {
+                                    (SUCCESS, egui::RichText::new(&line.text).monospace())
+                                } else {
+                                    (
+                                        egui::Color32::from_rgb(221, 212, 198),
+                                        egui::RichText::new(&line.text).monospace(),
+                                    )
+                                };
+                                ui.add(egui::Label::new(text.color(color)).wrap());
+                            }
+                        });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(">").monospace().color(SUCCESS));
+                        let width = (ui.available_width() - 90.0).max(120.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.console_input)
+                                .id_source("rcon_input")
+                                .desired_width(width)
+                                .hint_text("sv_tickrate"),
+                        );
+                        if ui.add(primary_button("Send")).clicked() || enter {
+                            self.send_console_command();
+                        }
+                    });
+                });
         });
     }
+}
+
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(217, 194, 160);
+const SUCCESS: egui::Color32 = egui::Color32::from_rgb(143, 203, 137);
+const SCRIPT: egui::Color32 = egui::Color32::from_rgb(127, 168, 217);
+const WARNING: egui::Color32 = egui::Color32::from_rgb(228, 178, 106);
+const DANGER: egui::Color32 = egui::Color32::from_rgb(226, 139, 123);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(167, 156, 139);
+
+/// Width every page centres itself inside, so all tabs share one rhythm.
+const CONTENT_WIDTH: f32 = 1000.0;
+
+/// Apply the single dark theme used by the whole utility.
+fn apply_style(ctx: &egui::Context) {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            use egui::{Color32, FontFamily, FontId, Shadow, TextStyle, Visuals};
+
+            style.text_styles.insert(
+                TextStyle::Heading,
+                FontId::new(21.0, FontFamily::Proportional),
+            );
+            style
+                .text_styles
+                .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
+            style.text_styles.insert(
+                TextStyle::Button,
+                FontId::new(14.0, FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                TextStyle::Small,
+                FontId::new(11.5, FontFamily::Proportional),
+            );
+            style.text_styles.insert(
+                TextStyle::Monospace,
+                FontId::new(13.0, FontFamily::Monospace),
+            );
+
+            let visuals = &mut style.visuals;
+            visuals.dark_mode = true;
+            *visuals = Visuals::dark();
+            visuals.panel_fill = Color32::from_rgb(19, 16, 13);
+            visuals.window_fill = Color32::from_rgb(27, 23, 19);
+            visuals.faint_bg_color = Color32::from_rgb(31, 26, 22);
+            visuals.extreme_bg_color = Color32::from_rgb(14, 12, 10);
+            visuals.override_text_color = Some(Color32::from_rgb(237, 230, 217));
+            visuals.weak_text_color = Some(MUTED);
+            visuals.hyperlink_color = ACCENT;
+            visuals.selection.bg_fill = Color32::from_rgb(138, 111, 74);
+            visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+            visuals.window_corner_radius = egui::CornerRadius::same(10);
+            visuals.menu_corner_radius = egui::CornerRadius::same(8);
+            visuals.window_shadow = Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(120),
+            };
+            visuals.popup_shadow = visuals.window_shadow;
+            visuals.window_stroke = egui::Stroke::new(1.0, Color32::from_rgb(58, 50, 42));
+
+            for widget in [
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.open,
+                &mut visuals.widgets.noninteractive,
+            ] {
+                widget.corner_radius = egui::CornerRadius::same(7);
+            }
+            visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(31, 26, 22);
+            visuals.widgets.noninteractive.bg_stroke =
+                egui::Stroke::new(1.0, Color32::from_rgb(58, 50, 42));
+            visuals.widgets.inactive.bg_fill = Color32::from_rgb(44, 38, 31);
+            visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(44, 38, 31);
+            visuals.widgets.inactive.bg_stroke =
+                egui::Stroke::new(1.0, Color32::from_rgb(69, 60, 50));
+            visuals.widgets.hovered.bg_fill = Color32::from_rgb(56, 47, 38);
+            visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(56, 47, 38);
+            visuals.widgets.hovered.bg_stroke =
+                egui::Stroke::new(1.0, Color32::from_rgb(90, 76, 61));
+            visuals.widgets.active.bg_fill = Color32::from_rgb(67, 56, 45);
+            visuals.widgets.active.weak_bg_fill = Color32::from_rgb(67, 56, 45);
+            visuals.widgets.active.bg_stroke =
+                egui::Stroke::new(1.0, Color32::from_rgb(110, 91, 70));
+            visuals.widgets.open.bg_fill = Color32::from_rgb(53, 44, 35);
+
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.interact_size = egui::vec2(40.0, 28.0);
+            style.spacing.menu_margin = egui::Margin::same(8);
+            style.spacing.slider_width = 190.0;
+            style.visuals.striped = false;
+        });
+    }
+}
+
+/// The content column is already sized by the fixed window layout, so pages
+/// just fill it. Kept as a named wrapper so every tab starts the same way.
+fn page_scope(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    add(ui);
+}
+
+/// Row of controls pinned to the right, with a fixed height so it never
+/// stretches the surrounding card.
+fn right_aligned(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 30.0),
+        egui::Layout::right_to_left(egui::Align::Center),
+        add,
+    );
+}
+
+/// Consistent page title block for every tab.
+fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    ui.label(egui::RichText::new(title).size(22.0).strong());
+    ui.label(egui::RichText::new(subtitle).size(12.5).color(MUTED));
+    ui.add_space(10.0);
+}
+
+/// Small filled circle used for statuses.
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32, diameter: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(diameter, diameter), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), diameter * 0.5, color);
+}
+
+/// Filled accent button for the one main action on a page.
+fn primary_button(text: &str) -> egui::Button<'static> {
+    egui::Button::new(
+        egui::RichText::new(text.to_string())
+            .strong()
+            .color(egui::Color32::from_rgb(27, 21, 16)),
+    )
+    .fill(ACCENT)
+    .corner_radius(egui::CornerRadius::same(7))
+}
+
+/// Equal-width summary tile: small caption on top, big value below.
+fn stat_tile(ui: &mut egui::Ui, width: f32, label: &str, value: &str, color: egui::Color32) {
+    let width = width.max(60.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 62.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        10.0,
+        ui.visuals().faint_bg_color,
+        ui.visuals().widgets.noninteractive.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let text_x = rect.left() + 14.0;
+    let clips = painter.with_clip_rect(rect.shrink2(egui::vec2(10.0, 6.0)));
+    let body = ui.style().text_styles[&egui::TextStyle::Body].clone();
+    clips.text(
+        egui::pos2(text_x, rect.top() + 11.0),
+        egui::Align2::LEFT_TOP,
+        label,
+        egui::FontId::new(11.5, body.family.clone()),
+        MUTED,
+    );
+    clips.text(
+        egui::pos2(text_x, rect.top() + 29.0),
+        egui::Align2::LEFT_TOP,
+        value,
+        egui::FontId::new(19.0, body.family),
+        color,
+    );
+}
+
+/// Classify an addon the same way the server does: cosmetics have neither
+/// maps nor scripts, scripts ship VScripts, everything else brings maps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddonBadge {
+    Map,
+    Script,
+    Cosmetic,
+}
+
+impl AddonBadge {
+    fn for_addon(client_only: bool, has_scripts: bool) -> Self {
+        if client_only {
+            Self::Cosmetic
+        } else if has_scripts {
+            Self::Script
+        } else {
+            Self::Map
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Script => "scripts",
+            Self::Cosmetic => "cosmetic",
+        }
+    }
+
+    fn color(self) -> egui::Color32 {
+        match self {
+            Self::Map => SUCCESS,
+            Self::Script => SCRIPT,
+            Self::Cosmetic => DANGER,
+        }
+    }
+}
+
+/// One visual container for a group of related controls.
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::default()
+        .fill(ui.visuals().faint_bg_color)
+        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add(ui);
+        });
+    ui.add_space(8.0);
+}
+
+/// Small accent caption that groups fields inside a card.
+fn section_label(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(12.5).strong().color(ACCENT));
+    ui.add_space(2.0);
+}
+
+fn addon_badge(client_only: bool, has_scripts: bool) -> AddonBadge {
+    AddonBadge::for_addon(client_only, has_scripts)
+}
+
+/// Colored chip used for addon kinds and statuses.
+fn badge(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    egui::Frame::default()
+        .fill(color.gamma_multiply(0.18))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin {
+            left: 5,
+            right: 5,
+            top: 1,
+            bottom: 1,
+        })
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).size(9.5).strong().color(color));
+        });
+}
+
+/// Left-aligned key label with a fixed width, so rows line up.
+fn key_label(ui: &mut egui::Ui, label: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(150.0, 24.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(egui::RichText::new(label).color(MUTED));
+        },
+    );
+}
+
+/// Two-column row: fixed label column, flexible control column.
+fn field_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        key_label(ui, label);
+        add(ui);
+    });
+}
+
+/// Caption above a full-width control, used by the quick settings grid.
+fn labeled_field(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.label(egui::RichText::new(label).size(11.5).color(MUTED));
+    ui.add_space(1.0);
+    add(ui);
+}
+
+/// Sidebar navigation entry: full-width button with an accent when active.
+fn nav_item(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let text = egui::RichText::new(label).size(14.0);
+    let button = if selected {
+        egui::Button::new(text.strong().color(egui::Color32::WHITE))
+            .fill(ACCENT.gamma_multiply(0.16))
+            .stroke(egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.45)))
+    } else {
+        egui::Button::new(text.color(MUTED))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+    };
+    let width = ui.available_width();
+    ui.add(button.corner_radius(7).min_size(egui::vec2(width, 34.0)))
+}
+
+/// Key/value line used by the Info page.
+fn info_row(ui: &mut egui::Ui, key: &str, value: &str) {
+    ui.horizontal(|ui| {
+        key_label(ui, key);
+        ui.label(value);
+    });
+}
+
+/// Title row of a list panel, with the item count next to the title.
+fn list_header(ui: &mut egui::Ui, title: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(title).size(15.0).strong());
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(count.to_string())
+                .size(12.0)
+                .color(MUTED),
+        );
+    });
+    ui.add_space(2.0);
+}
+
+/// Fixed-width badge so every addon title starts at the same x.
+fn badge_sized(ui: &mut egui::Ui, kind: AddonBadge, scanned: bool) {
+    let (text, color) = if scanned {
+        (kind.label(), kind.color())
+    } else {
+        ("scanning", MUTED)
+    };
+    ui.allocate_ui_with_layout(
+        egui::vec2(56.0, 16.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| badge(ui, text, color),
+    );
+}
+
+/// Informational banner: colored dot, short title and one sentence.
+fn notice_card(ui: &mut egui::Ui, color: egui::Color32, title: &str, text: &str) {
+    egui::Frame::default()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                status_dot(ui, color, 8.0);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new(title).strong().color(color));
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(12.0).color(MUTED)).wrap(),
+                    );
+                });
+            });
+        });
+    ui.add_space(8.0);
 }
 
 fn copy_endpoint(ip: &str, port: u16) -> String {
@@ -4004,9 +4423,9 @@ fn color_for(key: &str) -> (u8, u8, u8) {
         acc.wrapping_mul(31).wrapping_add(byte as u32)
     });
     (
-        55 + (hash % 90) as u8,
-        70 + ((hash >> 4) % 80) as u8,
-        85 + ((hash >> 8) % 90) as u8,
+        112 + (hash % 48) as u8,
+        82 + ((hash >> 4) % 28) as u8,
+        52 + ((hash >> 8) % 24) as u8,
     )
 }
 
@@ -4035,16 +4454,32 @@ impl eframe::App for ServerBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.repaint = Some(ui.ctx().clone());
         self.texture_budget = 6;
+        if let Ok(path) = std::env::var("SERVERBOX_SHOT_TO") {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static FRAMES: AtomicU32 = AtomicU32::new(0);
+            let frame = FRAMES.fetch_add(1, Ordering::Relaxed);
+            let after = std::env::var("SERVERBOX_SHOT_AFTER")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(30);
+            if frame == after {
+                ui.ctx().request_screenshot(move |image| {
+                    let _ = image::save_buffer(
+                        &path,
+                        image.as_raw(),
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    );
+                });
+            } else {
+                ui.ctx().request_repaint();
+            }
+        }
         self.refresh_dirty();
         if !self.zoom_applied {
-            for theme in [egui::Theme::Dark, egui::Theme::Light] {
-                ui.ctx().style_mut_of(theme, |style| {
-                    for font_id in style.text_styles.values_mut() {
-                        font_id.size = 14.0;
-                    }
-                });
-            }
-            ui.ctx().set_zoom_factor(1.25);
+            apply_style(ui.ctx());
+            ui.ctx().set_zoom_factor(1.0);
             self.zoom_applied = true;
         }
         if self.last_title != self.profile.hostname {
@@ -4086,39 +4521,136 @@ impl eframe::App for ServerBoxApp {
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending_close = true;
         }
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let text = if self.game_path_warning && !self.status.contains("Game folder") {
-                    "Game folder not found — specify the path to Left 4 Dead 2 in Addons"
-                        .to_string()
-                } else {
-                    self.status.clone()
-                };
-                let color = if text.starts_with("Error")
-                    || text.contains("Game folder not found")
-                    || text.contains("failed")
-                {
-                    egui::Color32::from_rgb(255, 110, 110)
-                } else if text.contains("not found") || text.contains("OFFLINE") {
-                    egui::Color32::from_rgb(255, 190, 90)
-                } else {
-                    egui::Color32::GRAY
-                };
-                ui.colored_label(color, text);
+        // Fixed two-column layout. Panels are intentionally not used here:
+        // inside eframe's root Ui they report the full window width to their
+        // children, which pushed cards past the right edge. Explicit rects keep
+        // every page inside the same box.
+        let full = ui.max_rect();
+        let status_height = 30.0;
+        let sidebar_width = 196.0;
+        let body_height = (full.height() - status_height).max(0.0);
+        let status_rect = egui::Rect::from_min_size(
+            egui::pos2(full.left(), full.bottom() - status_height),
+            egui::vec2(full.width(), status_height),
+        );
+        let sidebar_rect =
+            egui::Rect::from_min_size(full.min, egui::vec2(sidebar_width, body_height));
+        let content_rect = egui::Rect::from_min_size(
+            egui::pos2(full.left() + sidebar_width, full.top()),
+            egui::vec2((full.width() - sidebar_width).max(0.0), body_height),
+        );
+
+        let chrome = egui::Color32::from_rgb(22, 18, 15);
+        let divider = egui::Stroke::new(1.0, egui::Color32::from_rgb(48, 40, 33));
+        ui.painter().rect_filled(sidebar_rect, 0.0, chrome);
+        ui.painter().rect_filled(status_rect, 0.0, chrome);
+        ui.painter()
+            .vline(sidebar_rect.right(), sidebar_rect.y_range(), divider);
+        ui.painter()
+            .hline(status_rect.x_range(), status_rect.top(), divider);
+
+        // Status bar.
+        {
+            let mut status = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(status_rect.shrink2(egui::vec2(14.0, 5.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            let text = if self.game_path_warning && !self.status.contains("Game folder") {
+                "Game folder not found — specify the path to Left 4 Dead 2 in Addons".to_string()
+            } else {
+                self.status.clone()
+            };
+            let color = if text.starts_with("Error")
+                || text.contains("Game folder not found")
+                || text.contains("failed")
+            {
+                DANGER
+            } else if text.contains("not found") || text.contains("OFFLINE") {
+                WARNING
+            } else {
+                MUTED
+            };
+            status_dot(&mut status, color, 8.0);
+            status.add_space(2.0);
+            status.label(egui::RichText::new(text).size(12.0).color(color));
+            status.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(serverbox_core::VERSION)
+                        .size(11.0)
+                        .color(MUTED),
+                );
             });
-        });
-        egui::Panel::left("tabs")
-            .resizable(false)
-            .default_size(180.0)
-            .show(ui, |ui| {
-                ui.selectable_value(&mut self.tab, Tab::Dashboard, "Overview");
-                ui.selectable_value(&mut self.tab, Tab::Containers, "Server");
-                ui.selectable_value(&mut self.tab, Tab::Addons, "Addons");
-                ui.selectable_value(&mut self.tab, Tab::Config, "Config");
-                ui.selectable_value(&mut self.tab, Tab::Motd, "MOTD");
-                ui.selectable_value(&mut self.tab, Tab::Console, "Console");
-                ui.selectable_value(&mut self.tab, Tab::Info, "Info");
+        }
+
+        // Sidebar.
+        {
+            let mut side = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(sidebar_rect.shrink2(egui::vec2(12.0, 18.0)))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            side.set_width(sidebar_rect.width() - 24.0);
+            side.label(
+                egui::RichText::new("L4D2")
+                    .size(21.0)
+                    .strong()
+                    .color(ACCENT),
+            );
+            side.label(
+                egui::RichText::new("SERVERBOX")
+                    .size(10.5)
+                    .strong()
+                    .color(MUTED),
+            );
+            side.add_space(18.0);
+            for (tab, label) in [
+                (Tab::Dashboard, "Overview"),
+                (Tab::Containers, "Server"),
+                (Tab::Addons, "Addons"),
+                (Tab::Config, "Config"),
+                (Tab::Motd, "MOTD"),
+                (Tab::Console, "Console"),
+                (Tab::Info, "Info"),
+            ] {
+                if nav_item(&mut side, self.tab == tab, label).clicked() {
+                    self.tab = tab;
+                }
+                side.add_space(3.0);
+            }
+            side.add_space(10.0);
+        }
+
+        // Docker status pinned to the bottom of the sidebar.
+        {
+            let dock_rect = egui::Rect::from_min_size(
+                egui::pos2(sidebar_rect.left() + 12.0, sidebar_rect.bottom() - 62.0),
+                egui::vec2(sidebar_rect.width() - 24.0, 50.0),
+            );
+            let mut dock = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(dock_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            dock.separator();
+            dock.label(
+                egui::RichText::new("DOCKER")
+                    .size(10.0)
+                    .strong()
+                    .color(MUTED),
+            );
+            dock.horizontal(|ui| {
+                let (color, text) = if self.docker_ok {
+                    (SUCCESS, "Connected")
+                } else {
+                    (DANGER, "Not running")
+                };
+                status_dot(ui, color, 8.0);
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(text).size(12.0).color(color));
             });
+        }
+
         if self.tab != previous_tab && !self.dirty.is_empty() {
             self.pending_tab = Some(self.tab);
             self.tab = previous_tab;
@@ -4131,20 +4663,30 @@ impl eframe::App for ServerBoxApp {
             self.refresh_config_files();
         }
 
-        egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Addons => self.addons_tab(ui),
-            Tab::Console => self.console_tab(ui),
-            Tab::Info => self.info_tab(ui),
-            _ => {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                    Tab::Dashboard => self.dashboard(ui),
-                    Tab::Containers => self.containers_tab(ui),
-                    Tab::Config => self.config_tab(ui),
-                    Tab::Motd => self.motd_tab(ui),
-                    _ => unreachable!(),
-                });
+        // Page body inside the fixed content box, centred at CONTENT_WIDTH.
+        {
+            let inner = content_rect.shrink2(egui::vec2(18.0, 16.0));
+            let page_width = inner.width().min(CONTENT_WIDTH);
+            let page_pad = ((inner.width() - page_width) * 0.5).max(0.0);
+            let page_rect = egui::Rect::from_min_size(
+                egui::pos2(inner.left() + page_pad, inner.top()),
+                egui::vec2(page_width, inner.height()),
+            );
+            let mut content = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(page_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            match self.tab {
+                Tab::Addons => self.addons_tab(&mut content),
+                Tab::Console => self.console_tab(&mut content),
+                Tab::Info => self.info_tab(&mut content),
+                Tab::Dashboard => self.dashboard(&mut content),
+                Tab::Containers => self.containers_tab(&mut content),
+                Tab::Config => self.config_tab(&mut content),
+                Tab::Motd => self.motd_tab(&mut content),
             }
-        });
+        }
 
         if self.pending_tab.is_some() {
             let mut open = true;
@@ -4476,10 +5018,10 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("L4D2 ServerBox")
-            .with_inner_size([1094.0, 898.0])
-            .with_min_inner_size(egui::vec2(820.0, 600.0))
-            .with_position(egui::pos2(180.0, 80.0))
-            .with_resizable(true)
+            .with_inner_size([1280.0, 900.0])
+            .with_min_inner_size(egui::vec2(1280.0, 900.0))
+            .with_position(egui::pos2(80.0, 40.0))
+            .with_resizable(false)
             .with_icon(window_icon().expect("bundled app icon")),
         ..Default::default()
     };
@@ -4498,6 +5040,34 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addon_badge_colors_map_green_scripts_blue_cosmetic_red() {
+        assert_eq!(AddonBadge::for_addon(false, false), AddonBadge::Map);
+        assert_eq!(AddonBadge::for_addon(false, true), AddonBadge::Script);
+        assert_eq!(
+            AddonBadge::for_addon(true, true),
+            AddonBadge::Cosmetic,
+            "a cosmetic addon wins over a script flag"
+        );
+        assert_eq!(AddonBadge::Map.label(), "map");
+        assert_eq!(AddonBadge::Script.label(), "scripts");
+        assert_eq!(AddonBadge::Cosmetic.label(), "cosmetic");
+        assert_eq!(AddonBadge::Map.color(), SUCCESS);
+        assert_eq!(AddonBadge::Script.color(), SCRIPT);
+        assert_eq!(AddonBadge::Cosmetic.color(), DANGER);
+    }
+
+    #[test]
+    fn fallback_preview_colors_stay_warm() {
+        for name in ["c8m1_apartment", "santa_monica", "whisper", "custom_map"] {
+            let (r, g, b) = color_for(name);
+            assert!(
+                r >= g && g >= b,
+                "fallback map art must use the warm beige palette, got {name}: ({r}, {g}, {b})"
+            );
+        }
+    }
 
     #[test]
     fn copy_endpoint_includes_ip_and_port() {
