@@ -2762,7 +2762,7 @@ impl ServerBoxApp {
                     }
                     help(
                         ui,
-                        "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones. 100 tick costs ~3x more but still runs mainly on one thread — prefer a high clock over core count.",
+                        "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones. On Intel hybrid CPUs the last performance cores are used, not the E-cores.",
                     );
                 });
                 field_row(ui, "Disk", |ui| {
