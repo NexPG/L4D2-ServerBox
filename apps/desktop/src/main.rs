@@ -3805,10 +3805,7 @@ impl ServerBoxApp {
             );
 
             card(ui, |ui| {
-                let content_width = 300.0;
-                let pad = ((ui.available_width() - content_width) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
-                    ui.add_space(pad);
                     if let Some(icon) = self.app_icon_texture(ui.ctx()) {
                         ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(64.0, 64.0)));
                     }
@@ -4207,7 +4204,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(12.0)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_width(ui.available_width());
             add(ui);
         });
     ui.add_space(8.0);
