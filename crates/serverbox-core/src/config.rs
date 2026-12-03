@@ -236,7 +236,7 @@ impl AppPaths {
             return Ok(Vec::new());
         }
         let mut names = Vec::new();
-        for entry in fs::read_dir(self.cfg_dir(id))? {
+        for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             if !entry.path().is_file() {
                 continue;
@@ -244,6 +244,12 @@ impl AppPaths {
             if let Some(name) = entry.file_name().to_str() {
                 names.push(name.to_string());
             }
+        }
+        // Keep the list short: expose the managed NPC manager config as
+        // "sourcemod/l4d2_npc_manager.cfg" when it exists.
+        let npc_cfg = dir.join("sourcemod").join("l4d2_npc_manager.cfg");
+        if npc_cfg.is_file() {
+            names.push("sourcemod/l4d2_npc_manager.cfg".to_string());
         }
         names.sort();
         Ok(names)
@@ -747,7 +753,6 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
             ("fps_max", "999"),
-            ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "15"),
             ("sv_client_min_interp_ratio", "-1"),
@@ -772,25 +777,11 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
         }
         if installed {
             crate::tickrate::ensure_npc_manager_config(paths, &profile.id)?;
-            // Per-class NextBot smoothing and collision fixes. These cvars are
-            // provided by l4d2_npc_manager and the CR resolve-collision
-            // extension, so they are only written when the components exist.
-            lines.push(
-                "// NextBot smoothing (l4d2_npc_manager + resolve-collision fix)".to_string(),
-            );
+            // The NPC manager cvars (nb_update_frequency, nb_uf_*) live in
+            // cfg/sourcemod/l4d2_npc_manager.cfg: AutoExecConfig executes that
+            // after server.cfg, so writing them here would be overridden.
+            // Only the extension cvars and the 100 tick fixes stay here.
             for (key, value) in [
-                ("nb_uf_onoff", "1"),
-                ("nb_climb_fix", "1"),
-                ("nb_uf_Common", "0.01"),
-                ("nb_uf_Witch", "0.01"),
-                ("nb_uf_Smoker", "0.01"),
-                ("nb_uf_Boomer", "0.01"),
-                ("nb_uf_Hunter", "0.01"),
-                ("nb_uf_Spitter", "0.01"),
-                ("nb_uf_Jockey", "0.01"),
-                ("nb_uf_Charger", "0.01"),
-                ("nb_uf_Tank", "0.01"),
-                ("nb_uf_sb", "0.01"),
                 ("z_resolve_collision", "1"),
                 ("z_resolve_zombie_climb_up_ledge", "1"),
                 ("z_resolve_zombie_collision", "1"),
@@ -1099,6 +1090,25 @@ mod tests {
     }
 
     #[test]
+    fn cfg_files_include_the_sourcemod_npc_config() {
+        let dir = temp_dir("cfg_nested");
+        let paths = AppPaths { root: dir.clone() };
+        let profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        let sm = paths.cfg_dir(&profile.id).join("sourcemod");
+        fs::create_dir_all(&sm).unwrap();
+        fs::write(sm.join("l4d2_npc_manager.cfg"), "").unwrap();
+
+        let files = paths.cfg_files(&profile.id).unwrap();
+        assert!(files.contains(&"server.cfg".to_string()));
+        assert!(
+            files.contains(&"sourcemod/l4d2_npc_manager.cfg".to_string()),
+            "the NPC manager config must be editable in the Config tab"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tick_preset_writes_and_removes_cvars() {
         let dir = temp_dir("tick_preset");
         let paths = AppPaths { root: dir.clone() };
@@ -1107,13 +1117,13 @@ mod tests {
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         assert_eq!(profile.tickrate, 100);
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(text.contains("sm_cvar nb_update_frequency 0.01"));
+        assert!(text.contains("sm_cvar fps_max 999"));
         assert!(text.contains("sv_maxcmdrate 100"));
 
         apply_tick_preset(&paths, &mut profile, 30).unwrap();
         assert_eq!(profile.tickrate, 30);
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(!text.contains("nb_update_frequency"));
+        assert!(!text.contains("fps_max 999"));
         assert!(!text.contains("sv_maxcmdrate 100"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1166,12 +1176,12 @@ mod tests {
         )
         .unwrap();
         let before = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(!before.contains("sm_cvar nb_update_frequency 0.01"));
+        assert!(!before.contains("sm_cvar fps_max 999"));
 
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         let after = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(after.contains("// 100 tick preset"));
-        assert!(after.contains("sm_cvar nb_update_frequency 0.01"));
+        assert!(after.contains("sm_cvar fps_max 999"));
         assert_eq!(profile.tickrate, 100);
         assert!(profile.extra_args.contains("-tickrate 100"));
 
@@ -1283,16 +1293,16 @@ mod tests {
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(text.contains("sm_cvar nb_uf_Common 0.01"));
-        assert!(text.contains("sm_cvar nb_uf_Tank 0.01"));
-        assert!(text.contains("sm_cvar nb_uf_sb 0.01"));
+        assert!(
+            !text.contains("nb_uf_Common"),
+            "NPC manager cvars must live in cfg/sourcemod/l4d2_npc_manager.cfg"
+        );
+        assert!(
+            !text.contains("nb_update_frequency"),
+            "nb_update_frequency is managed by the NPC manager config"
+        );
         assert!(text.contains("sm_cvar z_resolve_collision 1"));
         assert!(text.contains("exec generalfixes.cfg"));
-        assert_eq!(
-            text.matches("// NextBot smoothing").count(),
-            1,
-            "re-applying the preset must not duplicate the NPC comment"
-        );
         let npc_cfg = read_text(
             &paths
                 .cfg_dir(&profile.id)
@@ -1301,6 +1311,8 @@ mod tests {
         )
         .unwrap();
         assert!(npc_cfg.contains("nb_uf_Common \"0.01\""));
+        assert!(npc_cfg.contains("nb_uf_sb \"0.01\""));
+        assert!(npc_cfg.contains("nb_update_frequency \"0.01\""));
 
         apply_tick_preset(&paths, &mut profile, 30).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();

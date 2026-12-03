@@ -1878,16 +1878,22 @@ impl ServerBoxApp {
         };
         let profile = self.profile.clone();
         let paths = self.paths.clone();
+        let selected = self.config_selected.clone();
+        let is_cfg = selected.to_ascii_lowercase().ends_with(".cfg");
         self.dispatch("config", async move {
             docker.sync_addons_for_profile(&profile, &paths).await?;
-            rcon::command(
-                "127.0.0.1",
-                profile.port,
-                &profile.rcon_password,
-                "exec server.cfg",
-            )
-            .await?;
-            Ok("Config saved and applied live".to_string())
+            if is_cfg {
+                rcon::command(
+                    "127.0.0.1",
+                    profile.port,
+                    &profile.rcon_password,
+                    &format!("exec {selected}"),
+                )
+                .await?;
+                Ok("Config saved and applied live".to_string())
+            } else {
+                Ok("Config saved".to_string())
+            }
         });
     }
 
@@ -3740,7 +3746,7 @@ impl ServerBoxApp {
                 ui.horizontal(|ui| {
                     let names = self.config_files.clone();
                     egui::ComboBox::from_id_salt("config_file")
-                        .width(230.0)
+                        .width(330.0)
                         .selected_text(self.config_selected.clone())
                         .show_ui(ui, |ui| {
                             for name in names {

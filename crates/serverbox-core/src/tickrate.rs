@@ -349,6 +349,20 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
 /// server.cfg and would otherwise overwrite the per-class values with its
 /// defaults (0.024).
 pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<()> {
+    let path = paths
+        .cfg_dir(profile_id)
+        .join("sourcemod")
+        .join("l4d2_npc_manager.cfg");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let disabled = text.to_ascii_lowercase().contains("nb_uf_onoff \"0\"");
+        let legacy =
+            text.contains("nb_uf_sb \"0.1\"") || text.contains("nb_update_frequency \"0.1\"");
+        if !disabled && !legacy {
+            // Preserve user edits; only replace a missing, disabled or legacy
+            // ServerBox-generated file.
+            return Ok(());
+        }
+    }
     write_npc_manager_config(paths, profile_id, true)
 }
 

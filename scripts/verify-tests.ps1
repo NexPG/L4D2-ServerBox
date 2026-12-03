@@ -33,17 +33,24 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
+        Find = 'names.push("sourcemod/l4d2_npc_manager.cfg".to_string());'
+        Replace = 'let _ = "sourcemod/l4d2_npc_manager.cfg";'
+        Test = 'config::tests::cfg_files_include_the_sourcemod_npc_config'
+        Why = 'the NPC manager config must be visible in the Config tab'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
         Find = '("fps_max", "999")'
         Replace = '("fps_max", "150")'
         Test = 'config::tests::tick_preset_uses_l4dtoolz_and_bounded_fps'
         Why = 'the 100 tick preset must use stable high-frequency frame pacing'
     },
     @{
-        File = 'crates/serverbox-core/src/config.rs'
-        Find = '("nb_uf_Common", "0.01")'
-        Replace = '("nb_uf_Common", "0.1")'
+        File = 'crates/serverbox-core/src/tickrate.rs'
+        Find = 'nb_uf_Common \"0.01\"'
+        Replace = 'nb_uf_Common \"0.1\"'
         Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
-        Why = 'all infected are smoothed at 100 Hz when the NPC manager is installed'
+        Why = 'all infected are smoothed at 100 Hz in the NPC manager config'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
