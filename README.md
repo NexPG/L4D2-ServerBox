@@ -100,16 +100,7 @@ The L4D2 client always binds UDP 27015 for its own listen socket, even when it i
 
 ### If a client is kicked with "No Steam logon"
 
-This is a Steam/Valve bug, not a server setting. The server log shows `STEAMAUTH: ... failure code 8` and drops the player; Valve tracks it as [Source-1-Games#7758](https://github.com/ValveSoftware/Source-1-Games/issues/7758) (dangling Steam ticket). It is triggered when a connect attempt is lost or retried: every retry creates a new Steam ticket, the server later validates an older one, and the player is kicked.
-
-What actually helps:
-
-1. **Fully restart L4D2 before connecting.** Closing only the server browser or pressing Disconnect is not enough.
-2. **Connect directly by IP** from the console instead of going through a lobby.
-3. **Do not retry while a heavy custom map is loading.** Wait for the loading screen; if it fails, restart the game before trying again.
-4. If retries happen automatically during slow loads, raise the client resend delay in the console: `cl_resend 20`. This makes the client wait longer between connect attempts, so it does not create several tickets for one slow load. The trade-off is that an actually unreachable server takes longer to report failure.
-
-ServerBox keeps `sv_lan 0`, VAC on and the standard online server settings; LAN mode and `-insecure` toggles are intentionally not offered.
+If you get **No Steam logon**, try setting `cl_resend 20` in the L4D2 console before connecting.
 
 ### Why the ping is ~13 ms on the same PC
 
