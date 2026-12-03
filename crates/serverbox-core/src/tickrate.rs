@@ -14,6 +14,7 @@ pub struct InstallReport {
     pub l4dtoolz: String,
     pub vomit_fix: String,
     pub tickrate_fixes: String,
+    pub npc_manager: String,
 }
 
 fn quiet_std(command: Command) -> Command {
@@ -188,7 +189,7 @@ pub async fn install_100tick_components(
     tokio::fs::create_dir_all(&tmp).await?;
 
     let result = async {
-        let total = 8usize;
+        let total = 9usize;
         let mut step = 0usize;
         let mut progress = |msg: String| {
             step += 1;
@@ -278,6 +279,14 @@ pub async fn install_100tick_components(
         )
         .await?;
 
+        progress("Installing NextBot manager (per-class smoothing + climb fix)...".to_string());
+        download_to(
+            "https://raw.githubusercontent.com/Mineralcr/L4D2_Public_Plugins/main/l4d2_npc_manager/sourcemod/plugins/l4d2_npc_manager.smx",
+            &plugins.join("l4d2_npc_manager.smx"),
+        )
+        .await?;
+        ensure_npc_manager_config(paths, profile_id)?;
+
         progress("100 tick components installed.".to_string());
 
         Ok(InstallReport {
@@ -286,6 +295,7 @@ pub async fn install_100tick_components(
             l4dtoolz: "L4DToolZ 2.5.1".to_string(),
             vomit_fix: "l4d2_vomit_fix".to_string(),
             tickrate_fixes: "CR generalfixes.cfg".to_string(),
+            npc_manager: "l4d2_npc_manager".to_string(),
         })
     }
     .await;
@@ -317,7 +327,79 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
             .join("gamedata")
             .join("l4d2_vomit_fix.txt")
             .exists();
-    has_mm && has_sm && has_tick && has_fixes && has_vomit
+    let has_npc = addons
+        .join("sourcemod")
+        .join("plugins")
+        .join("l4d2_npc_manager.smx")
+        .exists();
+    let has_collision = addons
+        .join("sourcemod")
+        .join("extensions")
+        .join("l4d2_resolve_collision_fix.ext.2.l4d2.so")
+        .exists()
+        && addons
+            .join("sourcemod")
+            .join("gamedata")
+            .join("l4d2_resolve_collision.txt")
+            .exists();
+    has_mm && has_sm && has_tick && has_fixes && has_vomit && has_npc && has_collision
+}
+
+/// Write the NPC manager's own config. `AutoExecConfig` executes this after
+/// server.cfg and would otherwise overwrite the per-class values with its
+/// defaults (0.024).
+pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<()> {
+    write_npc_manager_config(paths, profile_id, true)
+}
+
+/// Disable the NPC manager when the profile is not on the 100 tick preset.
+pub fn disable_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<()> {
+    write_npc_manager_config(paths, profile_id, false)
+}
+
+fn write_npc_manager_config(paths: &AppPaths, profile_id: &str, enabled: bool) -> Result<()> {
+    let dir = paths.cfg_dir(profile_id).join("sourcemod");
+    std::fs::create_dir_all(&dir)?;
+    let text = if enabled {
+        "// L4D2 ServerBox: per-class NextBot smoothing\n\
+         nb_update_frequency \"0.01\"\n\
+         nb_uf_onoff \"1\"\n\
+         nb_climb_fix \"1\"\n\
+         nb_uf_Common \"0.01\"\n\
+         nb_uf_Witch \"0.01\"\n\
+         nb_uf_Smoker \"0.01\"\n\
+         nb_uf_Boomer \"0.01\"\n\
+         nb_uf_Hunter \"0.01\"\n\
+         nb_uf_Spitter \"0.01\"\n\
+         nb_uf_Jockey \"0.01\"\n\
+         nb_uf_Charger \"0.01\"\n\
+         nb_uf_Tank \"0.01\"\n\
+         nb_uf_sb \"0.01\"\n"
+            .to_string()
+    } else {
+        "// L4D2 ServerBox: the 100 tick preset is not active\nnb_uf_onoff \"0\"\n".to_string()
+    };
+    std::fs::write(dir.join("l4d2_npc_manager.cfg"), text)?;
+    Ok(())
+}
+
+/// Remove the components installed for 100 tick. Only the managed trees are
+/// deleted; user addons outside these paths are left alone.
+pub fn remove_100tick_components(paths: &AppPaths, profile_id: &str) -> Result<()> {
+    let addons = paths.addons_dir(profile_id);
+    let cfg = paths.cfg_dir(profile_id);
+    let _ = std::fs::remove_file(addons.join("metamod.vdf"));
+    let _ = std::fs::remove_file(addons.join("metamod_x64.vdf"));
+    let _ = std::fs::remove_dir_all(addons.join("metamod"));
+    let _ = std::fs::remove_dir_all(addons.join("sourcemod"));
+    let _ = std::fs::remove_file(addons.join("l4dtoolz.so"));
+    let _ = std::fs::remove_file(addons.join("l4dtoolz.vdf"));
+    let _ = std::fs::remove_file(addons.join("tickrate_enabler.so"));
+    let _ = std::fs::remove_file(addons.join("tickrate_enabler.vdf"));
+    let _ = std::fs::remove_dir_all(addons.join("tickrate_enabler"));
+    let _ = std::fs::remove_file(cfg.join("generalfixes.cfg"));
+    let _ = std::fs::remove_file(cfg.join("sourcemod").join("l4d2_npc_manager.cfg"));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -345,6 +427,7 @@ mod tests {
         fs::create_dir_all(addons.join("sourcemod/bin")).unwrap();
         fs::create_dir_all(addons.join("sourcemod/plugins")).unwrap();
         fs::create_dir_all(addons.join("sourcemod/gamedata")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/extensions")).unwrap();
         fs::write(addons.join("metamod.vdf"), "").unwrap();
         fs::write(addons.join("l4dtoolz.vdf"), "").unwrap();
         fs::write(addons.join("l4dtoolz.so"), "").unwrap();
@@ -352,6 +435,17 @@ mod tests {
         fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
         fs::write(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx"), "").unwrap();
         fs::write(addons.join("sourcemod/gamedata/l4d2_vomit_fix.txt"), "").unwrap();
+        fs::write(addons.join("sourcemod/plugins/l4d2_npc_manager.smx"), "").unwrap();
+        fs::write(
+            addons.join("sourcemod/extensions/l4d2_resolve_collision_fix.ext.2.l4d2.so"),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            addons.join("sourcemod/gamedata/l4d2_resolve_collision.txt"),
+            "",
+        )
+        .unwrap();
         assert!(is_100tick_installed(&paths, id));
 
         fs::remove_file(cfg.join("generalfixes.cfg")).unwrap();
@@ -360,6 +454,37 @@ mod tests {
         fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
         fs::remove_file(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx")).unwrap();
         assert!(!is_100tick_installed(&paths, id));
+
+        fs::write(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx"), "").unwrap();
+        fs::remove_file(addons.join("sourcemod/plugins/l4d2_npc_manager.smx")).unwrap();
+        assert!(
+            !is_100tick_installed(&paths, id),
+            "the per-class NPC manager is part of the 100 tick set"
+        );
+        let _ = fs::remove_dir_all(paths.root);
+    }
+
+    #[test]
+    fn remove_100tick_components_keeps_user_addons() {
+        let paths = temp_paths("tick-remove");
+        let id = "default";
+        let addons = paths.addons_dir(id);
+        fs::create_dir_all(addons.join("sourcemod/plugins")).unwrap();
+        fs::create_dir_all(addons.join("metamod")).unwrap();
+        fs::write(addons.join("metamod.vdf"), "").unwrap();
+        fs::write(addons.join("l4dtoolz.vdf"), "").unwrap();
+        fs::write(addons.join("sourcemod/plugins/user_plugin.smx"), "").unwrap();
+        fs::write(addons.join("user_addon.vpk"), "").unwrap();
+
+        remove_100tick_components(&paths, id).unwrap();
+
+        assert!(!addons.join("metamod.vdf").exists());
+        assert!(!addons.join("l4dtoolz.vdf").exists());
+        assert!(!addons.join("sourcemod").exists());
+        assert!(
+            addons.join("user_addon.vpk").exists(),
+            "user addons outside the managed trees must survive"
+        );
         let _ = fs::remove_dir_all(paths.root);
     }
 

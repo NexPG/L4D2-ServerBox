@@ -132,8 +132,10 @@ enum Commands {
         #[arg(long)]
         tickrate: u8,
     },
-    /// Install MetaMod:Source, SourceMod and TickrateEnabler for 100 tick.
+    /// Install MetaMod:Source, SourceMod, L4DToolZ, CR fixes and the NPC manager for 100 tick.
     Install100TickComponents,
+    /// Remove the 100 tick components and reset the preset to 30 tick.
+    Remove100TickComponents,
     /// Show the selected server profile.
     Profile,
     /// List all server profiles.
@@ -182,23 +184,6 @@ fn docker_client() -> Result<DockerClient> {
             "{error}. Start Docker Desktop, use Linux containers mode, and retry."
         ))
     })
-}
-
-/// One command does everything: install the 100 tick components when they are
-/// missing instead of telling the user to run a separate command.
-async fn ensure_100tick_components(
-    profile: &serverbox_core::config::ServerProfile,
-    paths: &AppPaths,
-) -> Result<()> {
-    if profile.tickrate == 100 && !tickrate::is_100tick_installed(paths, &profile.id) {
-        println!("100 tick components are missing, installing automatically...");
-        tickrate::install_100tick_components(paths, &profile.id, |done, total, msg| {
-            println!("  {done}/{total} {msg}");
-        })
-        .await?;
-        println!("100 tick components installed");
-    }
-    Ok(())
 }
 
 #[tokio::main]
@@ -256,7 +241,6 @@ async fn main() -> Result<()> {
         }
         Commands::Create => {
             let docker = docker_client()?;
-            ensure_100tick_components(&profile, &paths).await?;
             let id = docker.create_server(&profile, &paths).await?;
             println!("created container {id}");
             let report = docker
@@ -290,7 +274,6 @@ async fn main() -> Result<()> {
         }
         Commands::Start => {
             let docker = docker_client()?;
-            ensure_100tick_components(&profile, &paths).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
             let report = docker
                 .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
@@ -327,7 +310,6 @@ async fn main() -> Result<()> {
         }
         Commands::Restart => {
             let docker = docker_client()?;
-            ensure_100tick_components(&profile, &paths).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
             docker.restart(&profile.container_name).await?;
             let report = docker
@@ -589,6 +571,11 @@ async fn main() -> Result<()> {
             }
             config::apply_tick_preset(&paths, &mut profile, tickrate)?;
             paths.save_profile(&profile)?;
+            if tickrate == 100 && !tickrate::is_100tick_installed(&paths, &profile.id) {
+                println!(
+                    "note: 100 tick components are not installed; run install100-tick-components (the server runs at 30 tick until then)"
+                );
+            }
             println!("{tickrate} tick preset applied — recreate the container to apply");
         }
         Commands::Install100TickComponents => {
@@ -599,14 +586,27 @@ async fn main() -> Result<()> {
             )
             .await?;
             println!(
-                "installed: {}, {}, {}, {}, {}",
+                "installed: {}, {}, {}, {}, {}, {}",
                 report.metamod,
                 report.sourcemod,
                 report.l4dtoolz,
                 report.vomit_fix,
-                report.tickrate_fixes
+                report.tickrate_fixes,
+                report.npc_manager
             );
+            if profile.tickrate == 100 {
+                config::apply_tick_preset(&paths, &mut profile, 100)?;
+                paths.save_profile(&profile)?;
+            }
             println!("Restart the server to load the new components.");
+        }
+        Commands::Remove100TickComponents => {
+            tickrate::remove_100tick_components(&paths, &profile.id)?;
+            profile.tickrate = 30;
+            profile.extra_args = config::set_tickrate_arg(&profile.extra_args, 30);
+            config::apply_tick_preset(&paths, &mut profile, 30)?;
+            paths.save_profile(&profile)?;
+            println!("removed 100 tick components; preset reset to 30 tick");
         }
         Commands::Profile => {
             println!(

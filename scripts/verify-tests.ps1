@@ -33,10 +33,17 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = '("fps_max", "150")'
-        Replace = '("fps_max", "0")'
+        Find = '("fps_max", "999")'
+        Replace = '("fps_max", "150")'
         Test = 'config::tests::tick_preset_uses_l4dtoolz_and_bounded_fps'
-        Why = 'the 100 tick preset must use bounded FPS and L4DToolZ markers'
+        Why = 'the 100 tick preset must use stable high-frequency frame pacing'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = '("nb_uf_Common", "0.01")'
+        Replace = '("nb_uf_Common", "0.1")'
+        Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
+        Why = 'all infected are smoothed at 100 Hz when the NPC manager is installed'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
@@ -82,10 +89,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
-        Find = 'has_mm && has_sm && has_tick && has_fixes'
-        Replace = 'true'
+        Find = 'has_mm && has_sm && has_tick && has_fixes && has_vomit && has_npc && has_collision'
+        Replace = 'has_mm && has_sm'
         Test = 'tickrate::tests::detects_100tick_installation_from_required_components'
-        Why = 'file-based installation detection must be able to report missing fixes'
+        Why = 'the 100 tick detection must include the NPC manager and collision fix'
     },
     @{
         File = 'crates/serverbox-core/src/rcon.rs'

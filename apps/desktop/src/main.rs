@@ -161,7 +161,6 @@ struct ServerBoxApp {
     install_100tick_done: usize,
     install_100tick_total: usize,
     install_100tick_status: String,
-    install_100tick_then_apply: bool,
 
     new_hostname: String,
 
@@ -183,6 +182,9 @@ struct ServerBoxApp {
     motd_image_url_prefix: String,
     game_path_warning: bool,
     pending_action: Option<String>,
+    /// Saved settings differ from the running container; the Overview shows a
+    /// restart prompt instead of recreating automatically.
+    restart_required: bool,
     port_recreate_attempted: bool,
 
     console_input: String,
@@ -341,7 +343,6 @@ impl ServerBoxApp {
             install_100tick_done: 0,
             install_100tick_total: 0,
             install_100tick_status: String::new(),
-            install_100tick_then_apply: false,
             new_hostname: String::new(),
             saved_profile: profile.clone(),
             config_files: Vec::new(),
@@ -361,6 +362,7 @@ impl ServerBoxApp {
             motd_image_url_prefix: String::new(),
             game_path_warning: false,
             pending_action: None,
+            restart_required: false,
             port_recreate_attempted: false,
             console_input: String::new(),
             console_history: Vec::new(),
@@ -430,6 +432,10 @@ impl ServerBoxApp {
                 self.status = format!("Docker unavailable: {error}");
             }
         }
+    }
+
+    fn busy(&self) -> bool {
+        self.pending_action.is_some() || self.install_100tick_active
     }
 
     fn refresh_snapshot(&mut self) {
@@ -628,25 +634,6 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         self.dispatch(label, async move {
             if matches!(action, "start" | "restart") {
-                // One button: if the 100 tick components are missing, install
-                // them before starting instead of asking the user to do it.
-                if profile.tickrate == 100
-                    && !serverbox_core::tickrate::is_100tick_installed(&paths, &profile.id)
-                {
-                    let ptx = tx.clone();
-                    let _ = ptx.send(format!(
-                        "[{label}] 100 tick components are missing, installing automatically..."
-                    ));
-                    serverbox_core::tickrate::install_100tick_components(
-                        &paths,
-                        &profile.id,
-                        move |done, total, msg| {
-                            let _ = ptx.send(format!("[{label}] {done}/{total} {msg}"));
-                        },
-                    )
-                    .await?;
-                    let _ = tx.send(format!("[{label}] 100 tick components installed"));
-                }
                 if full_addons {
                     docker
                         .sync_full_addons_for_profile(&profile, &paths)
@@ -713,23 +700,6 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         let image = self.image.clone();
         self.dispatch("create", async move {
-            if profile.tickrate == 100
-                && !serverbox_core::tickrate::is_100tick_installed(&paths, &profile.id)
-            {
-                let ptx = tx.clone();
-                let _ = ptx.send(
-                    "[create] 100 tick components are missing, installing automatically..."
-                        .to_string(),
-                );
-                serverbox_core::tickrate::install_100tick_components(
-                    &paths,
-                    &profile.id,
-                    move |done, total, msg| {
-                        let _ = ptx.send(format!("[create] {done}/{total} {msg}"));
-                    },
-                )
-                .await?;
-            }
             let mut create_result = docker.create_server(&profile, &paths).await;
             if let Err(ref e) = create_result {
                 let msg = e.to_string().to_lowercase();
@@ -1087,15 +1057,15 @@ impl ServerBoxApp {
                 }
                 self.sync_profile_from_cfg();
                 self.refresh_config_files();
+                let tick_changed = old.tickrate != self.profile.tickrate
+                    || old.extra_args != self.profile.extra_args;
                 let recreate_needed = !self.snapshot.created
                     || old.container_name != self.profile.container_name
                     || old.port != self.profile.port
-                    || old.tickrate != self.profile.tickrate
                     || old.map != self.profile.map
                     || old.game_mode != self.profile.game_mode
                     || old.difficulty != self.profile.difficulty
                     || old.max_players != self.profile.max_players
-                    || old.extra_args != self.profile.extra_args
                     || old.rcon_password != self.profile.rcon_password
                     || old.steam_group != self.profile.steam_group
                     || old.disk_gb != self.profile.disk_gb
@@ -1107,17 +1077,12 @@ impl ServerBoxApp {
                 let live_rcon_needed = old.hostname != self.profile.hostname
                     || old.motd_enabled != self.profile.motd_enabled;
                 self.saved_profile = self.profile.clone();
-                let needs_100tick_install = self.profile.tickrate == 100
-                    && !serverbox_core::tickrate::is_100tick_installed(
-                        &self.paths,
-                        &self.profile.id,
-                    );
-                if needs_100tick_install {
-                    self.install_100tick_then_apply = self.snapshot.created;
-                    self.install_100tick_components();
-                    if !self.snapshot.created {
-                        self.status = "Settings saved. 100 tick components installed.".to_string();
-                    }
+                if tick_changed && self.snapshot.created {
+                    // Do not recreate a running server just because the tick
+                    // preset changed: show a restart prompt on the Overview.
+                    self.restart_required = true;
+                    self.status =
+                        "Preset saved. Restart the server on the Overview to apply it.".to_string();
                 } else if self.snapshot.created && recreate_needed {
                     self.recreate_docker_container();
                 } else if self.snapshot.created && docker_update_needed {
@@ -1180,6 +1145,11 @@ impl ServerBoxApp {
                 && self.pending_action.as_deref() == Some(label)
             {
                 self.pending_action = None;
+                if matches!(label, "start" | "restart" | "create" | "recreate")
+                    && !message.contains("Error:")
+                {
+                    self.restart_required = false;
+                }
                 if matches!(label, "start" | "restart" | "create" | "recreate") {
                     self.refresh_campaigns();
                 }
@@ -1215,12 +1185,6 @@ impl ServerBoxApp {
                 let ok = message.contains("installed") && !message.contains("Error:");
                 if ok {
                     self.install_100tick_done = self.install_100tick_total;
-                }
-                if ok && self.install_100tick_then_apply {
-                    self.install_100tick_then_apply = false;
-                    self.recreate_docker_container();
-                } else if message.contains("Error:") {
-                    self.install_100tick_then_apply = false;
                 }
             }
             if let Some(body) = message.strip_prefix("[docker] OK ") {
@@ -1702,7 +1666,7 @@ impl ServerBoxApp {
         let profile_id = self.profile.id.clone();
         self.install_100tick_active = true;
         self.install_100tick_done = 0;
-        self.install_100tick_total = 8;
+        self.install_100tick_total = 9;
         self.install_100tick_status = "Starting...".to_string();
         self.status = "Installing 100 tick components...".to_string();
         self.runtime.spawn(async move {
@@ -1718,8 +1682,8 @@ impl ServerBoxApp {
             .await
             {
                 Ok(r) => format!(
-                    "100 tick components installed: {}, {}, {}, {}, {}. Restart the server to load them.",
-                    r.metamod, r.sourcemod, r.l4dtoolz, r.vomit_fix, r.tickrate_fixes
+                    "100 tick components installed: {}, {}, {}, {}, {}, {}. Restart the server to load them.",
+                    r.metamod, r.sourcemod, r.l4dtoolz, r.vomit_fix, r.tickrate_fixes, r.npc_manager
                 ),
                 Err(error) => format!("Error: {error}"),
             };
@@ -1730,17 +1694,40 @@ impl ServerBoxApp {
         });
     }
 
+    fn remove_100tick_components(&mut self) {
+        if self.install_100tick_active {
+            return;
+        }
+        match serverbox_core::tickrate::remove_100tick_components(&self.paths, &self.profile.id) {
+            Ok(()) => {
+                self.profile.tickrate = 30;
+                self.profile.extra_args = config::set_tickrate_arg(&self.profile.extra_args, 30);
+                self.save_profile();
+                self.refresh_config_files();
+                self.status = "100 tick components removed; preset reset to 30 tick.".to_string();
+            }
+            Err(error) => self.report_error("cannot remove 100 tick components", error),
+        }
+    }
+
     fn stage_tickrate_preset(&mut self, tick: u8) {
+        let old_text = self.saved_config_text.clone();
         self.profile.tickrate = tick;
         self.profile.extra_args = config::set_tickrate_arg(&self.profile.extra_args, tick);
         let tick = self.profile.tickrate;
-        let old_config_text = self.saved_config_text.clone();
         if let Err(error) = config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
             self.report_error("cannot apply tick preset", error);
             return;
         }
         self.refresh_config_files();
-        self.saved_config_text = old_config_text;
+        // A preset rewrites server.cfg, so light up the Save buttons for the
+        // user to review/save it instead of silently showing "saved".
+        self.saved_config_text = old_text;
+        self.dirty.insert("config".to_string());
+        self.dirty.insert("args".to_string());
+        if self.snapshot.created && self.snapshot.tickrate != Some(tick) {
+            self.restart_required = true;
+        }
         self.status = format!("{tick} tick preset applied");
     }
 
@@ -1765,27 +1752,31 @@ impl ServerBoxApp {
                 self.config_files.first().cloned().unwrap_or_default()
             };
         }
-        if self.config_selected.is_empty() {
-            self.config_text.clear();
-        } else {
-            let path = self
-                .paths
-                .cfg_dir(&self.profile.id)
-                .join(&self.config_selected);
-            match config::read_text(&path) {
-                Ok(text) => self.config_text = text,
-                Err(error) => {
-                    self.report_error("cannot read config file", error);
-                    self.config_text.clear();
+        if !self.dirty.contains("config") {
+            if self.config_selected.is_empty() {
+                self.config_text.clear();
+            } else {
+                let path = self
+                    .paths
+                    .cfg_dir(&self.profile.id)
+                    .join(&self.config_selected);
+                match config::read_text(&path) {
+                    Ok(text) => self.config_text = text,
+                    Err(error) => {
+                        self.report_error("cannot read config file", error);
+                        self.config_text.clear();
+                    }
                 }
             }
+            self.saved_config_text = self.config_text.clone();
         }
-        match config::read_text(&self.paths.cfg_dir(&self.profile.id).join("motd.txt")) {
-            Ok(text) => self.motd_text = text,
-            Err(error) => self.report_error("cannot read MOTD", error),
+        if !self.dirty.contains("motd") {
+            match config::read_text(&self.paths.cfg_dir(&self.profile.id).join("motd.txt")) {
+                Ok(text) => self.motd_text = text,
+                Err(error) => self.report_error("cannot read MOTD", error),
+            }
+            self.saved_motd_text = self.motd_text.clone();
         }
-        self.saved_config_text = self.config_text.clone();
-        self.saved_motd_text = self.motd_text.clone();
         match config::motd_images(&self.paths, &self.profile.id) {
             Ok(images) => self.motd_images = images,
             Err(error) => self.report_error("cannot list MOTD images", error),
@@ -2361,7 +2352,22 @@ impl ServerBoxApp {
     fn connection_card(&mut self, ui: &mut egui::Ui) {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
-        let (title, subtitle, color) = if !self.docker_ok {
+        let busy_label = self.pending_action.as_deref().map(|action| match action {
+            "stop" => "Stopping…",
+            "start" => "Starting…",
+            "restart" => "Restarting…",
+            "create" => "Creating…",
+            "recreate" => "Recreating…",
+            "remove" => "Removing…",
+            _ => "Working…",
+        });
+        let (title, subtitle, color) = if let Some(label) = busy_label {
+            (
+                label.to_string(),
+                "Waiting for Docker to finish. Other actions are disabled until then.".to_string(),
+                WARNING,
+            )
+        } else if !self.docker_ok {
             (
                 "Docker is not running".to_string(),
                 "Start Docker Desktop once. ServerBox keeps everything else ready.".to_string(),
@@ -2440,7 +2446,7 @@ impl ServerBoxApp {
                                 ui.colored_label(SUCCESS, "Copied");
                             }
                             if ui
-                                .button("Change port")
+                                .add_enabled(!self.busy(), egui::Button::new("Change port"))
                                 .on_hover_text(
                                     "Change the published game port. 27015 is reserved for the L4D2 client.",
                                 )
@@ -2478,6 +2484,8 @@ impl ServerBoxApp {
                                     Err(error) => self.status = format!("Error: {error}"),
                                 }
                             }
+                        } else if let Some(label) = busy_label {
+                            ui.label(egui::RichText::new(label).color(WARNING));
                         } else if !self.snapshot_ready || !self.snapshot.scan_ok {
                             ui.label(egui::RichText::new("Checking…").color(MUTED));
                         } else if !created {
@@ -2490,16 +2498,6 @@ impl ServerBoxApp {
                             }
                         } else if ui.add(primary_button("Start server")).clicked() {
                             self.docker_action("start", "start");
-                        }
-                        if let Some(action) = &self.pending_action {
-                            let text = match action.as_str() {
-                                "stop" => "Stopping…",
-                                "start" => "Starting…",
-                                "restart" => "Restarting…",
-                                "create" => "Creating…",
-                                _ => "Working…",
-                            };
-                            ui.label(egui::RichText::new(text).color(WARNING));
                         }
                     });
                 });
@@ -2514,6 +2512,39 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
+            if self.restart_required && self.snapshot.created {
+                card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, WARNING, 10.0);
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Restart required to apply the saved tick preset and settings.",
+                            )
+                            .color(WARNING),
+                        );
+                        right_aligned(ui, |ui| {
+                            let running = self.snapshot.state == "running";
+                            let label = if running {
+                                "Restart server"
+                            } else {
+                                "Start server"
+                            };
+                            if ui
+                                .add_enabled(!self.busy(), primary_button(label))
+                                .clicked()
+                            {
+                                if running {
+                                    self.docker_action("restart", "restart");
+                                } else {
+                                    self.docker_action("start", "start");
+                                }
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
             if self.snapshot.state == "running"
                 && self.snapshot.query.map.is_some()
                 && let Some(actual) = self.snapshot.tickrate
@@ -2766,7 +2797,7 @@ impl ServerBoxApp {
             right_aligned(ui, |ui| {
                 self.saved_check(ui, "quick");
                 let save = ui.add_enabled(
-                    self.dirty.contains("quick"),
+                    !self.busy() && self.dirty.contains("quick"),
                     primary_button("Save quick settings"),
                 );
                 if save.clicked() {
@@ -2891,7 +2922,7 @@ impl ServerBoxApp {
                 right_aligned(ui, |ui| {
                     self.saved_check(ui, "resources");
                     let apply = ui.add_enabled(
-                        self.snapshot.created && self.dirty.contains("resources"),
+                        !self.busy() && self.snapshot.created && self.dirty.contains("resources"),
                         primary_button("Save & apply limits"),
                     );
                     if apply
@@ -2981,7 +3012,7 @@ impl ServerBoxApp {
                 right_aligned(ui, |ui| {
                     self.saved_check(ui, "servers");
                     let save = ui.add_enabled(
-                        self.dirty.contains("servers"),
+                        !self.busy() && self.dirty.contains("servers"),
                         primary_button("Save server settings"),
                     );
                     if save.clicked() {
@@ -3003,7 +3034,18 @@ impl ServerBoxApp {
                     );
                 } else {
                     ui.horizontal(|ui| {
-                        let (label, color) = if !self.snapshot_ready || !self.snapshot.scan_ok {
+                        let busy = self.busy();
+                        let (label, color) = if let Some(action) = &self.pending_action {
+                            let text = match action.as_str() {
+                                "create" => "Creating container…",
+                                "remove" => "Removing container…",
+                                "start" => "Starting…",
+                                "stop" => "Stopping…",
+                                "restart" => "Restarting…",
+                                _ => "Working…",
+                            };
+                            (text, WARNING)
+                        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
                             ("Looking for an existing container…", MUTED)
                         } else if self.snapshot.state == "running" {
                             ("Container running", SUCCESS)
@@ -3016,8 +3058,10 @@ impl ServerBoxApp {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(label).strong().color(color));
                         right_aligned(ui, |ui| {
-                            let remove =
-                                ui.add_enabled(self.snapshot.created, egui::Button::new("Remove"));
+                            let remove = ui.add_enabled(
+                                self.snapshot.created && !busy,
+                                egui::Button::new("Remove"),
+                            );
                             if remove
                                 .on_hover_text("Delete the container. Host cfg/addons are kept.")
                                 .clicked()
@@ -3028,22 +3072,23 @@ impl ServerBoxApp {
                             if self.snapshot.created {
                                 let running = self.snapshot.state == "running";
                                 if ui
-                                    .add_enabled(running, egui::Button::new("Restart"))
+                                    .add_enabled(!busy && running, egui::Button::new("Restart"))
                                     .clicked()
                                 {
                                     self.docker_action("restart", "restart");
                                 }
                                 ui.add_space(6.0);
                                 let toggle = if running {
-                                    ui.button("Stop")
+                                    ui.add_enabled(!busy, egui::Button::new("Stop"))
                                 } else {
-                                    ui.add(primary_button("Start"))
+                                    ui.add_enabled(!busy, primary_button("Start"))
                                 };
                                 if toggle.clicked() {
                                     let action = if running { "stop" } else { "start" };
                                     self.docker_action(action, action);
                                 }
-                            } else if self.snapshot.scan_ok
+                            } else if !busy
+                                && self.snapshot.scan_ok
                                 && ui.add(primary_button("Create container")).clicked()
                             {
                                 self.create_docker_container();
@@ -3118,7 +3163,9 @@ impl ServerBoxApp {
                         let ptx = self.ptx.clone();
                         let sync = ui
                             .add_enabled(
-                                !self.local_addons.is_empty() && !self.syncing,
+                                !self.busy()
+                                    && !self.local_addons.is_empty()
+                                    && !self.syncing,
                                 primary_button("Sync all from my game"),
                             )
                             .on_hover_text(
@@ -3373,7 +3420,7 @@ impl ServerBoxApp {
             columns[0].add_space(8.0);
             columns[0].horizontal(|ui| {
                 let copy = ui.add_enabled(
-                    !selected_game_vec.is_empty(),
+                    !self.busy() && !selected_game_vec.is_empty(),
                     primary_button("Copy selected to server"),
                 );
                 if copy.clicked() {
@@ -3467,7 +3514,7 @@ impl ServerBoxApp {
             columns[1].add_space(8.0);
             columns[1].horizontal(|ui| {
                 let delete = ui.add_enabled(
-                    !selected_server_vec.is_empty(),
+                    !self.busy() && !selected_server_vec.is_empty(),
                     egui::Button::new("Delete selected"),
                 );
                 if delete.clicked() {
@@ -3475,7 +3522,7 @@ impl ServerBoxApp {
                 }
                 ui.add_space(6.0);
                 let delete_all = ui.add_enabled(
-                    !self.server_addons.is_empty(),
+                    !self.busy() && !self.server_addons.is_empty(),
                     egui::Button::new("Delete all"),
                 );
                 if delete_all.clicked() {
@@ -3557,13 +3604,15 @@ impl ServerBoxApp {
                         egui::Button::new("30 tick  ·  casual")
                     };
                     let setup30 = ui
-                        .add_sized([210.0, 42.0], casual)
+                        .add_enabled_ui(!self.busy(), |ui| {
+                            ui.add_sized([150.0, 42.0], casual)
+                        })
+                        .inner
                         .on_hover_text(
                             "Stages the 30 tick config and removes -tickrate 100.",
                         );
                     if setup30.clicked() {
                         self.stage_tickrate_preset(30);
-                        self.save_profile();
                     }
                     ui.add_space(6.0);
                     let recommended = if current == 100 {
@@ -3572,26 +3621,55 @@ impl ServerBoxApp {
                         egui::Button::new("100 tick  ·  recommended")
                     };
                     let setup100 = ui
-                        .add_enabled_ui(!self.install_100tick_active, |ui| {
-                            ui.add_sized([210.0, 42.0], recommended)
+                        .add_enabled_ui(!self.busy(), |ui| {
+                            ui.add_sized([185.0, 42.0], recommended)
                         })
                         .inner
                         .on_hover_text(
-                            "Stages 100 tick config + -tickrate 100. Required components are installed automatically.",
+                            "Stages the 100 tick config and -tickrate 100. It no longer downloads components by itself; use the next button.",
                         );
                     if setup100.clicked() {
                         self.stage_tickrate_preset(100);
-                        self.save_profile();
                     }
                     let installed = serverbox_core::tickrate::is_100tick_installed(
                         &self.paths,
                         &self.profile.id,
                     );
-                    if installed && !self.install_100tick_active {
-                        ui.add_space(8.0);
-                        status_dot(ui, SUCCESS, 9.0);
-                        ui.add_space(2.0);
-                        ui.label(egui::RichText::new("Components installed").color(SUCCESS));
+                    ui.add_space(6.0);
+                    let toggle_label = if installed {
+                        "Delete 100 tick components"
+                    } else {
+                        "Download 100 tick components"
+                    };
+                    let toggle_enabled = if installed {
+                        !self.busy() && self.snapshot.state != "running"
+                    } else {
+                        !self.busy()
+                    };
+                    let toggle = ui
+                        .add_enabled_ui(toggle_enabled, |ui| {
+                            ui.add_sized([260.0, 42.0], egui::Button::new(toggle_label))
+                        })
+                        .inner;
+                    let toggle = if installed {
+                        toggle
+                            .on_hover_text(
+                                "Removes MetaMod, SourceMod, L4DToolZ, CR fixes, the vomit fix and the NPC manager, then resets the preset to 30 tick. User addons stay. Stop the server first.",
+                            )
+                            .on_disabled_hover_text(
+                                "Stop the server before deleting the components.",
+                            )
+                    } else {
+                        toggle.on_hover_text(
+                            "Downloads: MetaMod:Source, SourceMod 1.12, L4DToolZ 2.5.1, Boomer vomit fix, Competitive Rework fixes (TickrateFixes + resolve-collision), and l4d2_npc_manager (per-class NextBot smoothing + climb fix).",
+                        )
+                    };
+                    if toggle.clicked() {
+                        if installed {
+                            self.remove_100tick_components();
+                        } else {
+                            self.install_100tick_components();
+                        }
                     }
                 });
                 if self.install_100tick_active {
@@ -3604,9 +3682,21 @@ impl ServerBoxApp {
                     );
                 }
                 ui.add_space(6.0);
+                let installed_now =
+                    serverbox_core::tickrate::is_100tick_installed(&self.paths, &self.profile.id);
+                if self.profile.tickrate == 100 && !installed_now {
+                    ui.label(
+                        egui::RichText::new(
+                            "100 tick is selected, but the components are not installed. The server runs at 30 tick until you download them.",
+                        )
+                        .size(11.5)
+                        .color(WARNING),
+                    );
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     egui::RichText::new(
-                        "CR master-aligned: applies the config, adds -tickrate 100 and installs MetaMod/SourceMod/L4DToolZ/CR fixes automatically.",
+                        "The preset only stages config + -tickrate 100. Use the component button to install or remove MetaMod, SourceMod, L4DToolZ, CR fixes and per-class NextBot smoothing.",
                     )
                     .size(11.5)
                     .color(MUTED),
@@ -3632,7 +3722,7 @@ impl ServerBoxApp {
                         "Extra srcds arguments (e.g. -tickrate 100). Requires a container recreate.",
                     );
                     let save = ui.add_enabled(
-                        self.dirty.contains("args"),
+                        !self.busy() && self.dirty.contains("args"),
                         primary_button("Save arguments"),
                     );
                     if save.clicked() {
@@ -3679,7 +3769,7 @@ impl ServerBoxApp {
                     right_aligned(ui, |ui| {
                         self.saved_check(ui, "config");
                         let save = ui.add_enabled(
-                            self.dirty.contains("config"),
+                            !self.busy() && self.dirty.contains("config"),
                             primary_button("Save file"),
                         );
                         if save.clicked() {
@@ -3688,7 +3778,7 @@ impl ServerBoxApp {
                         }
                         ui.add_space(6.0);
                         if ui
-                            .button("Reload from file")
+                            .add_enabled(!self.busy(), egui::Button::new("Reload from file"))
                             .on_hover_text("Re-read the config and update GUI settings from it")
                             .clicked()
                         {
@@ -3742,7 +3832,7 @@ impl ServerBoxApp {
                     right_aligned(ui, |ui| {
                         self.saved_check(ui, "servers");
                         let save = ui.add_enabled(
-                            self.dirty.contains("servers"),
+                            !self.busy() && self.dirty.contains("servers"),
                             primary_button("Save setting"),
                         );
                         if save.clicked() {
@@ -3776,8 +3866,10 @@ impl ServerBoxApp {
                     });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let save =
-                        ui.add_enabled(self.dirty.contains("motd"), primary_button("Save MOTD"));
+                    let save = ui.add_enabled(
+                        !self.busy() && self.dirty.contains("motd"),
+                        primary_button("Save MOTD"),
+                    );
                     if save.clicked() {
                         self.save_motd();
                     }

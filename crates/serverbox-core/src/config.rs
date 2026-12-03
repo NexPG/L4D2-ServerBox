@@ -652,11 +652,33 @@ const TICK_PRESET_CVARS: &[&str] = &[
     "nb_update_framelimit",
     "sv_client_min_interp_ratio",
     "sv_client_max_interp_ratio",
+    "sv_client_cmdrate_difference",
+    "sv_client_predict",
     "sv_maxunlag",
     "sv_clockcorrection_msecs",
     "sv_unlag_fixstuck",
     "sv_forcepreload",
     "tick_door_speed",
+    "nb_friction_forward",
+    "nb_friction_sideways",
+    "z_max_neighbor_range",
+    "nb_yaw_rate",
+    "nb_uf_onoff",
+    "nb_climb_fix",
+    "nb_uf_Common",
+    "nb_uf_Witch",
+    "nb_uf_Smoker",
+    "nb_uf_Boomer",
+    "nb_uf_Hunter",
+    "nb_uf_Spitter",
+    "nb_uf_Jockey",
+    "nb_uf_Charger",
+    "nb_uf_Tank",
+    "nb_uf_sb",
+    "z_resolve_collision",
+    "z_resolve_zombie_climb_up_ledge",
+    "z_resolve_zombie_collision",
+    "z_resolve_zombie_collision_multiplier",
 ];
 
 /// Apply a known-good tickrate preset to the profile and server.cfg.
@@ -697,6 +719,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
         let trimmed = line.trim_start();
         if trimmed.starts_with("// 100 tick preset")
             || trimmed.starts_with("// Needs TickrateEnabler")
+            || trimmed.starts_with("// NextBot smoothing")
             || trimmed.eq_ignore_ascii_case("exec generalfixes.cfg")
         {
             return false;
@@ -710,28 +733,34 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
                     .is_some_and(char::is_whitespace)
         })
     });
+    let installed = crate::tickrate::is_100tick_installed(paths, &profile.id);
     if tick == 100 {
         let values = [
             ("sv_tickrate", "100"),
-            ("sv_minupdaterate", "100"),
+            ("sv_minupdaterate", "0"),
             ("sv_maxupdaterate", "100"),
-            ("sv_mincmdrate", "100"),
+            ("sv_mincmdrate", "0"),
             ("sv_maxcmdrate", "100"),
-            ("sv_minrate", "100000"),
+            ("sv_minrate", "0"),
             ("sv_maxrate", "100000"),
             ("net_splitpacket_maxrate", "100000"),
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
-            ("fps_max", "150"),
+            ("fps_max", "999"),
             ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
-            ("nb_update_framelimit", "5"),
-            ("sv_client_min_interp_ratio", "0"),
-            ("sv_client_max_interp_ratio", "0"),
-            ("sv_maxunlag", "0.35"),
-            ("sv_clockcorrection_msecs", "20"),
+            ("nb_update_framelimit", "15"),
+            ("sv_client_min_interp_ratio", "-1"),
+            ("sv_maxunlag", "1.0"),
+            ("sv_clockcorrection_msecs", "60"),
+            ("sv_client_cmdrate_difference", "0"),
+            ("sv_client_predict", "-1"),
             ("sv_unlag_fixstuck", "1"),
             ("sv_forcepreload", "1"),
+            ("nb_friction_forward", "0"),
+            ("nb_friction_sideways", "10"),
+            ("z_max_neighbor_range", "16"),
+            ("nb_yaw_rate", "800"),
         ];
         lines.push(
             "// 100 tick preset (L4DToolZ 2.5.1 + CR master fixes; hidden/cheat cvars need SourceMod sm_cvar)"
@@ -741,9 +770,42 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             lines.push(format!("{key} {value}"));
             lines.push(format!("sm_cvar {key} {value}"));
         }
-        // tick_door_speed is provided by TickrateFixes.smx (SourceMod plugin).
-        lines.push("sm_cvar tick_door_speed 1.3".to_string());
-        lines.push("exec generalfixes.cfg".to_string());
+        if installed {
+            crate::tickrate::ensure_npc_manager_config(paths, &profile.id)?;
+            // Per-class NextBot smoothing and collision fixes. These cvars are
+            // provided by l4d2_npc_manager and the CR resolve-collision
+            // extension, so they are only written when the components exist.
+            lines.push(
+                "// NextBot smoothing (l4d2_npc_manager + resolve-collision fix)".to_string(),
+            );
+            for (key, value) in [
+                ("nb_uf_onoff", "1"),
+                ("nb_climb_fix", "1"),
+                ("nb_uf_Common", "0.01"),
+                ("nb_uf_Witch", "0.01"),
+                ("nb_uf_Smoker", "0.01"),
+                ("nb_uf_Boomer", "0.01"),
+                ("nb_uf_Hunter", "0.01"),
+                ("nb_uf_Spitter", "0.01"),
+                ("nb_uf_Jockey", "0.01"),
+                ("nb_uf_Charger", "0.01"),
+                ("nb_uf_Tank", "0.01"),
+                ("nb_uf_sb", "0.01"),
+                ("z_resolve_collision", "1"),
+                ("z_resolve_zombie_climb_up_ledge", "1"),
+                ("z_resolve_zombie_collision", "1"),
+                ("z_resolve_zombie_collision_multiplier", "1.0"),
+            ] {
+                lines.push(format!("sm_cvar {key} {value}"));
+            }
+            // tick_door_speed is provided by TickrateFixes.smx (SourceMod plugin).
+            lines.push("sm_cvar tick_door_speed 1.3".to_string());
+            lines.push("exec generalfixes.cfg".to_string());
+        }
+    } else if installed {
+        // Components stay installed, but the 100 tick smoothing must not run
+        // while the profile is on the 30 tick preset.
+        let _ = crate::tickrate::disable_npc_manager_config(paths, &profile.id);
     }
     write_text(&path, &format!("{}\n", lines.join("\n")))
 }
@@ -1110,7 +1172,6 @@ mod tests {
         let after = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(after.contains("// 100 tick preset"));
         assert!(after.contains("sm_cvar nb_update_frequency 0.01"));
-        assert!(after.contains("exec generalfixes.cfg"));
         assert_eq!(profile.tickrate, 100);
         assert!(profile.extra_args.contains("-tickrate 100"));
 
@@ -1177,15 +1238,86 @@ mod tests {
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(text.contains("sv_tickrate 100"));
         assert!(text.contains("sm_cvar sv_tickrate 100"));
-        assert!(text.contains("fps_max 150"));
+        assert!(text.contains("fps_max 999"));
         assert!(text.contains("sm_cvar sv_maxplayers 8"));
         assert!(!text.contains("TickrateEnabler"));
 
         apply_tick_preset(&paths, &mut profile, 30).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(!text.contains("sv_tickrate"));
-        assert!(!text.contains("fps_max 150"));
+        assert!(!text.contains("fps_max 999"));
         assert!(!text.contains("sm_cvar sv_maxupdaterate"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tick_preset_writes_the_npc_block_only_when_components_are_installed() {
+        let dir = temp_dir("tick_npc");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        let addons = paths.addons_dir(&profile.id);
+        let cfg = paths.cfg_dir(&profile.id);
+        fs::create_dir_all(addons.join("sourcemod/bin")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/plugins")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/gamedata")).unwrap();
+        fs::create_dir_all(addons.join("sourcemod/extensions")).unwrap();
+        fs::write(addons.join("metamod.vdf"), "").unwrap();
+        fs::write(addons.join("l4dtoolz.vdf"), "").unwrap();
+        fs::write(addons.join("l4dtoolz.so"), "").unwrap();
+        fs::write(cfg.join("generalfixes.cfg"), "").unwrap();
+        fs::write(addons.join("sourcemod/plugins/l4d2_vomit_fix.smx"), "").unwrap();
+        fs::write(addons.join("sourcemod/gamedata/l4d2_vomit_fix.txt"), "").unwrap();
+        fs::write(addons.join("sourcemod/plugins/l4d2_npc_manager.smx"), "").unwrap();
+        fs::write(
+            addons.join("sourcemod/extensions/l4d2_resolve_collision_fix.ext.2.l4d2.so"),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            addons.join("sourcemod/gamedata/l4d2_resolve_collision.txt"),
+            "",
+        )
+        .unwrap();
+
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(text.contains("sm_cvar nb_uf_Common 0.01"));
+        assert!(text.contains("sm_cvar nb_uf_Tank 0.01"));
+        assert!(text.contains("sm_cvar nb_uf_sb 0.01"));
+        assert!(text.contains("sm_cvar z_resolve_collision 1"));
+        assert!(text.contains("exec generalfixes.cfg"));
+        assert_eq!(
+            text.matches("// NextBot smoothing").count(),
+            1,
+            "re-applying the preset must not duplicate the NPC comment"
+        );
+        let npc_cfg = read_text(
+            &paths
+                .cfg_dir(&profile.id)
+                .join("sourcemod")
+                .join("l4d2_npc_manager.cfg"),
+        )
+        .unwrap();
+        assert!(npc_cfg.contains("nb_uf_Common \"0.01\""));
+
+        apply_tick_preset(&paths, &mut profile, 30).unwrap();
+        let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(!text.contains("nb_uf_Common"));
+        assert!(!text.contains("z_resolve_collision"));
+        assert!(!text.contains("exec generalfixes.cfg"));
+        let npc_cfg = read_text(
+            &paths
+                .cfg_dir(&profile.id)
+                .join("sourcemod")
+                .join("l4d2_npc_manager.cfg"),
+        )
+        .unwrap();
+        assert!(
+            npc_cfg.contains("nb_uf_onoff \"0\""),
+            "30 tick must disable the 100 tick NPC smoothing"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
