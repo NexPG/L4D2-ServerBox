@@ -701,7 +701,9 @@ impl DockerClient {
             // The engine only sees the addons volume, while the map picker
             // lists the host folder: top up the volume so a newly added
             // campaign cannot be selectable but invisible to srcds.
-            let image = self.ensure_runtime_image(&profile_image(profile, paths)?, paths).await?;
+            let image = self
+                .ensure_runtime_image(&profile_image(profile, paths)?, paths)
+                .await?;
             progress("syncing new addons".to_string());
             self.sync_missing_addons_volume(profile, paths, &image)
                 .await?;
@@ -945,7 +947,10 @@ pub const STEAM_WAIT_ROUNDS: u8 = 0;
 pub fn startup_progressed(logs: &str, previous_logs: &str) -> bool {
     logs != previous_logs
         && !logs.contains("VAC secure mode is activated")
-        && logs.matches("Server will auto-restart if there is a crash.").count() <= 1
+        && logs
+            .matches("Server will auto-restart if there is a crash.")
+            .count()
+            <= 1
 }
 
 /// Recovery step after the server did not answer within the readiness timeout.
@@ -1282,7 +1287,8 @@ mod tests {
                        Server will auto-restart if there is a crash.\n";
         assert!(!startup_progressed(looping, ""));
         // Once VAC is on, the server is online and must not be treated as loading.
-        let ready = "Server will auto-restart if there is a crash.\nVAC secure mode is activated.\nmore";
+        let ready =
+            "Server will auto-restart if there is a crash.\nVAC secure mode is activated.\nmore";
         assert!(!startup_progressed(ready, ""));
     }
 
