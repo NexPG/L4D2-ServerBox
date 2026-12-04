@@ -47,7 +47,14 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
-        Find = 'nb_uf_Common \"0.01\"'
+        Find = '"nb_update_frequency \"0.01\"",'
+        Replace = '"nb_update_frequency \"0.0\"",'
+        Test = 'tickrate::tests::migrates_old_npc_defaults_and_keeps_user_edits'
+        Why = 'old 100 Hz NPC configs must migrate to the lighter QoL default'
+    },
+    @{
+        File = 'crates/serverbox-core/src/tickrate.rs'
+        Find = 'nb_uf_Common \"0.014\"'
         Replace = 'nb_uf_Common \"0.1\"'
         Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
         Why = 'all infected are smoothed at 100 Hz in the NPC manager config'

@@ -355,8 +355,16 @@ pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<(
         .join("l4d2_npc_manager.cfg");
     if let Ok(text) = std::fs::read_to_string(&path) {
         let disabled = text.to_ascii_lowercase().contains("nb_uf_onoff \"0\"");
-        let legacy =
-            text.contains("nb_uf_sb \"0.1\"") || text.contains("nb_update_frequency \"0.1\"");
+        // 0.1 and 0.01 are previous ServerBox defaults; rewrite them to the
+        // current QoL-recommended value instead of keeping a heavier preset.
+        let legacy = [
+            "nb_uf_sb \"0.1\"",
+            "nb_update_frequency \"0.1\"",
+            "nb_uf_sb \"0.01\"",
+            "nb_update_frequency \"0.01\"",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker));
         if !disabled && !legacy {
             // Preserve user edits; only replace a missing, disabled or legacy
             // ServerBox-generated file.
@@ -376,19 +384,19 @@ fn write_npc_manager_config(paths: &AppPaths, profile_id: &str, enabled: bool) -
     std::fs::create_dir_all(&dir)?;
     let text = if enabled {
         "// L4D2 ServerBox: per-class NextBot smoothing\n\
-         nb_update_frequency \"0.01\"\n\
+         nb_update_frequency \"0.014\"\n\
          nb_uf_onoff \"1\"\n\
          nb_climb_fix \"1\"\n\
-         nb_uf_Common \"0.01\"\n\
-         nb_uf_Witch \"0.01\"\n\
-         nb_uf_Smoker \"0.01\"\n\
-         nb_uf_Boomer \"0.01\"\n\
-         nb_uf_Hunter \"0.01\"\n\
-         nb_uf_Spitter \"0.01\"\n\
-         nb_uf_Jockey \"0.01\"\n\
-         nb_uf_Charger \"0.01\"\n\
-         nb_uf_Tank \"0.01\"\n\
-         nb_uf_sb \"0.01\"\n"
+         nb_uf_Common \"0.014\"\n\
+         nb_uf_Witch \"0.014\"\n\
+         nb_uf_Smoker \"0.014\"\n\
+         nb_uf_Boomer \"0.014\"\n\
+         nb_uf_Hunter \"0.014\"\n\
+         nb_uf_Spitter \"0.014\"\n\
+         nb_uf_Jockey \"0.014\"\n\
+         nb_uf_Charger \"0.014\"\n\
+         nb_uf_Tank \"0.014\"\n\
+         nb_uf_sb \"0.014\"\n"
             .to_string()
     } else {
         "// L4D2 ServerBox: the 100 tick preset is not active\nnb_uf_onoff \"0\"\n".to_string()
@@ -430,6 +438,37 @@ mod tests {
         let root = std::env::temp_dir().join(format!("l4d2sb-{name}-{nanos}"));
         fs::create_dir_all(&root).unwrap();
         AppPaths { root }
+    }
+
+    #[test]
+    fn migrates_old_npc_defaults_and_keeps_user_edits() {
+        let paths = temp_paths("npc-migrate");
+        let id = "default";
+        let path = paths
+            .cfg_dir(id)
+            .join("sourcemod")
+            .join("l4d2_npc_manager.cfg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "// L4D2 ServerBox: per-class NextBot smoothing\n\
+             nb_update_frequency \"0.01\"\n\
+             nb_uf_Common \"0.01\"\n",
+        )
+        .unwrap();
+
+        // The old 100 Hz preset is heavier than the QoL recommendation.
+        ensure_npc_manager_config(&paths, id).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("nb_update_frequency \"0.014\""));
+        assert!(text.contains("nb_uf_Common \"0.014\""));
+
+        // A hand-written value is left alone.
+        fs::write(&path, "nb_update_frequency \"0.05\"\n").unwrap();
+        ensure_npc_manager_config(&paths, id).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains("0.05"));
+
+        fs::remove_dir_all(paths.root).unwrap();
     }
 
     #[test]
