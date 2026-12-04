@@ -487,15 +487,11 @@ impl ServerBoxApp {
                 let mut ping_ms: Option<u32> = None;
                 let query = match format!("127.0.0.1:{port}").parse() {
                     Ok(address) => {
-                        let started = Instant::now();
                         let query =
                             tokio::time::timeout(Duration::from_secs(4), status::query(address))
                                 .await
                                 .unwrap_or_default();
-                        ping_ms = query
-                            .map
-                            .is_some()
-                            .then(|| started.elapsed().as_millis() as u32);
+                        ping_ms = query.ping_ms;
                         query
                     }
                     Err(_) => QueryStatus::default(),

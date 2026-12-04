@@ -12,6 +12,9 @@ pub struct QueryStatus {
     pub players: Option<u8>,
     pub max_players: Option<u8>,
     pub hostname: Option<String>,
+    /// Real A2S round trip. `None` when the answer came from the netcon
+    /// fallback, where the timing would only reflect the console handshake.
+    pub ping_ms: Option<u32>,
 }
 
 /// Query the game server over A2S, falling back to the netcon console.
@@ -28,6 +31,7 @@ pub async fn query(address: SocketAddr) -> QueryStatus {
         if client.set_timeout(Duration::from_millis(500)).is_err() {
             return QueryStatus::default();
         }
+        let started = std::time::Instant::now();
         let Ok(info) = client.info(address) else {
             return QueryStatus::default();
         };
@@ -36,6 +40,7 @@ pub async fn query(address: SocketAddr) -> QueryStatus {
             players: Some(info.players),
             max_players: Some(info.max_players),
             hostname: Some(info.name),
+            ping_ms: Some(started.elapsed().as_millis() as u32),
         }
     })
     .await
@@ -63,5 +68,9 @@ mod tests {
         assert!(status.players.is_none());
         assert!(status.max_players.is_none());
         assert!(status.hostname.is_none());
+        assert!(
+            status.ping_ms.is_none(),
+            "no A2S answer means no real ping to display"
+        );
     }
 }
