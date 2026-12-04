@@ -342,6 +342,41 @@ pub fn available_maps(game_root: Option<&Path>) -> Vec<String> {
     maps
 }
 
+/// Every map shipped by a VPK directly under `addons` or `addons/workshop`.
+/// This is what the dedicated server can actually load at runtime.
+pub fn addon_maps(addons_dir: &Path) -> Vec<String> {
+    let mut maps = Vec::new();
+    for folder in [addons_dir.to_path_buf(), addons_dir.join("workshop")] {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_vpk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("vpk"));
+            if !is_vpk {
+                continue;
+            }
+            for map in maps_in_vpk(&path) {
+                if !maps.contains(&map) {
+                    maps.push(map);
+                }
+            }
+        }
+    }
+    maps
+}
+
+/// True when the dedicated server can load `map`: an official map, or a map
+/// shipped by a VPK in the server's addons folder. srcds hangs (and never
+/// reaches Steam) when `+map` names a missing custom map, so this must be
+/// checked before the container is started.
+pub fn map_available_in_addons(map: &str, addons_dir: &Path) -> bool {
+    official_maps().contains(&map) || addon_maps(addons_dir).iter().any(|m| m == map)
+}
+
 /// What a VPK contains that matters for a dedicated server.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VpkContents {
@@ -619,6 +654,30 @@ mod tests {
                 .flat_map(|c| c.chapters.iter())
                 .any(|chapter| chapter.map == "c1m4_atrium")
         );
+    }
+
+    #[test]
+    fn addon_vpk_maps_are_reported_and_validate_the_server_map() {
+        let dir = std::env::temp_dir().join(format!("serverbox_addon_maps_{}", std::process::id()));
+        let workshop = dir.join("workshop");
+        std::fs::create_dir_all(&workshop).unwrap();
+        let directory =
+            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(directory);
+        std::fs::write(workshop.join("123.vpk"), &bytes).unwrap();
+
+        assert_eq!(addon_maps(&dir), vec!["custom_01".to_string()]);
+        assert!(map_available_in_addons("custom_01", &dir));
+        assert!(map_available_in_addons("c1m1_hotel", &dir));
+        assert!(
+            !map_available_in_addons("tumtara_legacy", &dir),
+            "a map that no server VPK ships must be rejected before srcds hangs"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

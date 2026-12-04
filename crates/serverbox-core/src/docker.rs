@@ -33,14 +33,24 @@ fn quiet(command: tokio::process::Command) -> tokio::process::Command {
     }
 }
 
-/// Derived image that fixes the upstream image's symlinked `cfg`/`addons`
-/// directories and ships a 32-bit libstdc++/libgcc new enough for current
-/// MetaMod/SourceMod. The base image's 9 GB of game files are reused as layers.
+/// Derived image that turns the upstream image's symlinked `cfg`/`addons`
+/// directories into real directories so Docker volumes can be mounted over
+/// them. The base image's 9 GB of game files are reused as layers.
+///
+/// The game's own 32-bit `libstdc++`/`libgcc_s` are deliberately kept: newer
+/// builds make the engine deadlock while it scans a large addons folder, so it
+/// stops after `Server is hibernating` and never reaches `Host_NewGame` or
+/// Steam. MetaMod/SourceMod run fine with the libs shipped in the base image.
 pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
+
+/// Bumped whenever `runtime_dockerfile` changes so existing installs rebuild
+/// the derived image instead of silently reusing a stale one.
+const RUNTIME_IMAGE_VERSION: u32 = 2;
 
 /// Stable per-base tag so switching the base image never reuses a stale runtime.
 pub fn runtime_image_tag(base: &str) -> String {
-    let hash = base.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+    let seeded = format!("{RUNTIME_IMAGE_VERSION}|{base}");
+    let hash = seeded.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     format!("{RUNTIME_IMAGE_PREFIX}-{hash:016x}")
@@ -50,8 +60,6 @@ pub fn runtime_dockerfile(base: &str) -> String {
     format!(
         "FROM {base}\n\
          USER root\n\
-         COPY libstdc++.so.6 /home/louis/l4d2/bin/libstdc++.so.6\n\
-         COPY libgcc_s.so.1 /home/louis/l4d2/bin/libgcc_s.so.1\n\
          RUN rm -f /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg \\\n\
          && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg\n\
          USER louis\n"
@@ -227,16 +235,6 @@ impl DockerClient {
         }
         let context = paths.runtime_dir();
         tokio::fs::create_dir_all(&context).await?;
-        tokio::fs::write(
-            context.join("libstdc++.so.6"),
-            include_bytes!("../../../assets/runtime/libstdc++.so.6"),
-        )
-        .await?;
-        tokio::fs::write(
-            context.join("libgcc_s.so.1"),
-            include_bytes!("../../../assets/runtime/libgcc_s.so.1"),
-        )
-        .await?;
         let dockerfile = context.join("Dockerfile");
         tokio::fs::write(&dockerfile, runtime_dockerfile(base)).await?;
         let output = quiet(tokio::process::Command::new("docker"))
@@ -320,7 +318,7 @@ impl DockerClient {
                 &format!("{volume}:/dst"),
                 image,
                 "-c",
-                "rm -rf /dst/* && cp -a /src/. /dst/ && chown -R louis:louis /dst",
+                cfg_sync_script(),
             ])
             .output()
             .await
@@ -421,6 +419,7 @@ impl DockerClient {
                 profile.port
             )));
         }
+        ensure_map_installed(profile, paths)?;
         let mut port_bindings = game_port_bindings(profile.port);
         // Netcon can execute arbitrary server commands: never expose it to the
         // internet. Only the local utility needs it to bootstrap RCON.
@@ -651,6 +650,7 @@ impl DockerClient {
         ready_timeout: Duration,
         mut progress: impl FnMut(String),
     ) -> Result<OnlineReport> {
+        ensure_map_installed(profile, paths)?;
         let name = &profile.container_name;
         if !self.exists(name).await {
             progress("creating the container".to_string());
@@ -666,16 +666,31 @@ impl DockerClient {
         // until the server answers. Retrying matters: the first attempt can
         // arrive before the console is ready and is discarded.
         let mut report = OnlineReport::default();
-        let ready_deadline = tokio::time::Instant::now() + ready_timeout;
+        let mut ready_deadline = tokio::time::Instant::now() + ready_timeout;
+        let hard_deadline = tokio::time::Instant::now() + SLOW_START_TIMEOUT;
+        let mut last_log_len = 0;
         let mut map_sent = false;
         let mut map_sent_at = tokio::time::Instant::now();
         let mut retried_map = false;
         let mut online = false;
-        while tokio::time::Instant::now() < ready_deadline {
+        while tokio::time::Instant::now() < hard_deadline {
             let address = std::net::SocketAddr::from(([127, 0, 0, 1], profile.port));
             if crate::status::query(address).await.map.is_some() {
                 online = true;
                 break;
+            }
+            if tokio::time::Instant::now() >= ready_deadline {
+                // A big addons folder or a custom campaign can take minutes to
+                // load. Keep waiting while the log grows; only give up when the
+                // engine stopped making progress.
+                let logs = self.logs(name, 300).await.unwrap_or_default();
+                if startup_progressed(&logs, last_log_len) {
+                    last_log_len = logs.len();
+                    ready_deadline = tokio::time::Instant::now() + ready_timeout;
+                    progress("still loading the map and addons".to_string());
+                } else {
+                    break;
+                }
             }
             if map_sent && !retried_map && map_sent_at.elapsed() > Duration::from_secs(25) {
                 // Give a stalled load one more push, but never loop reloads.
@@ -861,9 +876,24 @@ pub fn launch_desktop() -> Result<()> {
 /// How long to wait for the game to answer A2S before a recovery step.
 pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(45);
 
+/// Upper bound for a slow but healthy start. A large addons folder (hundreds
+/// of VPKs) can take many minutes to mount on Windows Docker, so the readiness
+/// wait keeps extending while the log still grows.
+pub const SLOW_START_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 /// How many extra readiness windows to wait through while Steam is not
 /// answering before giving up. Each round is `ONLINE_TIMEOUT` long.
 pub const STEAM_WAIT_ROUNDS: u8 = 0;
+
+/// True while a running server is still making startup progress: the log tail
+/// grew since the previous poll and the engine is not stuck in a crash loop.
+/// Used to extend the readiness wait instead of reporting a failed start while
+/// a large addons folder is still loading.
+pub fn startup_progressed(logs: &str, previous_len: usize) -> bool {
+    logs.len() > previous_len
+        && !logs.contains("VAC secure mode is activated")
+        && logs.matches("Server will auto-restart if there is a crash.").count() <= 1
+}
 
 /// Recovery step after the server did not answer within the readiness timeout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -969,6 +999,37 @@ pub fn validate_bind_source(path: &Path) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Refuse to start a server whose map is not installed. srcds accepts `+map`
+/// for a missing custom campaign, then hangs right after `Server is
+/// hibernating`: it never reaches `Host_NewGame`, never connects to Steam and
+/// never gets a token, which looks exactly like a Steam failure.
+pub fn ensure_map_installed(profile: &ServerProfile, paths: &AppPaths) -> Result<()> {
+    let addons = paths.addons_dir(&profile.id);
+    if crate::catalog::map_available_in_addons(&profile.map, &addons) {
+        return Ok(());
+    }
+    Err(Error::InvalidInput(format!(
+        "map '{}' is not installed in the server addons: add the workshop campaign (Addons tab) or choose another map",
+        profile.map
+    )))
+}
+
+/// Script that mirrors the user's cfg into the engine-facing Docker volume.
+///
+/// The volume mounts over the image's `/cfg`, which also holds the engine's
+/// default configs (`valve.rc`, `moddefaults.txt`, `config_default.cfg`, ...).
+/// Wiping the volume before copying the user's files removes those defaults
+/// and srcds never reaches `Host_NewGame`: it prints `Server is hibernating`,
+/// hangs, never connects to Steam and never gets a token. Seed the image
+/// defaults first (without clobbering edited files), then overlay the user's
+/// cfg, which stays the source of truth.
+pub fn cfg_sync_script() -> &'static str {
+    "mkdir -p /dst && \
+     cp -a -n /cfg/. /dst/ 2>/dev/null || true; \
+     cp -a /src/. /dst/ && \
+     chown -R louis:louis /dst"
 }
 
 #[cfg(test)]
@@ -1119,6 +1180,47 @@ mod tests {
     }
 
     #[test]
+    fn missing_custom_map_is_rejected_before_start() {
+        let dir = std::env::temp_dir().join(format!("serverbox_map_check_{}", std::process::id()));
+        let paths = AppPaths { root: dir.clone() };
+        let missing = ServerProfile {
+            map: "tumtara_legacy".to_string(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(paths.addons_dir(&missing.id)).unwrap();
+        let error = ensure_map_installed(&missing, &paths)
+            .expect_err("a map no server VPK ships must not reach srcds")
+            .to_string();
+        assert!(error.contains("tumtara_legacy"));
+        assert!(error.contains("not installed"), "got: {error}");
+
+        let official = ServerProfile {
+            map: "c1m1_hotel".to_string(),
+            ..Default::default()
+        };
+        assert!(ensure_map_installed(&official, &paths).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_progress_keeps_waiting_but_stops_on_a_crash_loop() {
+        // New log output means the addons/map are still loading.
+        assert!(startup_progressed("Loading addon script a\nLoading addon script b", 10));
+        // No new output: the engine is stalled.
+        let stalled = "Loading addon script a";
+        assert!(!startup_progressed(stalled, stalled.len()));
+        // A crash loop grows the log forever but never comes online.
+        let looping = "Server will auto-restart if there is a crash.\n\
+                       #Game_srv.so loaded for \"Left 4 Dead 2\"\n\
+                       Server is hibernating\n\
+                       Server will auto-restart if there is a crash.\n";
+        assert!(!startup_progressed(looping, 0));
+        // Once VAC is on, the server is online and must not be treated as loading.
+        let ready = "Server will auto-restart if there is a crash.\nVAC secure mode is activated.\nmore";
+        assert!(!startup_progressed(ready, 0));
+    }
+
+    #[test]
     fn online_report_mentions_what_was_recovered() {
         let plain = OnlineReport {
             online: true,
@@ -1147,6 +1249,27 @@ mod tests {
             ..Default::default()
         };
         assert!(steam.to_string().contains("Steam is not answering"));
+    }
+
+    #[test]
+    fn cfg_sync_keeps_the_image_default_configs() {
+        let script = cfg_sync_script();
+        assert!(
+            script.contains("/cfg/."),
+            "the image defaults (valve.rc, moddefaults.txt) must be seeded into the volume"
+        );
+        assert!(
+            script.contains("cp -a -n /cfg/."),
+            "seeding defaults must not clobber user-edited files"
+        );
+        assert!(
+            !script.contains("rm -rf /dst"),
+            "wiping the cfg volume deletes valve.rc and srcds never reaches Host_NewGame"
+        );
+        assert!(
+            script.contains("cp -a /src/."),
+            "the user's cfg must still overwrite the defaults"
+        );
     }
 
     #[test]
@@ -1216,15 +1339,36 @@ mod tests {
     }
 
     #[test]
-    fn runtime_dockerfile_fixes_symlinks_and_runtime_libs() {
+    fn runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks() {
         let dockerfile = runtime_dockerfile("left4devops/l4d2:latest");
         assert!(dockerfile.contains("FROM left4devops/l4d2:latest"));
-        assert!(dockerfile.contains("COPY libstdc++.so.6"));
-        assert!(dockerfile.contains("COPY libgcc_s.so.1"));
+        assert!(
+            !dockerfile.contains("COPY libstdc++"),
+            "replacing the game's libstdc++ deadlocks the engine while scanning addons"
+        );
+        assert!(
+            !dockerfile.contains("COPY libgcc_s"),
+            "replacing the game's libgcc_s deadlocks the engine while scanning addons"
+        );
         assert!(dockerfile.contains("rm -f /home/louis/l4d2/left4dead2/addons"));
         assert!(dockerfile.contains("mkdir -p"));
         assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/cfg"));
         assert!(dockerfile.contains("USER louis"));
+    }
+
+    #[test]
+    fn runtime_image_tag_changes_when_the_dockerfile_changes() {
+        // A changed Dockerfile must produce a new tag, otherwise existing
+        // installs keep the broken image that hangs on startup.
+        let base = "left4devops/l4d2:latest";
+        let legacy = format!(
+            "{RUNTIME_IMAGE_PREFIX}-{:016x}",
+            base.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+            })
+        );
+        assert_ne!(runtime_image_tag(base), legacy);
+        assert!(runtime_image_tag(base).starts_with(RUNTIME_IMAGE_PREFIX));
     }
 
     #[test]

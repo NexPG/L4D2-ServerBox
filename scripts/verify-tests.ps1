@@ -61,10 +61,45 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
-        Find = 'COPY libstdc++.so.6 /home/louis/l4d2/bin/libstdc++.so.6'
-        Replace = 'COPY not-libstdc++ /home/louis/l4d2/bin/not-libstdc++'
-        Test = 'docker::tests::runtime_dockerfile_fixes_symlinks_and_runtime_libs'
-        Why = 'the runtime image must bake the current 32-bit libstdc++'
+        Find = 'let seeded = format!("{RUNTIME_IMAGE_VERSION}|{base}");'
+        Replace = 'let seeded = base.to_string();'
+        Test = 'docker::tests::runtime_image_tag_changes_when_the_dockerfile_changes'
+        Why = 'a rebuilt runtime image needs a new tag or installs keep the broken one'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg'
+        Replace = 'true'
+        Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
+        Why = 'the runtime image must turn the symlinked addons/cfg into real mount points'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'cp -a -n /cfg/. /dst/'
+        Replace = 'true'
+        Test = 'docker::tests::cfg_sync_keeps_the_image_default_configs'
+        Why = 'wiping the cfg volume deletes valve.rc and srcds never starts the map'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'logs.len() > previous_len'
+        Replace = 'logs.len() >= previous_len'
+        Test = 'docker::tests::startup_progress_keeps_waiting_but_stops_on_a_crash_loop'
+        Why = 'a silent engine must stop the readiness wait instead of hanging forever'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'if crate::catalog::map_available_in_addons(&profile.map, &addons) {'
+        Replace = 'if true {'
+        Test = 'docker::tests::missing_custom_map_is_rejected_before_start'
+        Why = 'a map that no server VPK ships must be rejected before srcds hangs'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'official_maps().contains(&map) || addon_maps(addons_dir).iter().any(|m| m == map)'
+        Replace = 'official_maps().contains(&map)'
+        Test = 'catalog::tests::addon_vpk_maps_are_reported_and_validate_the_server_map'
+        Why = 'custom maps shipped by addon VPKs must count as installed'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
