@@ -75,15 +75,29 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'cp -a -n /src/. /dst/'
+        Replace = 'true'
+        Test = 'docker::tests::addon_top_up_adds_files_without_wiping_the_volume'
+        Why = 'a campaign added on the host must reach the volume the engine mounts'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
         Find = 'cp -a -n /cfg/. /dst/'
         Replace = 'true'
         Test = 'docker::tests::cfg_sync_keeps_the_image_default_configs'
         Why = 'wiping the cfg volume deletes valve.rc and srcds never starts the map'
     },
     @{
+        File = 'crates/serverbox-core/src/rcon.rs'
+        Find = 'let value = rest.strip_prefix('':'')?.trim();'
+        Replace = 'let value = rest.trim();'
+        Test = 'rcon::tests::parses_the_map_from_a_console_status_reply'
+        Why = 'readiness falls back to the netcon status map when A2S stays silent'
+    },
+    @{
         File = 'crates/serverbox-core/src/docker.rs'
-        Find = 'logs.len() > previous_len'
-        Replace = 'logs.len() >= previous_len'
+        Find = 'logs != previous_logs'
+        Replace = 'true'
         Test = 'docker::tests::startup_progress_keeps_waiting_but_stops_on_a_crash_loop'
         Why = 'a silent engine must stop the readiness wait instead of hanging forever'
     },

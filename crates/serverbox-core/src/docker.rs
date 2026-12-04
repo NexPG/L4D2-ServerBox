@@ -294,6 +294,45 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Copy addons that exist on the host but are missing from the volume,
+    /// leaving the rest untouched. Called before every start so a campaign the
+    /// map picker offers is always visible to the engine as well.
+    pub async fn sync_missing_addons_volume(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        image: &str,
+    ) -> Result<()> {
+        let volume = addons_volume_name(&profile.id);
+        let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
+        let output = quiet(tokio::process::Command::new("docker"))
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{host}:/src:ro"),
+                "-v",
+                &format!("{volume}:/dst"),
+                image,
+                "-c",
+                addons_add_script(),
+            ])
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker addon top-up: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not add new addons to the Docker volume: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
     /// Mirror the host cfg directory into a Docker volume (the engine's `exec`
     /// does not reliably read a Windows bind-mounted cfg).
     pub async fn sync_cfg_volume(
@@ -465,6 +504,8 @@ impl DockerClient {
         let base_image = profile_image(profile, paths)?;
         let image = self.ensure_runtime_image(&base_image, paths).await?;
         self.ensure_core_addons_volume(profile, paths, &image)
+            .await?;
+        self.sync_missing_addons_volume(profile, paths, &image)
             .await?;
         self.sync_cfg_volume(profile, paths, &image).await?;
         let volume = addons_volume_name(&profile.id);
@@ -657,6 +698,13 @@ impl DockerClient {
             self.create_server(profile, paths).await?;
             self.start(name).await?;
         } else if self.state(name).await?.as_str() != "running" {
+            // The engine only sees the addons volume, while the map picker
+            // lists the host folder: top up the volume so a newly added
+            // campaign cannot be selectable but invisible to srcds.
+            let image = self.ensure_runtime_image(&profile_image(profile, paths)?, paths).await?;
+            progress("syncing new addons".to_string());
+            self.sync_missing_addons_volume(profile, paths, &image)
+                .await?;
             progress("starting the container".to_string());
             self.start(name).await?;
         }
@@ -668,7 +716,7 @@ impl DockerClient {
         let mut report = OnlineReport::default();
         let mut ready_deadline = tokio::time::Instant::now() + ready_timeout;
         let hard_deadline = tokio::time::Instant::now() + SLOW_START_TIMEOUT;
-        let mut last_log_len = 0;
+        let mut last_logs = String::new();
         let mut map_sent = false;
         let mut map_sent_at = tokio::time::Instant::now();
         let mut retried_map = false;
@@ -681,12 +729,12 @@ impl DockerClient {
             }
             if tokio::time::Instant::now() >= ready_deadline {
                 // A big addons folder or a custom campaign can take minutes to
-                // load. Keep waiting while the log grows; only give up when the
-                // engine stopped making progress.
+                // load. Keep waiting while the log changes; only give up when
+                // the engine stopped making progress.
                 let logs = self.logs(name, 300).await.unwrap_or_default();
-                if startup_progressed(&logs, last_log_len) {
-                    last_log_len = logs.len();
-                    ready_deadline = tokio::time::Instant::now() + ready_timeout;
+                if startup_progressed(&logs, &last_logs) {
+                    last_logs = logs;
+                    ready_deadline = tokio::time::Instant::now() + SLOW_START_STALL;
                     progress("still loading the map and addons".to_string());
                 } else {
                     break;
@@ -881,16 +929,21 @@ pub const ONLINE_TIMEOUT: Duration = Duration::from_secs(45);
 /// wait keeps extending while the log still grows.
 pub const SLOW_START_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
+/// How long the engine may stay silent (no new log lines) during a slow start
+/// before it is considered stalled. Custom campaigns can load a big VPK and
+/// print nothing for a while.
+pub const SLOW_START_STALL: Duration = Duration::from_secs(180);
+
 /// How many extra readiness windows to wait through while Steam is not
 /// answering before giving up. Each round is `ONLINE_TIMEOUT` long.
 pub const STEAM_WAIT_ROUNDS: u8 = 0;
 
-/// True while a running server is still making startup progress: the log tail
-/// grew since the previous poll and the engine is not stuck in a crash loop.
-/// Used to extend the readiness wait instead of reporting a failed start while
-/// a large addons folder is still loading.
-pub fn startup_progressed(logs: &str, previous_len: usize) -> bool {
-    logs.len() > previous_len
+/// True while a running server is still making startup progress. The tail
+/// window has a fixed line count, so the length saturates and only the content
+/// tells whether new lines arrived. A crash loop restarts the engine forever
+/// and never comes online, so it must not count as progress.
+pub fn startup_progressed(logs: &str, previous_logs: &str) -> bool {
+    logs != previous_logs
         && !logs.contains("VAC secure mode is activated")
         && logs.matches("Server will auto-restart if there is a crash.").count() <= 1
 }
@@ -1014,6 +1067,15 @@ pub fn ensure_map_installed(profile: &ServerProfile, paths: &AppPaths) -> Result
         "map '{}' is not installed in the server addons: add the workshop campaign (Addons tab) or choose another map",
         profile.map
     )))
+}
+
+/// Script that copies addons present on the host but missing from the engine
+/// volume. The map list is built from the host folder while srcds only sees
+/// the volume, so a stale volume hides newly added campaigns: the map stays
+/// selectable but the server hangs on `+map`. Adding files is cheap when the
+/// volume is already in sync and never touches existing addons.
+pub fn addons_add_script() -> &'static str {
+    "mkdir -p /dst && cp -a -n /src/. /dst/ && chown -R louis:louis /dst"
 }
 
 /// Script that mirrors the user's cfg into the engine-facing Docker volume.
@@ -1204,20 +1266,24 @@ mod tests {
 
     #[test]
     fn startup_progress_keeps_waiting_but_stops_on_a_crash_loop() {
-        // New log output means the addons/map are still loading.
-        assert!(startup_progressed("Loading addon script a\nLoading addon script b", 10));
+        // New log output means the addons/map are still loading. The tail
+        // window has a fixed length, so only the content proves progress.
+        assert!(startup_progressed(
+            "Loading addon script a\nLoading addon script b",
+            "Loading addon script a"
+        ));
         // No new output: the engine is stalled.
         let stalled = "Loading addon script a";
-        assert!(!startup_progressed(stalled, stalled.len()));
+        assert!(!startup_progressed(stalled, stalled));
         // A crash loop grows the log forever but never comes online.
         let looping = "Server will auto-restart if there is a crash.\n\
                        #Game_srv.so loaded for \"Left 4 Dead 2\"\n\
                        Server is hibernating\n\
                        Server will auto-restart if there is a crash.\n";
-        assert!(!startup_progressed(looping, 0));
+        assert!(!startup_progressed(looping, ""));
         // Once VAC is on, the server is online and must not be treated as loading.
         let ready = "Server will auto-restart if there is a crash.\nVAC secure mode is activated.\nmore";
-        assert!(!startup_progressed(ready, 0));
+        assert!(!startup_progressed(ready, ""));
     }
 
     #[test]
@@ -1249,6 +1315,20 @@ mod tests {
             ..Default::default()
         };
         assert!(steam.to_string().contains("Steam is not answering"));
+    }
+
+    #[test]
+    fn addon_top_up_adds_files_without_wiping_the_volume() {
+        let script = addons_add_script();
+        assert!(
+            script.contains("cp -a -n /src/."),
+            "new host addons must be added to the volume before start"
+        );
+        assert!(
+            !script.contains("rm -rf"),
+            "a top-up must never delete addons the container already has"
+        );
+        assert!(script.contains("chown -R louis:louis /dst"));
     }
 
     #[test]

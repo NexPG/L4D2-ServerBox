@@ -14,10 +14,13 @@ pub struct QueryStatus {
     pub hostname: Option<String>,
 }
 
-/// Query the game server over A2S. This is best-effort: a firewall or a
-/// stopping server simply yields empty data.
+/// Query the game server over A2S, falling back to the netcon console.
+///
+/// Some custom campaigns never answer A2S while the engine is already serving
+/// `status` on the console, which made the app report a running server as
+/// "did not start". Netcon is the authoritative fallback.
 pub async fn query(address: SocketAddr) -> QueryStatus {
-    tokio::task::spawn_blocking(move || {
+    let a2s = tokio::task::spawn_blocking(move || {
         let Ok(mut client) = A2SClient::new() else {
             return QueryStatus::default();
         };
@@ -35,7 +38,17 @@ pub async fn query(address: SocketAddr) -> QueryStatus {
         }
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if a2s.map.is_some() {
+        return a2s;
+    }
+    match crate::rcon::netcon_map().await {
+        Ok(map) => QueryStatus {
+            map: Some(map),
+            ..QueryStatus::default()
+        },
+        Err(_) => QueryStatus::default(),
+    }
 }
 
 #[cfg(test)]

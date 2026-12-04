@@ -27,6 +27,67 @@ pub fn map_command(map: &str, mode: &str) -> String {
     format!("map {map} {mode}")
 }
 
+/// Run one console command through netcon and return its raw output.
+pub async fn netcon_command(command: &str) -> Result<String> {
+    let address = netcon_address()?;
+    let mut stream = TcpStream::connect(address)
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon connect: {e}")))?;
+    stream
+        .write_all(format!("PASS {NETCON_PASSWORD}\n").as_bytes())
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon pass: {e}")))?;
+    sleep(Duration::from_millis(120)).await;
+    // The TCP port is proxied before the console is ready, so probe it first.
+    stream
+        .write_all(b"echo SB_READY\n")
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon probe: {e}")))?;
+    let mut probe = [0u8; 512];
+    let ready = timeout(Duration::from_millis(800), stream.read(&mut probe))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .is_some_and(|read| String::from_utf8_lossy(&probe[..read]).contains("SB_READY"));
+    if !ready {
+        return Err(Error::Rcon("netcon console is not ready".into()));
+    }
+    stream
+        .write_all(format!("{command}\n").as_bytes())
+        .await
+        .map_err(|e| Error::Rcon(format!("netcon command: {e}")))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::Rcon(e.to_string()))?;
+    let mut output = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match timeout(Duration::from_millis(700), stream.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read)) => output.extend_from_slice(&buf[..read]),
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    Ok(String::from_utf8_lossy(&output).to_string())
+}
+
+/// Parse `map     : c1m1_hotel` from a Source `status` reply.
+pub fn parse_status_map(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("map")?.trim_start();
+        let value = rest.strip_prefix(':')?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// Map name reported by the engine console. A2S can stay silent on some
+/// custom campaigns while the console is already serving `status`.
+pub async fn netcon_map() -> Result<String> {
+    let output = netcon_command("status").await?;
+    parse_status_map(&output).ok_or_else(|| Error::Rcon("netcon status has no map".into()))
+}
+
 /// Load the configured map through netcon.
 ///
 /// Some engines ignore `+map` when Steam initialization is slow and stay
@@ -475,6 +536,25 @@ mod tests {
             map_command("c8m1_apartment", "survival"),
             "map c8m1_apartment survival"
         );
+    }
+
+    #[test]
+    fn parses_the_map_from_a_console_status_reply() {
+        let status = "hostname: L4D2 ServerBox\n\
+                      version : 2.2.4.3 10097 secure  (unknown)\n\
+                      udp/ip  : 172.17.0.2:27016 [ public 185.24.41.18:27016 ]\n\
+                      os      : Linux Dedicated\n\
+                      map     : tumtara_legacy\n\
+                      players : 0 humans, 0 bots (30 max) (not hibernating)";
+        assert_eq!(parse_status_map(status).as_deref(), Some("tumtara_legacy"));
+        assert_eq!(
+            parse_status_map("map     : c1m1_hotel\nplayers : 0"),
+            Some("c1m1_hotel".to_string())
+        );
+        // `mapgroup` must not be mistaken for the map.
+        assert_eq!(parse_status_map("mapgroup: mg_active"), None);
+        assert_eq!(parse_status_map("map     : "), None);
+        assert_eq!(parse_status_map(""), None);
     }
 
     #[test]
