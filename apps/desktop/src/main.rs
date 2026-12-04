@@ -489,7 +489,7 @@ impl ServerBoxApp {
                     Ok(address) => {
                         let started = Instant::now();
                         let query =
-                            tokio::time::timeout(Duration::from_secs(2), status::query(address))
+                            tokio::time::timeout(Duration::from_secs(4), status::query(address))
                                 .await
                                 .unwrap_or_default();
                         ping_ms = query

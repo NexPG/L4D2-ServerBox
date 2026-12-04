@@ -18,13 +18,14 @@ pub struct QueryStatus {
 ///
 /// Some custom campaigns never answer A2S while the engine is already serving
 /// `status` on the console, which made the app report a running server as
-/// "did not start". Netcon is the authoritative fallback.
+/// "did not start". Netcon is the authoritative fallback. The A2S probe is
+/// short so the fallback still fits inside the UI's status timeout.
 pub async fn query(address: SocketAddr) -> QueryStatus {
     let a2s = tokio::task::spawn_blocking(move || {
         let Ok(mut client) = A2SClient::new() else {
             return QueryStatus::default();
         };
-        if client.set_timeout(Duration::from_secs(2)).is_err() {
+        if client.set_timeout(Duration::from_millis(500)).is_err() {
             return QueryStatus::default();
         }
         let Ok(info) = client.info(address) else {

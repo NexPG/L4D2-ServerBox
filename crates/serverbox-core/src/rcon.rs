@@ -37,14 +37,14 @@ pub async fn netcon_command(command: &str) -> Result<String> {
         .write_all(format!("PASS {NETCON_PASSWORD}\n").as_bytes())
         .await
         .map_err(|e| Error::Rcon(format!("netcon pass: {e}")))?;
-    sleep(Duration::from_millis(120)).await;
+    sleep(Duration::from_millis(80)).await;
     // The TCP port is proxied before the console is ready, so probe it first.
     stream
         .write_all(b"echo SB_READY\n")
         .await
         .map_err(|e| Error::Rcon(format!("netcon probe: {e}")))?;
     let mut probe = [0u8; 512];
-    let ready = timeout(Duration::from_millis(800), stream.read(&mut probe))
+    let ready = timeout(Duration::from_millis(400), stream.read(&mut probe))
         .await
         .ok()
         .and_then(|result| result.ok())
@@ -63,7 +63,7 @@ pub async fn netcon_command(command: &str) -> Result<String> {
     let mut output = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
-        match timeout(Duration::from_millis(700), stream.read(&mut buf)).await {
+        match timeout(Duration::from_millis(400), stream.read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(read)) => output.extend_from_slice(&buf[..read]),
             Ok(Err(_)) | Err(_) => break,
