@@ -39,25 +39,25 @@ pub const DOWNLOAD_SOURCES: &[DownloadSource] = &[
         license: "",
     },
     DownloadSource {
-        name: "MetaMod:Source 1.12",
+        name: "MetaMod:Source",
         url: "https://mms.alliedmods.net/mmsdrop/1.12/",
-        note: "AlliedMods drop; always the latest 1.12 build.",
+        note: "AlliedMods drop; always the latest stable build.",
         license: "zLib/libpng",
     },
     DownloadSource {
-        name: "SourceMod 1.12",
+        name: "SourceMod",
         url: "https://sm.alliedmods.net/smdrop/1.12/",
-        note: "AlliedMods drop; always the latest 1.12 build.",
+        note: "AlliedMods drop; always the latest stable build.",
         license: "GPL-3.0",
     },
     DownloadSource {
-        name: "L4DToolZ 2.5.1",
+        name: "L4DToolZ",
         url: "https://github.com/lakwsh/l4dtoolz/releases/tag/2.5.1",
         note: "GitHub release archive.",
         license: "",
     },
     DownloadSource {
-        name: "Competitive Rework v1.0.0",
+        name: "Competitive Rework",
         url: "https://github.com/SirPlease/L4D2-Competitive-Rework/releases/tag/v1.0.0",
         note: "General fixes plus the resolve-collision extension.",
         license: "GPL-3.0",
@@ -119,10 +119,19 @@ mod tests {
                 .map(|source| source.license)
                 .unwrap_or("")
         };
-        assert_eq!(license("MetaMod:Source 1.12"), "zLib/libpng");
-        assert_eq!(license("SourceMod 1.12"), "GPL-3.0");
-        assert_eq!(license("Competitive Rework v1.0.0"), "GPL-3.0");
-        assert!(license("L4DToolZ 2.5.1").is_empty());
+        assert_eq!(license("MetaMod:Source"), "zLib/libpng");
+        assert_eq!(license("SourceMod"), "GPL-3.0");
+        assert_eq!(license("Competitive Rework"), "GPL-3.0");
+        assert!(license("L4DToolZ").is_empty());
+        for source in DOWNLOAD_SOURCES {
+            for version in [" 1.12", " 2.5.1", " v1.0.0"] {
+                assert!(
+                    !source.name.contains(version),
+                    "{} must be shown without a version number",
+                    source.name
+                );
+            }
+        }
     }
 
     #[test]

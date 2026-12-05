@@ -3707,7 +3707,7 @@ impl ServerBoxApp {
                             )
                     } else {
                         toggle.on_hover_text(
-                            "Downloads: MetaMod:Source, SourceMod 1.12, L4DToolZ 2.5.1, Boomer vomit fix, Competitive Rework fixes (TickrateFixes + resolve-collision), and l4d2_npc_manager (per-class NextBot smoothing + climb fix).",
+                            "Downloads: MetaMod:Source, SourceMod, L4DToolZ, Boomer vomit fix, Competitive Rework fixes (TickrateFixes + resolve-collision), and l4d2_npc_manager (per-class NextBot smoothing + climb fix).",
                         )
                     };
                     if toggle.clicked() {
