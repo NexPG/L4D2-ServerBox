@@ -4106,29 +4106,30 @@ impl ServerBoxApp {
                     .color(MUTED),
                 );
                 let sources = serverbox_core::DOWNLOAD_SOURCES;
-                ui.columns(2, |columns| {
-                    // Keep a visual gutter so the left column text never
-                    // touches the right column.
-                    let gutter = 18.0;
-                    let left = (columns[0].available_width() - gutter).max(0.0);
-                    columns[0].set_max_width(left);
-                    for (index, source) in sources.iter().enumerate() {
-                        let column = &mut columns[index % 2];
-                        column.add_space(6.0);
-                        column.horizontal(|ui| {
-                            ui.label(egui::RichText::new(source.name).strong().size(12.0));
-                            ui.add_space(4.0);
-                            external_link(self, ui, "Open", source.url);
-                        });
-                        column.label(egui::RichText::new(source.note).size(11.0).color(MUTED));
-                        if let Some(license) = serverbox_core::license_label(source) {
-                            column.label(
-                                egui::RichText::new(format!("License: {license}"))
-                                    .size(10.5)
-                                    .color(MUTED),
-                            );
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = INFO_SOURCE_GUTTER;
+                    ui.columns(2, |columns| {
+                        for column in columns.iter_mut() {
+                            column.spacing_mut().item_spacing.x = 8.0;
                         }
-                    }
+                        for (index, source) in sources.iter().enumerate() {
+                            let column = &mut columns[index % 2];
+                            column.add_space(6.0);
+                            column.horizontal(|ui| {
+                                ui.label(egui::RichText::new(source.name).strong().size(12.0));
+                                ui.add_space(4.0);
+                                external_link(self, ui, "Open", source.url);
+                            });
+                            column.label(egui::RichText::new(source.note).size(11.0).color(MUTED));
+                            if let Some(license) = serverbox_core::license_label(source) {
+                                column.label(
+                                    egui::RichText::new(format!("License: {license}"))
+                                        .size(10.5)
+                                        .color(MUTED),
+                                );
+                            }
+                        }
+                    });
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -4344,6 +4345,10 @@ fn apply_style(ctx: &egui::Context) {
         });
     }
 }
+
+/// Gap before the second column on the Info page. The source notes are long,
+/// so they need noticeably more room than the default column spacing.
+const INFO_SOURCE_GUTTER: f32 = 72.0;
 
 /// The content column is already sized by the fixed window layout, so pages
 /// just fill it. Kept as a named wrapper so every tab starts the same way.
