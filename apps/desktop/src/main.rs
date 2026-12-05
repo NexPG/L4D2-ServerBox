@@ -2823,6 +2823,38 @@ impl ServerBoxApp {
                         );
                     });
                 });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let check = ui
+                        .add_enabled(!self.busy(), egui::Button::new("Check image updates"))
+                        .on_hover_text(
+                            "Pulls the server image and reports whether it changed. A changed image needs a container recreate.",
+                        );
+                    if check.clicked() {
+                        self.pending_action = Some("image-update".to_string());
+                        let image = self.image.clone();
+                        let ptx = self.tx.clone();
+                        self.dispatch("image-update", async move {
+                            let docker = DockerClient::connect()?;
+                            let before = docker.image_id(&image).await?;
+                            let stream = ptx.clone();
+                            docker
+                                .pull_image(&image, move |line| {
+                                    let _ = stream.send(format!("[image] {line}"));
+                                })
+                                .await?;
+                            let after = docker.image_id(&image).await?;
+                            Ok(image_update_message(before.as_deref(), after.as_deref()).to_string())
+                        });
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "Pulls the configured image; a changed image needs a container recreate.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
             });
 
             card(ui, |ui| {
@@ -4844,6 +4876,16 @@ fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
     motd_flush(ui, &text, bold, italic, size, color, &link);
 }
 
+/// Message shown after checking for image updates. A missing previous image
+/// also counts as a change, because it was downloaded just now.
+fn image_update_message(before: Option<&str>, after: Option<&str>) -> &'static str {
+    if before.is_some() && before == after {
+        "Image is up to date"
+    } else {
+        "Image updated — recreate the container to use it"
+    }
+}
+
 fn titles_to_u64(titles: &HashMap<String, String>) -> HashMap<u64, String> {
     titles
         .iter()
@@ -5724,6 +5766,22 @@ mod tests {
             path: path.to_string(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn image_update_message_distinguishes_a_changed_image() {
+        assert_eq!(
+            image_update_message(Some("sha256:a"), Some("sha256:a")),
+            "Image is up to date"
+        );
+        assert_eq!(
+            image_update_message(Some("sha256:a"), Some("sha256:b")),
+            "Image updated — recreate the container to use it"
+        );
+        assert_eq!(
+            image_update_message(None, Some("sha256:b")),
+            "Image updated — recreate the container to use it"
+        );
     }
 
     #[test]

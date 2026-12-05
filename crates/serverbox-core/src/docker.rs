@@ -201,6 +201,18 @@ impl DockerClient {
         self.inner.inspect_image(image).await.is_ok()
     }
 
+    /// Local image ID, or `None` when the image is not present. Used to detect
+    /// that a pulled `latest` tag actually changed.
+    pub async fn image_id(&self, image: &str) -> Result<Option<String>> {
+        match self.inner.inspect_image(image).await {
+            Ok(info) => Ok(info.id),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(None),
+            Err(error) => Err(Error::Docker(error)),
+        }
+    }
+
     /// Pull an image and forward progress messages to `report`.
     pub async fn pull_image<F>(&self, image: &str, report: F) -> Result<()>
     where
@@ -237,12 +249,17 @@ impl DockerClient {
     /// libs) on first use. The base game files are shared layers, so this is a
     /// small, fast local build.
     pub async fn ensure_runtime_image(&self, base: &str, paths: &AppPaths) -> Result<String> {
-        let tag = runtime_image_tag(base);
-        if self.image_exists(&tag).await {
-            return Ok(tag);
-        }
         if !self.image_exists(base).await {
             self.pull_image(base, |_| {}).await?;
+        }
+        // Tag by the base image ID, not its name: a pulled `latest` must build
+        // a fresh derived image instead of reusing the previous base layers.
+        let base_id = self.image_id(base).await?.ok_or_else(|| {
+            Error::Other(format!("image {base} is not available after pulling it"))
+        })?;
+        let tag = runtime_image_tag(&base_id);
+        if self.image_exists(&tag).await {
+            return Ok(tag);
         }
         let context = paths.runtime_dir();
         tokio::fs::create_dir_all(&context).await?;

@@ -187,6 +187,13 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = 'if before.is_some() && before == after {'
+        Replace = 'if true {'
+        Test = 'tests::image_update_message_distinguishes_a_changed_image'
+        Why = 'a changed or newly downloaded image needs a container recreate'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = '!titles.contains_key(&id.to_string())'
         Replace = 'true'
         Test = 'tests::unresolved_workshop_ids_skip_cached_and_dedupe'
