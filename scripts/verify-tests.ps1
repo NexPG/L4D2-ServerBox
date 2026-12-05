@@ -54,10 +54,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = '("nb_update_frequency", "0.01")'
+        Find = '("nb_update_frequency", "0.024")'
         Replace = '("nb_update_frequency", "0.04")'
         Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
-        Why = 'the global NextBot frequency must stay in server.cfg at 0.01'
+        Why = 'the global NextBot frequency must stay in server.cfg at 0.024'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'

@@ -753,7 +753,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
             ("fps_max", "999"),
-            ("nb_update_frequency", "0.01"),
+            ("nb_update_frequency", "0.024"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "5"),
             ("sv_client_min_interp_ratio", "-1"),
@@ -778,10 +778,9 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
         }
         if installed {
             crate::tickrate::ensure_npc_manager_config(paths, &profile.id)?;
-            // The NPC manager cvars (nb_update_frequency, nb_uf_*) live in
-            // cfg/sourcemod/l4d2_npc_manager.cfg: AutoExecConfig executes that
-            // after server.cfg, so writing them here would be overridden.
-            // Only the extension cvars and the 100 tick fixes stay here.
+            // The NPC manager's own config only holds the NextBot fixes; the
+            // global frequency lives above in server.cfg. The extension cvars
+            // and the remaining 100 tick fixes stay here.
             for (key, value) in [
                 ("z_resolve_collision", "1"),
                 ("z_resolve_zombie_climb_up_ledge", "1"),
@@ -1299,7 +1298,7 @@ mod tests {
             "per-class rates must not be written to server.cfg"
         );
         assert!(
-            text.contains("sm_cvar nb_update_frequency 0.01"),
+            text.contains("sm_cvar nb_update_frequency 0.024"),
             "the global NextBot frequency lives in server.cfg"
         );
         assert!(text.contains("sm_cvar z_resolve_collision 1"));
@@ -1327,7 +1326,7 @@ mod tests {
         );
         let server_cfg = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(
-            server_cfg.contains("sm_cvar nb_update_frequency 0.01"),
+            server_cfg.contains("sm_cvar nb_update_frequency 0.024"),
             "the global NextBot frequency lives in server.cfg"
         );
         assert!(
