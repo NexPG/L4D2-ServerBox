@@ -172,14 +172,12 @@ struct ServerBoxApp {
     saved_config_text: String,
     motd_text: String,
     saved_motd_text: String,
-    image_url_popup: bool,
     motd_preview_open: bool,
     motd_images_open: bool,
     cpu_picker_open: bool,
     cpu_picker_cores: Vec<serverbox_core::cpu::CpuCore>,
     cpu_picker_selected: HashSet<u32>,
     art_preloaded: bool,
-    image_url_edit: String,
     motd_images: Vec<String>,
     motd_image_url_prefix: String,
     game_path_warning: bool,
@@ -354,16 +352,14 @@ impl ServerBoxApp {
             saved_config_text: String::new(),
             motd_text: String::new(),
             saved_motd_text: String::new(),
-            image_url_popup: false,
             motd_preview_open: false,
             motd_images_open: false,
             cpu_picker_open: false,
             cpu_picker_cores: Vec::new(),
             cpu_picker_selected: HashSet::new(),
             art_preloaded: false,
-            image_url_edit: String::new(),
             motd_images: Vec::new(),
-            motd_image_url_prefix: String::new(),
+            motd_image_url_prefix: default_motd_image_prefix(),
             game_path_warning: false,
             pending_action: None,
             restart_required: false,
@@ -1795,16 +1791,24 @@ impl ServerBoxApp {
     }
 
     fn insert_motd_image(&mut self, name: &str) {
-        let prefix = self.motd_image_url_prefix.trim().trim_end_matches('/');
-        let src = if prefix.is_empty() {
-            format!("motd_images/{name}")
-        } else {
-            format!("{prefix}/{name}")
+        let prefix = self.motd_image_prefix();
+        let Some(src) = motd_image_src(&prefix, name) else {
+            self.status = "MOTD images need an http:// or https:// URL".to_string();
+            return;
         };
         self.motd_text.push_str(&format!(
-            "\n<img src=\"{src}\" style=\"width:100%;height:100%;\">\n"
+            "\n<img src=\"{src}\" style=\"max-width:100%;height:auto;\">\n"
         ));
         self.dirty.insert("motd".to_string());
+    }
+
+    fn motd_image_prefix(&self) -> String {
+        let trimmed = self.motd_image_url_prefix.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            default_motd_image_prefix()
+        } else {
+            trimmed.to_string()
+        }
     }
 
     fn delete_motd_image(&mut self, name: &str) {
@@ -1819,9 +1823,11 @@ impl ServerBoxApp {
 
     fn save_motd(&mut self) {
         let path = self.paths.cfg_dir(&self.profile.id).join("motd.txt");
-        match config::write_text(&path, &self.motd_text) {
+        let text = config::ensure_motd_charset(&self.motd_text);
+        match config::write_text(&path, &text) {
             Ok(()) => {
-                self.saved_motd_text = self.motd_text.clone();
+                self.motd_text = text.clone();
+                self.saved_motd_text = text;
                 self.mark_saved("motd");
                 self.status = "MOTD saved".to_string();
             }
@@ -3928,20 +3934,8 @@ impl ServerBoxApp {
                             self.motd_preview_open = true;
                         }
                         ui.add_space(6.0);
-                        if ui.button("Insert image URL").clicked() {
-                            self.image_url_popup = true;
-                        }
-                        ui.add_space(6.0);
                         if ui.button("Upload image").clicked() {
                             self.upload_motd_image();
-                        }
-                        ui.add_space(6.0);
-                        if ui.button("Insert provider notice").clicked()
-                            && !self.motd_text.contains("Server provided by a third party")
-                        {
-                            let notice = provider_notice(&self.profile.hostname);
-                            self.motd_text = format!("{notice}{}", self.motd_text);
-                            self.dirty.insert("motd".to_string());
                         }
                     });
                 });
@@ -3952,7 +3946,7 @@ impl ServerBoxApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Images are stored in this server's data folder. For the game to show them, host that folder over http and set the URL prefix.",
+                        "Uploaded images are served by the game server automatically. The address below is used in the MOTD; replace it with a public URL if players connect over the internet. Recreate the container once after updating ServerBox.",
                     )
                     .size(11.5)
                     .color(MUTED),
@@ -3965,7 +3959,7 @@ impl ServerBoxApp {
                     );
                     help(
                         ui,
-                        "Public http URL of the folder with uploaded images, e.g. http://example.com/motd_images. Empty = relative path (preview only).",
+                        "Address used for uploaded images. The default points at the server's image port; use a public URL for internet players.",
                     );
                 });
                 ui.add_space(8.0);
@@ -3984,36 +3978,6 @@ impl ServerBoxApp {
             });
         });
 
-        if self.image_url_popup {
-            egui::Window::new("Insert image URL")
-                .collapsible(false)
-                .resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label("Direct URL to the image:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.image_url_edit).desired_width(460.0),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(primary_button("Insert")).clicked() {
-                            let url = self.image_url_edit.trim();
-                            if !url.is_empty() {
-                                self.motd_text.push_str(&format!(
-                                    "\n<img src=\"{url}\" style=\"width:100%;height:100%;\">\n"
-                                ));
-                                self.dirty.insert("motd".to_string());
-                            }
-                            self.image_url_edit.clear();
-                            self.image_url_popup = false;
-                        }
-                        ui.add_space(6.0);
-                        if ui.button("Cancel").clicked() {
-                            self.image_url_popup = false;
-                        }
-                    });
-                });
-        }
-
         if self.motd_preview_open {
             let mut open = true;
             egui::Window::new("MOTD preview")
@@ -4023,7 +3987,7 @@ impl ServerBoxApp {
                 .show(ui.ctx(), |ui| {
                     ui.label(
                         egui::RichText::new(
-                            "760 px wide, like the in-game panel. The window grows to the full content height.",
+                            "Approximate in-game panel, 760 px wide. The game scales it to the client resolution.",
                         )
                         .size(11.5)
                         .color(MUTED),
@@ -4805,10 +4769,14 @@ fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
             }
             "img" if !closing => {
                 if let Some(src) = motd_attr(&raw, "src") {
+                    let prefix = app.motd_image_prefix();
                     let local = src
                         .strip_prefix("motd_images/")
-                        .or_else(|| src.strip_prefix("motd_images\\"));
+                        .or_else(|| src.strip_prefix("motd_images\\"))
+                        .or_else(|| src.strip_prefix(prefix.trim_end_matches('/')))
+                        .map(|name| name.trim_start_matches('/'));
                     if let Some(name) = local
+                        && !name.is_empty()
                         && !name.contains('/')
                         && !name.contains('\\')
                         && !name.contains("..")
@@ -4844,17 +4812,6 @@ fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
         index += 1;
     }
     motd_flush(ui, &text, bold, italic, size, color, &link);
-}
-
-/// HTML snippet that identifies who provides the server to connecting players.
-fn provider_notice(hostname: &str) -> String {
-    let name = hostname
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        "<h1>{name}</h1>\n<p><b>Server provided by a third party.</b> This server is not affiliated with Valve Corporation.</p>\n"
-    )
 }
 
 /// Message shown after checking for image updates. A missing previous image
@@ -4950,6 +4907,37 @@ fn external_link(app: &mut ServerBoxApp, ui: &mut egui::Ui, label: &str, url: &s
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(url);
+}
+
+fn default_motd_image_prefix() -> String {
+    format!(
+        "http://{}:{}",
+        local_ip(),
+        serverbox_core::docker::MOTD_HTTP_PORT
+    )
+}
+
+fn motd_image_src(prefix: &str, name: &str) -> Option<String> {
+    let prefix = prefix.trim().trim_end_matches('/');
+    if !(prefix.starts_with("http://") || prefix.starts_with("https://")) {
+        return None;
+    }
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('"')
+        || name.contains('<')
+        || name.contains('>')
+    {
+        return None;
+    }
+    let name = name
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Some(format!("{prefix}/{name}"))
 }
 
 fn local_ip() -> String {
@@ -5765,14 +5753,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_notice_names_the_server_and_escapes_html() {
-        let notice = provider_notice("A&B <Server>");
-        assert!(notice.contains("A&amp;B &lt;Server&gt;"));
-        assert!(notice.contains("Server provided by a third party"));
-        assert!(notice.contains("not affiliated with Valve"));
-    }
-
-    #[test]
     fn action_status_names_the_new_actions() {
         assert_eq!(action_status("sync-ems"), "Syncing EMS…");
         assert_eq!(action_status("image-update"), "Checking image updates…");
@@ -5794,6 +5774,17 @@ mod tests {
             image_update_message(None, Some("sha256:b")),
             "Image updated — recreate the container to use it"
         );
+    }
+
+    #[test]
+    fn motd_image_src_requires_an_http_prefix_and_a_safe_name() {
+        assert_eq!(
+            motd_image_src("https://example.com/motd_images/", "photo.jpg").as_deref(),
+            Some("https://example.com/motd_images/photo.jpg")
+        );
+        assert!(motd_image_src("motd_images", "photo.jpg").is_none());
+        assert!(motd_image_src("https://example.com", "../evil.jpg").is_none());
+        assert!(motd_image_src("https://example.com", "a\"b.jpg").is_none());
     }
 
     #[test]

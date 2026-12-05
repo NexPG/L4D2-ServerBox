@@ -45,7 +45,7 @@ pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
 
 /// Bumped whenever `runtime_dockerfile` changes so existing installs rebuild
 /// the derived image instead of silently reusing a stale one.
-const RUNTIME_IMAGE_VERSION: u32 = 4;
+const RUNTIME_IMAGE_VERSION: u32 = 5;
 
 /// Stable per-base tag so switching the base image never reuses a stale runtime.
 pub fn runtime_image_tag(base: &str) -> String {
@@ -64,6 +64,9 @@ pub fn runtime_dockerfile(base: &str) -> String {
          && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg /home/louis/l4d2/left4dead2/ems \\\n\
          && chown louis:louis /home/louis/l4d2/left4dead2/ems \\\n\
          && ln -sfn cfg/motd.txt /home/louis/l4d2/left4dead2/motd.txt\n\
+         COPY --from=busybox:1.36-musl /bin/busybox /bin/busybox\n\
+         RUN printf '#!/bin/sh\\nmkdir -p /home/louis/l4d2/left4dead2/motd_images 2>/dev/null || true\\n/bin/busybox httpd -f -p 27080 -h /home/louis/l4d2/left4dead2/motd_images >/dev/null 2>&1 &\\nexec ./srcds_run \"$@\"\\n' > /usr/local/bin/serverbox-entrypoint.sh && chmod +x /usr/local/bin/serverbox-entrypoint.sh && chown louis:louis /usr/local/bin/serverbox-entrypoint.sh\n\
+         EXPOSE 27080\n\
          USER louis\n"
     )
 }
@@ -90,6 +93,11 @@ pub fn ems_volume_name(profile_id: &str) -> String {
 
 /// Where the engine looks for VScript settings inside the container.
 pub const EMS_MOUNT: &str = "/home/louis/l4d2/left4dead2/ems";
+
+/// TCP port served by the tiny static HTTP server inside the game container.
+/// L4D2's MOTD HTML panel cannot read files from the server filesystem, so the
+/// uploaded images must be reachable over HTTP.
+pub const MOTD_HTTP_PORT: u16 = 27080;
 
 #[derive(Debug, Clone)]
 pub struct ContainerBrief {
@@ -565,6 +573,7 @@ impl DockerClient {
         for dir in [
             paths.addons_dir(&profile.id),
             paths.cfg_dir(&profile.id),
+            paths.motd_images_dir(&profile.id),
             paths.workshop_dir(&profile.id),
             paths.backups_dir(&profile.id),
         ] {
@@ -576,6 +585,11 @@ impl DockerClient {
             return Err(Error::InvalidInput(format!(
                 "game port {} is already in use; close the program that owns it or choose another port",
                 profile.port
+            )));
+        }
+        if !crate::net::is_port_available(MOTD_HTTP_PORT) {
+            return Err(Error::InvalidInput(format!(
+                "MOTD image port {MOTD_HTTP_PORT} is already in use; close the program that owns it"
             )));
         }
         ensure_map_installed(profile, paths)?;
@@ -590,6 +604,7 @@ impl DockerClient {
             format!("{}/tcp", crate::rcon::NETCON_PORT),
             Some(vec![netcon_binding]),
         );
+        port_bindings.extend(motd_http_port_binding());
 
         // Launch `srcds_run` directly instead of the image entrypoint. The
         // entrypoint runs SteamCMD `app_update` on every container start, which
@@ -644,12 +659,13 @@ impl DockerClient {
         let body = ContainerCreateBody {
             image: Some(image),
             cmd: Some(srcds_args(profile)),
-            entrypoint: Some(vec!["./srcds_run".to_string()]),
+            entrypoint: Some(vec!["/usr/local/bin/serverbox-entrypoint.sh".to_string()]),
             working_dir: Some("/home/louis/l4d2".to_string()),
             env: Some(env),
             exposed_ports: Some({
                 let mut ports = game_exposed_ports(profile.port);
                 ports.push(format!("{}/tcp", crate::rcon::NETCON_PORT));
+                ports.push(format!("{MOTD_HTTP_PORT}/tcp"));
                 ports
             }),
             host_config: Some(HostConfig {
@@ -659,6 +675,10 @@ impl DockerClient {
                     format!("{ems_volume}:{EMS_MOUNT}"),
                     format!("{volume}:/home/louis/l4d2/left4dead2/addons"),
                     format!("{cfg_volume}:/home/louis/l4d2/left4dead2/cfg"),
+                    format!(
+                        "{}:/home/louis/l4d2/left4dead2/motd_images:ro",
+                        crate::config::docker_host_path(&paths.motd_images_dir(&profile.id))
+                    ),
                 ]),
                 port_bindings: Some(port_bindings),
                 memory: Some(i64::from(profile.memory_mb) * 1024 * 1024),
@@ -1016,6 +1036,16 @@ fn game_port_bindings(port: u16) -> HashMap<String, Option<Vec<PortBinding>>> {
 
 fn game_exposed_ports(port: u16) -> Vec<String> {
     vec![format!("{port}/tcp"), format!("{port}/udp")]
+}
+
+fn motd_http_port_binding() -> HashMap<String, Option<Vec<PortBinding>>> {
+    HashMap::from([(
+        format!("{MOTD_HTTP_PORT}/tcp"),
+        Some(vec![PortBinding {
+            host_ip: None,
+            host_port: Some(MOTD_HTTP_PORT.to_string()),
+        }]),
+    )])
 }
 
 fn profile_image(profile: &ServerProfile, paths: &AppPaths) -> Result<String> {
@@ -1537,6 +1567,20 @@ mod tests {
     }
 
     #[test]
+    fn motd_http_port_is_published() {
+        let bindings = motd_http_port_binding();
+        let binding = bindings
+            .get(&format!("{MOTD_HTTP_PORT}/tcp"))
+            .expect("MOTD image HTTP binding")
+            .as_ref()
+            .expect("binding list");
+        assert_eq!(
+            binding[0].host_port.as_deref(),
+            Some(MOTD_HTTP_PORT.to_string().as_str())
+        );
+    }
+
+    #[test]
     fn profile_port_validation_rejects_client_and_netcon_ports() {
         assert!(crate::config::validate_game_port(27015).is_err());
         assert!(crate::config::validate_game_port(27017).is_err());
@@ -1569,8 +1613,9 @@ mod tests {
             "replacing the game's libgcc_s deadlocks the engine while scanning addons"
         );
         assert!(dockerfile.contains("rm -f /home/louis/l4d2/left4dead2/addons"));
-        assert!(dockerfile.contains("mkdir -p"));
-        assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/cfg"));
+        assert!(dockerfile.contains(
+            "mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg /home/louis/l4d2/left4dead2/ems"
+        ));
         // Build the marker from the constant so a mutation of the Dockerfile
         // line cannot rewrite the assertion too.
         let ems_owner = format!("chown louis:louis {EMS_MOUNT}");
@@ -1584,6 +1629,15 @@ mod tests {
             "the engine reads left4dead2/motd.txt, so it must point at the cfg volume"
         );
         assert!(dockerfile.contains("USER louis"));
+        assert!(
+            dockerfile.contains("COPY --from=busybox:1.36-musl /bin/busybox /bin/busybox"),
+            "the runtime image needs a static HTTP server for MOTD images"
+        );
+        assert!(dockerfile.contains("busybox httpd"));
+        assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/motd_images"));
+        let expose = format!("EXPOSE {MOTD_HTTP_PORT}");
+        assert!(dockerfile.contains(&expose));
+        assert!(dockerfile.contains("/usr/local/bin/serverbox-entrypoint.sh"));
     }
 
     #[test]

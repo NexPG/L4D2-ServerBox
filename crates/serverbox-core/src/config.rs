@@ -624,19 +624,64 @@ pub fn ensure_default_cfg(paths: &AppPaths, profile: &ServerProfile) -> Result<(
     Ok(())
 }
 
-/// Create a default `motd.txt` on first run.
+/// Create a default `motd.txt` on first run and make sure an existing one
+/// declares UTF-8, otherwise the engine falls back to a legacy codepage and
+/// Russian text turns into mojibake.
 pub fn ensure_default_motd(paths: &AppPaths, profile: &ServerProfile) -> Result<()> {
     let path = paths.cfg_dir(&profile.id).join("motd.txt");
-    if !path.exists() {
-        write_text(
-            &path,
-            &format!(
-                "<h1>{}</h1>\n<p>Welcome to {}!</p>\n",
-                profile.hostname, profile.hostname
-            ),
-        )?;
+    let current = if path.exists() {
+        Some(read_text(&path)?)
+    } else {
+        None
+    };
+    let source = current.clone().unwrap_or_else(|| {
+        format!(
+            "<h1>{}</h1>\n<p>Welcome to {}!</p>\n",
+            profile.hostname, profile.hostname
+        )
+    });
+    let fixed = ensure_motd_charset(&source);
+    if current.as_deref() != Some(fixed.as_str()) {
+        write_text(&path, &fixed)?;
     }
     Ok(())
+}
+
+/// Add a UTF-8 content type to a MOTD document. The L4D2 HTML panel does not
+/// assume UTF-8: without this meta tag, Cyrillic is decoded with the legacy
+/// system codepage and shows up as mojibake.
+pub fn ensure_motd_charset(text: &str) -> String {
+    if find_ascii_case_insensitive(text, "charset=").is_some() {
+        return text.to_string();
+    }
+    let meta = "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=utf-8\">";
+    if let Some(start) = find_ascii_case_insensitive(text, "<head")
+        && let Some(end) = text[start..].find('>')
+    {
+        let insert = start + end + 1;
+        return format!("{}\n{meta}\n{}", &text[..insert], &text[insert..]);
+    }
+    if let Some(start) = find_ascii_case_insensitive(text, "<html")
+        && let Some(end) = text[start..].find('>')
+    {
+        let insert = start + end + 1;
+        return format!(
+            "{}\n<head>\n{meta}\n</head>\n{}",
+            &text[..insert],
+            &text[insert..]
+        );
+    }
+    format!("{meta}\n{text}")
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    (0..=haystack.len() - needle.len())
+        .find(|&index| haystack[index..index + needle.len()].eq_ignore_ascii_case(needle))
 }
 
 /// Cvars used by the 100-tick preset. `sm_cvar` variants are written for
@@ -1222,7 +1267,35 @@ mod tests {
         ensure_default_motd(&paths, &profile).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("motd.txt")).unwrap();
         assert!(text.contains("L4D2 ServerBox"));
+        assert!(
+            text.contains("charset=utf-8"),
+            "the MOTD must declare UTF-8 or Russian text is decoded as mojibake"
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn motd_charset_is_inserted_into_fragments_and_documents() {
+        let fragment = ensure_motd_charset("<h1>Привет</h1>");
+        assert!(fragment.contains("charset=utf-8"));
+        assert!(fragment.contains("<h1>Привет</h1>"));
+
+        let document = ensure_motd_charset("<html><body>x</body></html>");
+        assert!(document.contains("<head>"));
+        assert!(document.contains("charset=utf-8"));
+
+        let with_head = ensure_motd_charset("<html><head><title>x</title></head></html>");
+        assert!(with_head.contains("charset=utf-8"));
+        assert!(with_head.contains("<title>x</title>"));
+
+        let already = "<meta charset=\"utf-8\"><h1>x</h1>";
+        assert_eq!(ensure_motd_charset(already), already);
+
+        assert_eq!(
+            ensure_motd_charset(&fragment),
+            fragment,
+            "adding the charset twice must be a no-op"
+        );
     }
 
     #[test]
