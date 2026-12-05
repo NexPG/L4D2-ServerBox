@@ -54,7 +54,7 @@ Unchecking **Advanced → an addon** actually disables it: the file is renamed t
 
 ### Config
 
-Profile management, launch arguments and a text editor for `server.cfg`. Missing managed lines are restored automatically, so deleting lines by accident never removes a setting the GUI controls. The file list includes the SourceMod configs below `sourcemod/` (for example `sourcemod/l4d2_npc_manager.cfg`), so the per-class NextBot values can be inspected or edited; saving a `.cfg` re-execs that file on the running server.
+Profile management, launch arguments and a text editor for `server.cfg`. Missing managed lines are restored automatically, so deleting lines by accident never removes a setting the GUI controls. Saving a `.cfg` re-execs that file on the running server.
 
 ![Config](docs/screenshots/config.png)
 
@@ -127,11 +127,9 @@ Measured on the reference PC through the same Docker-published port:
 | local UDP echo host ↔ container | 0.7 ms | 0.5 ms |
 | A2S query to the game server | 19.8 ms | 14.1 ms |
 
-The network path is sub-millisecond; the rest is the server's tick/frame handling. Raising `fps_max` or the tickrate only shaves the displayed number slightly at a CPU cost. Gameplay is tick-bound either way, and real local latency is under 1 ms.
+The network path is sub-millisecond; the rest is the server's tick handling. Gameplay is tick-bound either way, and real local latency is under 1 ms.
 
-The Config tab includes **30 tick · casual** and **100 tick · recommended**. A preset now only stages the config and `-tickrate 100`; it does not download anything. The **Download 100 tick components** button installs the six components and turns into **Delete 100 tick components** when they are present (the delete action resets the preset to 30 tick and keeps your addons). The components are MetaMod:Source 1.12, SourceMod 1.12, L4DToolZ 2.5.1, Competitive Rework v1.0.0 general fixes (plugins/gamedata/cfg; `cfgogl`/`stripper`/`server.cfg` are not overwritten; `generalfixes.cfg` is exec'd by the preset), the boomer vomit fix, and `l4d2_npc_manager`. The install shows progress and reports when everything is already installed. ServerBox builds a small derived runtime image for current 32-bit libraries and real `cfg`/`addons` directories, then recreates and starts the server automatically. Expect roughly 3× the CPU of 30 tick.
-
-The 100 tick preset is tuned for a smooth co-op server, not a lowest-latency competitive one: `sv_minrate` **0**/`sv_maxrate` **100000**, `sv_minupdaterate`/`sv_mincmdrate` **0**, `sv_maxupdaterate`/`sv_maxcmdrate` **100** (the tickrate cap), `net_splitpacket_maxrate` **100000** (= tickrate × 1000), `net_maxcleartime` **0.0001**, `fps_max` **999** (stable tick pacing; no 101–105 net_graph bursts), `sv_client_min_interp_ratio` **-1** (clients choose their own interpolation, no server rim), original `sv_maxunlag` **1.0** and `sv_clockcorrection_msecs` **60**. The 100 tick preset also applies tuned NextBot smoothing and the known high-frequency movement fixes automatically; no manual cvar tuning is required. Doors and boomer vomit are the two known tickrate-sensitive behaviours; `tick_door_speed 1.3` and `l4d2_vomit_fix` keep them behaving like the original.
+The Config tab has two presets: **30 tick · casual** and **100 tick · recommended**.
 
 ## License
 
