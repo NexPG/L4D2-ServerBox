@@ -48,10 +48,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = '("fps_max", "150")'
+        Find = '("fps_max", "199")'
         Replace = '("fps_max", "60")'
         Test = 'config::tests::tick_preset_uses_l4dtoolz_and_bounded_fps'
-        Why = '100 tick needs fps_max above the tickrate; 150 is the documented minimum'
+        Why = '100 tick needs fps_max above the tickrate; 199 leaves headroom without 900-frame overhead'
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
@@ -248,6 +248,13 @@ $cases = @(
         Replace = 'true'
         Test = 'docker::tests::stale_container_command_needs_a_recreate'
         Why = 'a saved map change must recreate the container before starting it'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'created && running && restart_required'
+        Replace = 'created && restart_required'
+        Test = 'tests::restart_prompt_hidden_for_stopped_server'
+        Why = 'a stopped server must not show the start/restart nag'
     },
     @{
         File = 'apps/desktop/src/main.rs'

@@ -1086,7 +1086,7 @@ impl ServerBoxApp {
                     || old.motd_enabled != self.profile.motd_enabled;
                 self.saved_profile = self.profile.clone();
                 let running = self.snapshot.state == "running";
-                if tick_changed && self.snapshot.created {
+                if tick_changed && self.snapshot.created && running {
                     // Do not recreate a running server just because the tick
                     // preset changed: show a restart prompt on the Overview.
                     self.restart_required = true;
@@ -1095,16 +1095,16 @@ impl ServerBoxApp {
                 } else if should_auto_recreate(self.snapshot.created, running, recreate_needed) {
                     self.recreate_docker_container();
                 } else if self.snapshot.created && recreate_needed {
-                    // Saving while the server is stopped must not start it.
-                    self.restart_required = true;
-                    self.status = "Settings saved. Start the server on the Overview to apply them."
-                        .to_string();
+                    // Saving while the server is stopped must not start it and
+                    // must not nag about starting it; the next Start recreates
+                    // the container from the saved command.
+                    self.status = "Settings saved".to_string();
                 } else if self.snapshot.created && docker_update_needed {
                     self.apply_resources_live();
                     if live_rcon_needed {
                         self.apply_live_rcon();
                     }
-                } else if self.snapshot.created && live_rcon_needed {
+                } else if self.snapshot.created && running && live_rcon_needed {
                     self.apply_live_rcon();
                 } else {
                     self.status = "Settings saved".to_string();
@@ -2520,7 +2520,11 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
-            if self.restart_required && self.snapshot.created {
+            if restart_prompt_visible(
+                self.snapshot.created,
+                self.snapshot.state == "running",
+                self.restart_required,
+            ) {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         status_dot(ui, WARNING, 10.0);
@@ -2532,21 +2536,11 @@ impl ServerBoxApp {
                             .color(WARNING),
                         );
                         right_aligned(ui, |ui| {
-                            let running = self.snapshot.state == "running";
-                            let label = if running {
-                                "Restart server"
-                            } else {
-                                "Start server"
-                            };
                             if ui
-                                .add_enabled(!self.busy(), primary_button(label))
+                                .add_enabled(!self.busy(), primary_button("Restart server"))
                                 .clicked()
                             {
-                                if running {
-                                    self.docker_action("restart", "restart");
-                                } else {
-                                    self.docker_action("start", "start");
-                                }
+                                self.docker_action("restart", "restart");
                             }
                         });
                     });
@@ -4853,6 +4847,12 @@ fn should_auto_recreate(created: bool, running: bool, recreate_needed: bool) -> 
     created && running && recreate_needed
 }
 
+/// The restart reminder only makes sense for an existing running container.
+/// A stopped server is simply started later; it does not need a nag.
+fn restart_prompt_visible(created: bool, running: bool, restart_required: bool) -> bool {
+    created && running && restart_required
+}
+
 /// Human status for the action currently running.
 fn action_status(action: &str) -> &'static str {
     match action {
@@ -5779,6 +5779,14 @@ mod tests {
             path: path.to_string(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn restart_prompt_hidden_for_stopped_server() {
+        assert!(!restart_prompt_visible(true, false, true));
+        assert!(!restart_prompt_visible(false, false, true));
+        assert!(restart_prompt_visible(true, true, true));
+        assert!(!restart_prompt_visible(true, true, false));
     }
 
     #[test]
