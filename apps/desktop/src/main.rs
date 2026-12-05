@@ -3889,13 +3889,14 @@ impl ServerBoxApp {
                 });
             });
 
+            let editor_height = motd_editor_height(ui.max_rect().bottom() - ui.cursor().top());
             card(ui, |ui| {
                 section_label(ui, "Editor");
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("motd_editor")
-                    .max_height(360.0)
-                    .min_scrolled_height(360.0)
+                    .max_height(editor_height)
+                    .min_scrolled_height(editor_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if ui
@@ -3967,7 +3968,6 @@ impl ServerBoxApp {
                     );
                 });
             });
-            ui.add_space(24.0);
         });
 
         if self.motd_preview_open {
@@ -4349,6 +4349,14 @@ fn apply_style(ctx: &egui::Context) {
 /// Gap before the second column on the Info page. The source notes are long,
 /// so they need noticeably more room than the default column spacing.
 const INFO_SOURCE_GUTTER: f32 = 72.0;
+
+/// Space below the MOTD editor that is reserved for its button row, the Images
+/// card and the bottom page margin. The editor grows into everything left.
+const MOTD_BOTTOM_RESERVE: f32 = 300.0;
+
+fn motd_editor_height(available: f32) -> f32 {
+    (available - MOTD_BOTTOM_RESERVE).max(200.0)
+}
 
 /// The content column is already sized by the fixed window layout, so pages
 /// just fill it. Kept as a named wrapper so every tab starts the same way.
@@ -5782,6 +5790,12 @@ mod tests {
         assert!(motd_image_src("motd_images", "photo.jpg").is_none());
         assert!(motd_image_src("https://example.com", "../evil.jpg").is_none());
         assert!(motd_image_src("https://example.com", "a\"b.jpg").is_none());
+    }
+
+    #[test]
+    fn motd_editor_grows_into_the_available_height() {
+        assert_eq!(motd_editor_height(727.0), 427.0);
+        assert_eq!(motd_editor_height(300.0), 200.0);
     }
 
     #[test]

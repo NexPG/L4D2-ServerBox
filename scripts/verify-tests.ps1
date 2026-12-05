@@ -237,6 +237,13 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = 'const MOTD_BOTTOM_RESERVE: f32 = 300.0;'
+        Replace = 'const MOTD_BOTTOM_RESERVE: f32 = 100.0;'
+        Test = 'tests::motd_editor_grows_into_the_available_height'
+        Why = 'the MOTD editor must leave room for the Images card and bottom margin'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = '"sync-ems" =>'
         Replace = '"sync-ems-disabled" =>'
         Test = 'tests::action_status_names_the_new_actions'
