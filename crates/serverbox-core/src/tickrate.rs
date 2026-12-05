@@ -346,8 +346,8 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
 }
 
 /// Write the NPC manager's own config. `AutoExecConfig` executes this after
-/// server.cfg, so only the fixes live here; the update frequency stays in
-/// server.cfg and the per-class overrides are intentionally not set.
+/// server.cfg, so the per-class update rates live here; the global frequency
+/// stays in server.cfg.
 pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<()> {
     let path = paths
         .cfg_dir(profile_id)
@@ -355,14 +355,16 @@ pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<(
         .join("l4d2_npc_manager.cfg");
     if let Ok(text) = std::fs::read_to_string(&path) {
         let disabled = text.to_ascii_lowercase().contains("nb_uf_onoff \"0\"");
-        // Older ServerBox files set a global frequency and per-class overrides.
-        // Those values now belong to server.cfg (or the plugin defaults), so a
-        // generated file that still has them is rewritten to fixes only.
+        // ServerBox-generated files are managed by the preset, so an older
+        // fixes-only or legacy file must be upgraded to the current rates.
+        let serverbox = text.trim_start().starts_with("// L4D2 ServerBox:");
+        // Any per-class or global frequency line from an older preset is
+        // rewritten to the current per-class values.
         let legacy = text.contains("nb_uf_Common")
             || text.contains("nb_uf_sb")
             || text.contains("nb_update_frequency");
-        if !disabled && !legacy {
-            // Preserve hand-written fixes-only files.
+        if !disabled && !legacy && !serverbox {
+            // Preserve hand-written configs that do not use our header.
             return Ok(());
         }
     }
@@ -378,9 +380,19 @@ fn write_npc_manager_config(paths: &AppPaths, profile_id: &str, enabled: bool) -
     let dir = paths.cfg_dir(profile_id).join("sourcemod");
     std::fs::create_dir_all(&dir)?;
     let text = if enabled {
-        "// L4D2 ServerBox: NextBot fixes; the update frequency is in server.cfg\n\
+        "// L4D2 ServerBox: per-class NextBot smoothing (0.033 s = 3 ticks at 100 tick)\n\
          nb_uf_onoff \"1\"\n\
-         nb_climb_fix \"1\"\n"
+         nb_climb_fix \"1\"\n\
+         nb_uf_Common \"0.033\"\n\
+         nb_uf_Witch \"0.033\"\n\
+         nb_uf_Smoker \"0.033\"\n\
+         nb_uf_Boomer \"0.033\"\n\
+         nb_uf_Hunter \"0.033\"\n\
+         nb_uf_Spitter \"0.033\"\n\
+         nb_uf_Jockey \"0.033\"\n\
+         nb_uf_Charger \"0.033\"\n\
+         nb_uf_Tank \"0.033\"\n\
+         nb_uf_sb \"0.033\"\n"
             .to_string()
     } else {
         "// L4D2 ServerBox: the 100 tick preset is not active\nnb_uf_onoff \"0\"\n".to_string()
@@ -433,6 +445,11 @@ mod tests {
             .join("sourcemod")
             .join("l4d2_npc_manager.cfg");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let expect = |key: &str, value: &str| format!("{key} \"{value}\"");
+        let classes = [
+            "Common", "Witch", "Smoker", "Boomer", "Hunter", "Spitter", "Jockey", "Charger",
+            "Tank", "sb",
+        ];
         fs::write(
             &path,
             "// L4D2 ServerBox: per-class NextBot smoothing\n\
@@ -444,23 +461,39 @@ mod tests {
         // Old files carried a global frequency and per-class overrides.
         ensure_npc_manager_config(&paths, id).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        let expect = |key: &str, value: &str| format!("{key} \"{value}\"");
         assert!(text.contains(&expect("nb_uf_onoff", "1")));
         assert!(text.contains(&expect("nb_climb_fix", "1")));
         assert!(!text.contains("nb_update_frequency"));
-        assert!(
-            !text.contains("nb_uf_Common"),
-            "per-class overrides must be removed"
-        );
+        for class in classes {
+            assert!(
+                text.contains(&expect(&format!("nb_uf_{class}"), "0.033")),
+                "{class} must be smoothed at 0.033"
+            );
+        }
+
+        // A generated fixes-only file from the previous preset is upgraded.
+        fs::write(
+            &path,
+            "// L4D2 ServerBox: NextBot fixes; the update frequency is in server.cfg\n\
+             nb_uf_onoff \"1\"\n\
+             nb_climb_fix \"1\"\n",
+        )
+        .unwrap();
+        ensure_npc_manager_config(&paths, id).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for class in classes {
+            assert!(
+                text.contains(&expect(&format!("nb_uf_{class}"), "0.033")),
+                "a generated fixes-only file must be upgraded for {class}"
+            );
+        }
 
         // A hand-written fixes-only file is left alone.
         fs::write(&path, "nb_uf_onoff \"1\"\nnb_climb_fix \"0\"\n").unwrap();
         ensure_npc_manager_config(&paths, id).unwrap();
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("nb_climb_fix \"0\"")
-        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("nb_climb_fix \"0\""));
+        assert!(!text.contains("nb_uf_Common"));
 
         fs::remove_dir_all(paths.root).unwrap();
     }
