@@ -629,7 +629,19 @@ impl ServerBoxApp {
         let full_addons = self.addons_restart_notice;
         let tx = self.tx.clone();
         self.dispatch(label, async move {
-            if matches!(action, "start" | "restart") {
+            let mut recreated = false;
+            if matches!(action, "start" | "restart")
+                && docker.exists(&name).await
+                && !docker.container_command_matches(&name, &profile).await?
+            {
+                let _ = tx.send(format!(
+                    "[{label}] saved settings changed: recreating the container"
+                ));
+                docker.remove(&name).await?;
+                docker.create_server(&profile, &paths).await?;
+                recreated = true;
+            }
+            if matches!(action, "start" | "restart") && !recreated {
                 if full_addons {
                     docker
                         .sync_full_addons_for_profile(&profile, &paths)
@@ -641,7 +653,7 @@ impl ServerBoxApp {
             let mut note = String::new();
             match action {
                 "start" | "restart" => {
-                    if action == "restart" {
+                    if action == "restart" && !recreated {
                         docker.restart(&name).await?;
                     }
                     let ptx = tx.clone();

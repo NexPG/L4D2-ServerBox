@@ -125,6 +125,10 @@ pub struct ResourceStats {
     pub cpu_percent: Option<f32>,
 }
 
+fn command_matches_profile(cmd: &[String], profile: &ServerProfile) -> bool {
+    cmd == srcds_args(profile)
+}
+
 #[derive(Clone)]
 pub struct DockerClient {
     inner: Docker,
@@ -179,6 +183,23 @@ impl DockerClient {
 
     pub async fn exists(&self, name: &str) -> bool {
         self.inner.inspect_container(name, None).await.is_ok()
+    }
+
+    /// True when the container was created with the command the current
+    /// profile would generate. A stopped server may have an old map/tickrate
+    /// baked into its command, so starting it without a recreate would launch
+    /// the stale settings.
+    pub async fn container_command_matches(
+        &self,
+        name: &str,
+        profile: &ServerProfile,
+    ) -> Result<bool> {
+        let info = self.inner.inspect_container(name, None).await?;
+        let cmd = info
+            .config
+            .and_then(|config| config.cmd)
+            .unwrap_or_default();
+        Ok(command_matches_profile(&cmd, profile))
     }
 
     /// The host port currently published for the game's UDP socket, if any.
@@ -1309,6 +1330,24 @@ mod tests {
             !extra.contains("+exec"),
             "exec before -game stalls the server before Host_NewGame"
         );
+    }
+
+    #[test]
+    fn stale_container_command_needs_a_recreate() {
+        let profile = ServerProfile::default();
+        let cmd = srcds_args(&profile);
+        assert!(command_matches_profile(&cmd, &profile));
+
+        let mut changed = profile.clone();
+        changed.map = "wow_map5".to_string();
+        assert!(
+            !command_matches_profile(&cmd, &changed),
+            "a saved map change must force a recreate instead of starting the old map"
+        );
+
+        let mut changed = profile.clone();
+        changed.tickrate = 100;
+        assert!(!command_matches_profile(&cmd, &changed));
     }
 
     #[test]

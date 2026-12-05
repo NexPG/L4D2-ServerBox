@@ -243,6 +243,13 @@ $cases = @(
         Why = 'the MOTD editor must leave room for the Images card and bottom margin'
     },
     @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'cmd == srcds_args(profile)'
+        Replace = 'true'
+        Test = 'docker::tests::stale_container_command_needs_a_recreate'
+        Why = 'a saved map change must recreate the container before starting it'
+    },
+    @{
         File = 'apps/desktop/src/main.rs'
         Find = 'created && running && recreate_needed'
         Replace = 'created && recreate_needed'
