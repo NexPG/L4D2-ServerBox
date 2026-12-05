@@ -4045,6 +4045,16 @@ impl ServerBoxApp {
         }
     }
     fn info_tab(&mut self, ui: &mut egui::Ui) {
+        // The Info page is taller than the window on small screens.
+        egui::ScrollArea::vertical()
+            .id_salt("info_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.info_content(ui);
+            });
+    }
+
+    fn info_content(&mut self, ui: &mut egui::Ui) {
         page_scope(ui, |ui| {
             page_header(
                 ui,
@@ -4142,21 +4152,26 @@ impl ServerBoxApp {
                     .size(12.5)
                     .color(MUTED),
                 );
-                for source in serverbox_core::DOWNLOAD_SOURCES {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        key_label(ui, source.name);
-                        external_link(self, ui, "Open", source.url);
-                    });
-                    ui.label(egui::RichText::new(source.note).size(11.5).color(MUTED));
-                    if let Some(license) = serverbox_core::license_label(source) {
-                        ui.label(
-                            egui::RichText::new(format!("License: {license}"))
-                                .size(11.0)
-                                .color(MUTED),
-                        );
+                let sources = serverbox_core::DOWNLOAD_SOURCES;
+                ui.columns(2, |columns| {
+                    for (index, source) in sources.iter().enumerate() {
+                        let column = &mut columns[index % 2];
+                        column.add_space(6.0);
+                        column.horizontal(|ui| {
+                            ui.label(egui::RichText::new(source.name).strong().size(12.0));
+                            ui.add_space(4.0);
+                            external_link(self, ui, "Open", source.url);
+                        });
+                        column.label(egui::RichText::new(source.note).size(11.0).color(MUTED));
+                        if let Some(license) = serverbox_core::license_label(source) {
+                            column.label(
+                                egui::RichText::new(format!("License: {license}"))
+                                    .size(10.5)
+                                    .color(MUTED),
+                            );
+                        }
                     }
-                }
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     key_label(ui, "Server image");
