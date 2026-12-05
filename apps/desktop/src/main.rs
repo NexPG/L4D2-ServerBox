@@ -1073,14 +1073,20 @@ impl ServerBoxApp {
                 let live_rcon_needed = old.hostname != self.profile.hostname
                     || old.motd_enabled != self.profile.motd_enabled;
                 self.saved_profile = self.profile.clone();
+                let running = self.snapshot.state == "running";
                 if tick_changed && self.snapshot.created {
                     // Do not recreate a running server just because the tick
                     // preset changed: show a restart prompt on the Overview.
                     self.restart_required = true;
                     self.status =
                         "Preset saved. Restart the server on the Overview to apply it.".to_string();
-                } else if self.snapshot.created && recreate_needed {
+                } else if should_auto_recreate(self.snapshot.created, running, recreate_needed) {
                     self.recreate_docker_container();
+                } else if self.snapshot.created && recreate_needed {
+                    // Saving while the server is stopped must not start it.
+                    self.restart_required = true;
+                    self.status = "Settings saved. Start the server on the Overview to apply them."
+                        .to_string();
                 } else if self.snapshot.created && docker_update_needed {
                     self.apply_resources_live();
                     if live_rcon_needed {
@@ -4829,6 +4835,12 @@ fn image_update_message(before: Option<&str>, after: Option<&str>) -> &'static s
     }
 }
 
+/// A save may recreate an existing running container, but it must never start
+/// a server that the user stopped.
+fn should_auto_recreate(created: bool, running: bool, recreate_needed: bool) -> bool {
+    created && running && recreate_needed
+}
+
 /// Human status for the action currently running.
 fn action_status(action: &str) -> &'static str {
     match action {
@@ -5755,6 +5767,14 @@ mod tests {
             path: path.to_string(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn saving_settings_never_starts_a_stopped_server() {
+        assert!(!should_auto_recreate(true, false, true));
+        assert!(!should_auto_recreate(false, false, true));
+        assert!(should_auto_recreate(true, true, true));
+        assert!(!should_auto_recreate(true, true, false));
     }
 
     #[test]

@@ -244,6 +244,13 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = 'created && running && recreate_needed'
+        Replace = 'created && recreate_needed'
+        Test = 'tests::saving_settings_never_starts_a_stopped_server'
+        Why = 'saving settings must not start a stopped server'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = '"sync-ems" =>'
         Replace = '"sync-ems-disabled" =>'
         Test = 'tests::action_status_names_the_new_actions'
