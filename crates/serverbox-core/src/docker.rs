@@ -757,6 +757,78 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Remove a container when it exists. Used for the optional playit agent,
+    /// which is absent until the user publishes the server.
+    pub async fn remove_if_exists(&self, name: &str) -> Result<()> {
+        let options = RemoveContainerOptionsBuilder::default().force(true).build();
+        match self.inner.remove_container(name, Some(options)).await {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => Ok(()),
+            Err(error) => Err(Error::Docker(error)),
+        }
+    }
+
+    /// State of this profile's playit relay container.
+    pub async fn playit_state(&self, profile: &ServerProfile) -> Result<String> {
+        let name = crate::playit::agent_container_name(profile);
+        if !self.exists(&name).await {
+            return Ok("not created".to_string());
+        }
+        self.state(&name).await
+    }
+
+    /// Start the playit relay next to a running server.
+    ///
+    /// The relay joins the game container's network namespace, so the default
+    /// playit tunnel origin (`localhost:<port>`) resolves to the game server
+    /// without the user editing the tunnel. A shared network namespace only
+    /// lives as long as one start of the game container, so the relay is
+    /// recreated on every server start instead of being reused.
+    pub async fn ensure_playit(&self, profile: &ServerProfile) -> Result<()> {
+        let secret = profile.playit_secret.trim();
+        if !crate::playit::secret_looks_valid(secret) {
+            return Err(Error::InvalidInput(
+                "connect playit.gg before starting the internet tunnel".into(),
+            ));
+        }
+        let game = &profile.container_name;
+        if !self.exists(game).await {
+            return Err(Error::InvalidInput(
+                "create the server container before starting the internet tunnel".into(),
+            ));
+        }
+        if self.state(game).await?.as_str() != "running" {
+            return Err(Error::InvalidInput(
+                "start the server before starting the internet tunnel".into(),
+            ));
+        }
+
+        let name = crate::playit::agent_container_name(profile);
+        self.remove_if_exists(&name).await?;
+        if !self.image_exists(crate::playit::AGENT_IMAGE).await {
+            self.pull_image(crate::playit::AGENT_IMAGE, |_| {}).await?;
+        }
+        let options = CreateContainerOptionsBuilder::default().name(&name).build();
+        self.inner
+            .create_container(
+                Some(options),
+                crate::playit::agent_create_body(profile, secret),
+            )
+            .await?;
+        self.start(&name).await?;
+        Ok(())
+    }
+
+    /// Remove the relay. Called before the game container is stopped,
+    /// restarted, recreated or removed, because the relay shares its network
+    /// namespace and must not outlive it.
+    pub async fn remove_playit(&self, profile: &ServerProfile) -> Result<()> {
+        let name = crate::playit::agent_container_name(profile);
+        self.remove_if_exists(&name).await
+    }
+
     /// One-shot resource sample. CPU is an approximation based on the Docker
     /// cumulative counters; it is intentionally displayed as approximate.
     pub async fn resource_stats(&self, name: &str, allowed_threads: u32) -> Result<ResourceStats> {

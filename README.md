@@ -25,6 +25,7 @@
 - **Full Docker lifecycle** — pull, create, start, stop, restart, remove, live RAM/CPU limits and progress indicators.
 - **Addon sync** from your installed game: one click copies the whole library (maps and cosmetics), real Workshop titles, artwork, progress, per-addon disable and an advanced file view.
 - **MOTD editor** with HTML preview, uploaded images and an enable/disable switch stored in `server.cfg`.
+- **Internet play without port forwarding** — an optional playit.gg relay in the Server tab. No router setup and no account password in the app; only the agent key is stored.
 - **Two-way config sync** — values you change in the GUI are written to `server.cfg`, and edits made in the text file appear in the GUI.
 - **RCON console** with history and self-healing authentication; live map and players over A2S, CPU and RAM from Docker.
 - **Resource-efficient** — roughly 0% CPU at idle, ~100 MB RAM. Safe to leave running on a weak PC.
@@ -40,9 +41,15 @@ Server health at a glance: a status card at the top says whether the server is r
 
 ### Server
 
-Container settings, RAM/CPU/disk limits, RCON password (with hold-to-reveal), Steam group and an optional Game Server Login Token, plus **Stop**, **Restart** and **Remove**. The CPU affinity picker chooses the last performance cores by default (last two P-cores on hybrid Intel) and lets you pick individual threads within the chosen physical cores. The page also explains what to do after a **No Steam logon** kick. Resource hints explain that 30 tick without addons needs about 1 core, 30 tick with many addons about 2, and 100 tick is mostly one simulation thread — a high single-thread clock matters more than core count.
+Container settings, RAM/CPU/disk limits, RCON password (with hold-to-reveal), Steam group and an optional Game Server Login Token, plus **Stop**, **Restart** and **Remove**. The **Internet access** card publishes the server through playit.gg without router changes; the browser approval only returns an agent key. The CPU affinity picker chooses the last performance cores by default (last two P-cores on hybrid Intel) and lets you pick individual threads within the chosen physical cores. The page also explains what to do after a **No Steam logon** kick. Resource hints explain that 30 tick without addons needs about 1 core, 30 tick with many addons about 2, and 100 tick is mostly one simulation thread — a high single-thread clock matters more than core count.
 
 ![Server](docs/screenshots/server.png)
+
+### Internet
+
+One page for publishing without router changes: connect playit.gg (the browser approval returns only the agent key), create a Left 4 Dead 2 tunnel once, then copy the public `connect` address. No port forwarding, no public IP and no extra software for friends; it also works behind CGNAT and with a dynamic IP.
+
+![Internet](docs/screenshots/internet.png)
 
 ### Addons
 
@@ -94,7 +101,24 @@ Any failure (Docker offline, game folder missing, unreadable config, upload erro
 
 ## Internet access
 
-Friends connect to `your-public-IP:<port>` where `<port>` is the port shown in the Server tab (new profiles use **27016**). Forward **UDP and TCP <port>** on your router and allow it in Windows Firewall. Set your **Steam group ID** in the Server tab to link the server to your group.
+The **Server** tab has an **Internet access** card. It publishes the server
+through [playit.gg](https://playit.gg/) so friends can join without touching the
+router:
+
+1. Click **Connect playit.gg**. A browser page opens; sign in there and approve
+   the agent. The app only receives the agent key and stores it in the server
+   profile, never your password.
+2. On playit.gg, create a **Left 4 Dead 2** tunnel once. The app starts the relay
+   together with the server and shows the public address automatically. Friends
+   type `connect <address>` — they install nothing.
+3. Leave **Start with the server** on. Stopping the server stops the tunnel;
+   the relay runs as a Docker container next to the game server and never
+   exposes RCON or netcon.
+
+The relay only carries the game port. Direct connections still work: turn the
+tunnel off and friends can use `your-public-IP:<port>` if you forward **UDP and
+TCP <port>** on the router and allow it in Windows Firewall. The port is shown
+in the Server tab (new profiles use **27016**).
 
 The L4D2 client always binds UDP 27015 for its own listen socket, even when it is only joining a game. A dedicated server on the same PC therefore must not use 27015: it would receive the client's traffic and the game would fail with **Connection failed after 20 retries**. ServerBox reserves 27015 for the client and uses 27016 by default. Old profiles that still use 27015 are migrated automatically on startup, and the container is recreated on the new port. Connect with the LAN address shown in the app.
 

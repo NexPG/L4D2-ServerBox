@@ -11,7 +11,9 @@ param(
     [switch]$Changed,
     # Keep the old per-case green run (slower); by default one final suite run
     # proves that every restored test is green.
-    [switch]$PerCaseGreen
+    [switch]$PerCaseGreen,
+    # Only run cases whose test name or file contains this text.
+    [string]$Filter = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -493,8 +495,150 @@ $cases = @(
         Replace = '40 + (hash % 74) as u8,'
         Test = 'tests::fallback_preview_colors_stay_warm'
         Why = 'fallback map art must follow the warm beige palette'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'Some(format!("container:{}", profile.container_name)),'
+        Replace = 'Some("bridge".to_string()),'
+        Test = 'playit::tests::agent_shares_the_server_network_and_keeps_the_key_out_of_args'
+        Why = 'the relay must share the server loopback so the default localhost origin works'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'pub const AGENT_IMAGE: &str = "ghcr.io/playit-cloud/playit-agent:2.1.0";'
+        Replace = 'pub const AGENT_IMAGE: &str = "ghcr.io/playit-cloud/playit-agent:latest";'
+        Test = 'playit::tests::agent_shares_the_server_network_and_keeps_the_key_out_of_args'
+        Why = 'a floating agent tag could change the tunnel protocol without an app update'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'matches!(tunnel.port_type.as_str(), "udp" | "both")'
+        Replace = 'matches!(tunnel.port_type.as_str(), "tcp")'
+        Test = 'playit::tests::reads_tunnel_addresses_and_prefers_udp'
+        Why = 'the copy address must be the UDP tunnel L4D2 can actually use'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = '&& secret.len().is_multiple_of(2)'
+        Replace = '&& true'
+        Test = 'playit::tests::agent_key_must_be_hex_not_a_password'
+        Why = 'an odd-length hex string is not a playit agent key'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'if code.len() != 10'
+        Replace = 'if false'
+        Test = 'playit::tests::claim_code_and_url_use_the_ten_hex_format'
+        Why = 'a short pasted value must never become a playit claim link'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'profile.playit_enabled && secret_looks_valid(&profile.playit_secret)'
+        Replace = 'secret_looks_valid(&profile.playit_secret)'
+        Test = 'playit::tests::a_server_starts_the_tunnel_only_when_enabled_and_configured'
+        Why = 'a saved key alone must not publish the server without the user opt-in'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = '"InvalidAgentKey" | "MalformedSecret" | "InvalidSecret" =>'
+        Replace = '"NeverMatches" =>'
+        Test = 'playit::tests::playit_machine_errors_become_actionable_text'
+        Why = 'an invalid agent key must tell the user to reconnect, not print a raw API code'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = '&& port != expected_port'
+        Replace = '&& false'
+        Test = 'playit::tests::tunnel_origin_must_match_the_server_port_and_loopback'
+        Why = 'a tunnel pointing at 27015 must be reported instead of shown as working'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'if !matches!(ip, "127.0.0.1" | "localhost" | "::1" | "[::1]")'
+        Replace = 'if false'
+        Test = 'playit::tests::tunnel_origin_must_match_the_server_port_and_loopback'
+        Why = 'the relay shares loopback, so a non-loopback tunnel origin cannot work'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = '"local_port" => local_port = value.parse::<u16>().ok(),'
+        Replace = '"local_port" => local_port = None,'
+        Test = 'playit::tests::reads_tunnel_addresses_and_prefers_udp'
+        Why = 'the tunnel origin port must be read from the API to detect a mismatch'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'Some(format!("{ip}:{port}"))'
+        Replace = 'Some(format!("{ip}"))'
+        Test = 'playit::tests::public_address_prefers_the_ipv4_literal_and_keeps_the_port'
+        Why = 'the copied public address must keep the playit tunnel port'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '(id == profile_id).then_some(payload)'
+        Replace = 'Some(payload)'
+        Test = 'tests::claim_messages_are_bound_to_their_profile'
+        Why = 'a claim opened for one server must not save its key into another profile'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '        "Tunnel running"
+    } else {'
+        Replace = '        "Tunnel stopped"
+    } else {'
+        Test = 'tests::playit_card_explains_every_state'
+        Why = 'a running relay must be shown as running, not as stopped'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '&secret[..4]'
+        Replace = '&secret[..2]'
+        Test = 'tests::playit_secret_is_masked'
+        Why = 'the masked agent key must keep exactly the first and last four characters'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '"playit-start" =>'
+        Replace = '"playit-start-x" =>'
+        Test = 'tests::action_status_names_the_new_actions'
+        Why = 'the busy status must name the tunnel action, not the generic one'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'contents.maps.push(name);'
+        Replace = 'let _ = name;'
+        Test = 'catalog::tests::vpk_maps_after_the_first_share_the_group'
+        Why = 'every map in a shared VPK group must be offered, not only the first one'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'if find_subslice(&data, b"nut\0scripts").is_some() {'
+        Replace = 'if false {'
+        Test = 'catalog::tests::vpk_v2_scripts_are_detected'
+        Why = 'VScript addons must still be detected as server-compatible content'
+    },
+    @{
+        File = 'crates/serverbox-core/src/catalog.rs'
+        Find = 'digits.to_string()'
+        Replace = '"1".to_string()'
+        Test = 'catalog::tests::custom_campaign_chapters_keep_their_numbers'
+        Why = 'custom campaign chapters must show their real number, not 1 for every map'
     }
 )
+
+# Antivirus and the Rust toolchain can briefly hold a source file open on
+# Windows. Retry instead of aborting a whole red/green run with a locked file.
+function Write-AllTextWithRetry([string]$path, [string]$text) {
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        try {
+            [IO.File]::WriteAllText($path, $text)
+            return
+        } catch [System.IO.IOException] {
+            Start-Sleep -Milliseconds 250
+        }
+    }
+    [IO.File]::WriteAllText($path, $text)
+}
 
 function Invoke-CargoTest([string]$name, [string]$file) {
     # Mutating serverbox-core used to rebuild the GUI and CLI too, which made
@@ -561,6 +705,15 @@ if ($Changed) {
     }
 }
 
+if ($Filter) {
+    $casesToRun = @($casesToRun | Where-Object { $_.Test -like "*$Filter*" -or $_.File -like "*$Filter*" })
+    Write-Host "Filter '$Filter': $($casesToRun.Count) case(s)." -ForegroundColor Cyan
+    if ($casesToRun.Count -eq 0) {
+        Write-Host "No red/green cases match the filter." -ForegroundColor Yellow
+        exit 0
+    }
+}
+
 $failed = 0
 foreach ($case in $casesToRun) {
     $path = Join-Path $root $case.File
@@ -570,7 +723,7 @@ foreach ($case in $casesToRun) {
         if ($mutated -eq $original) {
             throw "mutation text not found in $($case.File): $($case.Find)"
         }
-        [IO.File]::WriteAllText($path, $mutated)
+        Write-AllTextWithRetry $path $mutated
         $red = Invoke-CargoTest $case.Test $case.File
         if ($red -eq 0) {
             Write-Host "FAIL red: $($case.Test) stayed green ($($case.Why))" -ForegroundColor Red
@@ -579,7 +732,7 @@ foreach ($case in $casesToRun) {
         }
         Write-Host "ok red:   $($case.Test) failed under mutation ($($case.Why))" -ForegroundColor Green
     } finally {
-        [IO.File]::WriteAllText($path, $original)
+        Write-AllTextWithRetry $path $original
     }
     if ($PerCaseGreen) {
         $green = Invoke-CargoTest $case.Test $case.File

@@ -119,6 +119,11 @@ pub struct ServerProfile {
     /// Optional Steam Game Server Login Token (`sv_setsteamaccount`).
     pub gslt: String,
     pub extra_args: String,
+    /// playit.gg agent key. Empty until the user connects this server to
+    /// playit.gg; only the key is stored, never an account password.
+    pub playit_secret: String,
+    /// Start the internet tunnel together with the server.
+    pub playit_enabled: bool,
 }
 
 impl Default for ServerProfile {
@@ -142,6 +147,8 @@ impl Default for ServerProfile {
             motd_enabled: true,
             gslt: String::new(),
             extra_args: String::new(),
+            playit_secret: String::new(),
+            playit_enabled: false,
         }
     }
 }

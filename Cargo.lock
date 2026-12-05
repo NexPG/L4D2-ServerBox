@@ -2858,6 +2858,7 @@ dependencies = [
  "bollard",
  "dirs",
  "futures-util",
+ "getrandom 0.4.3",
  "if-addrs",
  "num_cpus",
  "reqwest",

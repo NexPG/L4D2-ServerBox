@@ -117,9 +117,28 @@ hostname over RCON. Without an explicit map load L4D2 stays hibernating and A2S
 queries return no data. A2S is best-effort; an empty server may still show
 0 players.
 
-## Internet access
+## Internet access (playit.gg)
 
-For friends to join from outside your LAN:
+The optional relay lets friends join without a router port forward. The app
+never stores a playit password: the browser approval returns only an agent key.
+
+| Command | Description |
+| --- | --- |
+| `playit-connect` | Open the playit.gg approval page and save the returned agent key |
+| `playit-key --key <hex>` | Save an existing agent key and enable the tunnel |
+| `playit-status` | Relay state, tunnel name and public address |
+| `playit-start` / `playit-stop` | Start or stop the relay for a running server |
+| `playit-disconnect` | Forget the key and remove the relay container |
+
+`start`/`restart` bring the relay online automatically when the profile has
+`playit_enabled = true`; `stop`/`remove` take it down first. The relay runs as a
+Docker container in the game container's network namespace, so the tunnel's
+default local origin (`localhost:<port>`) resolves to the server without extra
+configuration. Only UDP gameplay is published; RCON and netcon stay local.
+
+## Manual port forwarding
+
+For friends to join from outside your LAN without the relay:
 
 1. Forward **UDP and TCP <port>** on your router to this PC, and allow it in
    Windows Firewall. The port is shown by `status`/the Server tab; new profiles

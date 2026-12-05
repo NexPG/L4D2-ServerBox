@@ -16,6 +16,7 @@ use serverbox_core::addons::{self, AddonEntry};
 use serverbox_core::catalog::{self, Campaign};
 use serverbox_core::config::{self, AppConfig, AppPaths, ServerProfile};
 use serverbox_core::docker::{self, DockerClient, ResourceStats};
+use serverbox_core::playit;
 use serverbox_core::status::{self, QueryStatus};
 use serverbox_core::{Error, Result, rcon, steam};
 
@@ -23,6 +24,7 @@ use serverbox_core::{Error, Result, rcon, steam};
 enum Tab {
     Dashboard,
     Containers,
+    Internet,
     Addons,
     Config,
     Motd,
@@ -49,6 +51,14 @@ struct ConsoleLine {
     text: String,
 }
 
+/// An in-progress playit.gg browser approval. The background task sends the
+/// URL once, then progress, and finally the agent key or an error.
+struct PlayitClaim {
+    url: String,
+    status: String,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Clone, Default)]
 struct Snapshot {
     state: String,
@@ -68,6 +78,8 @@ struct Snapshot {
     live_difficulty: Option<String>,
     /// The engine is stuck in Steam initialization before loading the map.
     steam_stall: bool,
+    /// State of the optional playit relay container.
+    playit_state: String,
     /// A Docker container scan actually completed (not a timeout fallback).
     scan_ok: bool,
 }
@@ -186,6 +198,14 @@ struct ServerBoxApp {
     /// restart prompt instead of recreating automatically.
     restart_required: bool,
     port_recreate_attempted: bool,
+
+    playit_key_edit: String,
+    playit_claim: Option<PlayitClaim>,
+    playit_address: Option<String>,
+    playit_tunnel_problem: Option<String>,
+    playit_fetch_in_flight: Arc<AtomicBool>,
+    last_playit_fetch: Instant,
+    playit_fetch_error: String,
 
     console_input: String,
     console_history: Vec<String>,
@@ -364,6 +384,13 @@ impl ServerBoxApp {
             pending_action: None,
             restart_required: false,
             port_recreate_attempted: false,
+            playit_key_edit: String::new(),
+            playit_claim: None,
+            playit_address: None,
+            playit_tunnel_problem: None,
+            playit_fetch_in_flight: Arc::new(AtomicBool::new(false)),
+            last_playit_fetch: Instant::now() - Duration::from_secs(30),
+            playit_fetch_error: String::new(),
             console_input: String::new(),
             console_history: Vec::new(),
             history_index: 0,
@@ -393,6 +420,7 @@ impl ServerBoxApp {
         if let Ok(tab) = std::env::var("SERVERBOX_TAB") {
             app.tab = match tab.as_str() {
                 "server" => Tab::Containers,
+                "internet" => Tab::Internet,
                 "addons" => Tab::Addons,
                 "config" => Tab::Config,
                 "motd" => Tab::Motd,
@@ -457,6 +485,7 @@ impl ServerBoxApp {
         let port = self.profile.port;
         let rcon_password = self.profile.rcon_password.clone();
         let allowed_threads = serverbox_core::cpu::allowed_threads_for(&self.profile);
+        let playit_profile = self.profile.clone();
         let in_flight = self.snapshot_in_flight.clone();
         self.runtime.spawn(async move {
             let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
@@ -553,6 +582,14 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
+                let playit_state = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    docker.playit_state(&playit_profile),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or_else(|| "unknown".to_string());
                 Snapshot {
                     state,
                     created,
@@ -566,6 +603,7 @@ impl ServerBoxApp {
                     live_mode,
                     live_difficulty,
                     steam_stall,
+                    playit_state,
                     scan_ok: true,
                 }
             })
@@ -629,6 +667,12 @@ impl ServerBoxApp {
         let full_addons = self.addons_restart_notice;
         let tx = self.tx.clone();
         self.dispatch(label, async move {
+            // The relay shares the game container's network namespace, so it
+            // must be removed before the game container is stopped, restarted,
+            // recreated or removed.
+            if matches!(action, "start" | "restart" | "stop" | "remove") {
+                let _ = docker.remove_playit(&profile).await;
+            }
             let mut recreated = false;
             if matches!(action, "start" | "restart")
                 && docker.exists(&name).await
@@ -679,6 +723,14 @@ impl ServerBoxApp {
                     {
                         note = format!(" ({report}, initialization failed: {error})");
                     }
+                    if report.online && playit::should_start(&profile) {
+                        match docker.ensure_playit(&profile).await {
+                            Ok(()) => note.push_str(", internet tunnel online"),
+                            Err(error) => {
+                                note.push_str(&format!(", internet tunnel failed: {error}"))
+                            }
+                        }
+                    }
                 }
                 "stop" => docker.stop(&name).await?,
                 "remove" => docker.remove(&name).await?,
@@ -708,6 +760,7 @@ impl ServerBoxApp {
         let tx = self.tx.clone();
         let image = self.image.clone();
         self.dispatch("create", async move {
+            let _ = docker.remove_playit(&profile).await;
             let mut create_result = docker.create_server(&profile, &paths).await;
             if let Err(ref e) = create_result {
                 let msg = e.to_string().to_lowercase();
@@ -729,6 +782,13 @@ impl ServerBoxApp {
                     let _ = ptx.send(format!("[create] {msg}"));
                 })
                 .await?;
+            let mut tunnel = String::new();
+            if report.online && playit::should_start(&profile) {
+                match docker.ensure_playit(&profile).await {
+                    Ok(()) => tunnel.push_str(", internet tunnel online"),
+                    Err(error) => tunnel.push_str(&format!(", internet tunnel failed: {error}")),
+                }
+            }
             if report.online
                 && let Err(error) = rcon::initialize_after_start(
                     "127.0.0.1",
@@ -744,10 +804,10 @@ impl ServerBoxApp {
                 .await
             {
                 return Ok(format!(
-                    "created container {id} ({report}, initialization failed: {error})"
+                    "created container {id} ({report}, initialization failed: {error}{tunnel})"
                 ));
             }
-            Ok(format!("created container {id} ({report})"))
+            Ok(format!("created container {id} ({report}{tunnel})"))
         });
     }
 
@@ -806,6 +866,229 @@ impl ServerBoxApp {
         });
     }
 
+    /// Persist only the playit fields: this must never recreate the container
+    /// or touch the game config.
+    fn save_playit_settings(&mut self) -> Result<()> {
+        self.paths.save_profile(&self.profile)?;
+        self.saved_profile.playit_secret = self.profile.playit_secret.clone();
+        self.saved_profile.playit_enabled = self.profile.playit_enabled;
+        Ok(())
+    }
+
+    fn playit_apply_key(&mut self, key: &str) {
+        let key = key.trim();
+        if !playit::secret_looks_valid(key) {
+            self.status =
+                "Error: that is not a playit agent key (the key is a long hex string)".to_string();
+            return;
+        }
+        self.profile.playit_secret = key.to_string();
+        self.profile.playit_enabled = true;
+        self.playit_key_edit.clear();
+        self.playit_tunnel_problem = None;
+        match self.save_playit_settings() {
+            Ok(()) => {
+                self.playit_fetch_error.clear();
+                self.status =
+                    "playit key saved. Create the Left 4 Dead 2 tunnel in playit.gg once, then start the server."
+                        .to_string();
+                if self.snapshot.state == "running" {
+                    self.playit_start();
+                } else {
+                    self.playit_refresh();
+                }
+            }
+            Err(error) => self.status = format!("Error: {error}"),
+        }
+    }
+
+    fn playit_connect(&mut self) {
+        if self.playit_claim.is_some() {
+            return;
+        }
+        let code = match playit::generate_claim_code() {
+            Ok(code) => code,
+            Err(error) => {
+                self.status = format!("Error: {error}");
+                return;
+            }
+        };
+        let url = match playit::claim_url(&code) {
+            Ok(url) => url,
+            Err(error) => {
+                self.status = format!("Error: {error}");
+                return;
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let profile_id = self.profile.id.clone();
+        self.playit_claim = Some(PlayitClaim {
+            url: url.clone(),
+            status: "Opening the playit page…".to_string(),
+            cancel: cancel.clone(),
+        });
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        self.runtime.spawn(async move {
+            let _ = tx.send(format!("[playit-url] {profile_id} {url}"));
+            let progress_tx = tx.clone();
+            let progress_id = profile_id.clone();
+            let progress_repaint = repaint.clone();
+            let result = playit::wait_for_claim(&code, &cancel, move |message| {
+                let _ = progress_tx.send(format!("[playit-progress] {progress_id} {message}"));
+                if let Some(ctx) = &progress_repaint {
+                    ctx.request_repaint();
+                }
+            })
+            .await;
+            let message = match result {
+                Ok(secret) => format!("[playit-secret] {profile_id} {secret}"),
+                Err(_) if cancel.load(Ordering::SeqCst) => {
+                    format!("[playit-cancelled] {profile_id}")
+                }
+                Err(error) => format!("[playit-error] {profile_id} {error}"),
+            };
+            let _ = tx.send(message);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn playit_cancel_claim(&mut self) {
+        if let Some(claim) = &self.playit_claim {
+            claim.cancel.store(true, Ordering::SeqCst);
+        }
+        self.playit_claim = None;
+        self.status = "playit setup cancelled".to_string();
+    }
+
+    fn playit_start(&mut self) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
+        if !playit::secret_looks_valid(&self.profile.playit_secret) {
+            self.status = "Connect playit.gg before starting the tunnel".to_string();
+            return;
+        }
+        if self.snapshot.state != "running" {
+            self.status = "Start the server before starting the tunnel".to_string();
+            return;
+        }
+        self.pending_action = Some("playit-start".to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+        let profile = self.profile.clone();
+        self.dispatch("playit-start", async move {
+            let docker = DockerClient::connect()?;
+            docker.ensure_playit(&profile).await?;
+            Ok("internet tunnel started".to_string())
+        });
+    }
+
+    fn playit_stop(&mut self) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
+        self.pending_action = Some("playit-stop".to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+        let profile = self.profile.clone();
+        self.dispatch("playit-stop", async move {
+            let docker = DockerClient::connect()?;
+            docker.remove_playit(&profile).await?;
+            Ok("internet tunnel stopped".to_string())
+        });
+    }
+
+    fn playit_disconnect(&mut self) {
+        if self.pending_action.is_some() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
+        self.profile.playit_secret.clear();
+        self.profile.playit_enabled = false;
+        self.playit_address = None;
+        self.playit_tunnel_problem = None;
+        self.playit_key_edit.clear();
+        if let Err(error) = self.save_playit_settings() {
+            self.status = format!("Error: {error}");
+        }
+        self.pending_action = Some("playit-disconnect".to_string());
+        let profile = self.profile.clone();
+        self.dispatch("playit-disconnect", async move {
+            let docker = DockerClient::connect()?;
+            docker.remove_playit(&profile).await?;
+            Ok("playit disconnected".to_string())
+        });
+    }
+
+    /// Ask playit which public address belongs to this agent. The address is
+    /// already fixed once the tunnel exists, so a slow or offline call only
+    /// leaves the previous value in place.
+    fn playit_refresh(&mut self) {
+        if !playit::secret_looks_valid(&self.profile.playit_secret) {
+            self.playit_address = None;
+            self.playit_tunnel_problem = None;
+            return;
+        }
+        if self.playit_fetch_in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.last_playit_fetch = Instant::now();
+        let secret = self.profile.playit_secret.clone();
+        let expected_port = self.profile.port;
+        let tx = self.tx.clone();
+        let repaint = self.repaint.clone();
+        let in_flight = self.playit_fetch_in_flight.clone();
+        self.runtime.spawn(async move {
+            let result =
+                tokio::time::timeout(Duration::from_secs(8), playit::fetch_tunnels(&secret)).await;
+            let message = match result {
+                Ok(Ok(tunnels)) => match playit::preferred_tunnel(&tunnels) {
+                    Some(tunnel) => {
+                        // playit also publishes an AAAA record; the L4D2
+                        // client may try IPv6 first and never fall back. Give
+                        // it the A record so Copy always produces a working
+                        // address. DNS can block, so keep it off the runtime.
+                        let host_address = tunnel.address.clone();
+                        let fallback = tunnel.address.clone();
+                        let public = tokio::task::spawn_blocking(move || {
+                            playit::ipv4_address(&host_address)
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(fallback);
+                        let address = format!("[playit-address] {public}");
+                        match playit::tunnel_target_problem(tunnel, expected_port) {
+                            Some(problem) => {
+                                let _ = tx.send(address);
+                                format!("[playit-tunnel-problem] {problem}")
+                            }
+                            None => {
+                                let _ = tx.send(address);
+                                "[playit-tunnel-ok]".to_string()
+                            }
+                        }
+                    }
+                    None => "[playit-no-tunnel]".to_string(),
+                },
+                Ok(Err(error)) => format!("[playit-fetch-error] {error}"),
+                Err(_) => "[playit-fetch-error] playit did not answer".to_string(),
+            };
+            let _ = tx.send(message);
+            in_flight.store(false, Ordering::SeqCst);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        });
+    }
+
     fn recreate_docker_container(&mut self) {
         if self.pending_action.is_some() {
             self.status = "Another action is already running".to_string();
@@ -827,6 +1110,7 @@ impl ServerBoxApp {
         let image = self.image.clone();
         self.status = "Applying profile: recreating container...".to_string();
         self.dispatch("recreate", async move {
+            let _ = docker.remove_playit(&profile).await;
             if docker.exists(&profile.container_name).await {
                 docker.remove(&profile.container_name).await?;
             }
@@ -846,6 +1130,13 @@ impl ServerBoxApp {
             }
             let id = create_result?;
             docker.start(&profile.container_name).await?;
+            let mut tunnel = String::new();
+            if playit::should_start(&profile) {
+                match docker.ensure_playit(&profile).await {
+                    Ok(()) => tunnel.push_str(", internet tunnel online"),
+                    Err(error) => tunnel.push_str(&format!(", internet tunnel failed: {error}")),
+                }
+            }
             let init = rcon::initialize_after_start(
                 "127.0.0.1",
                 profile.port,
@@ -859,9 +1150,9 @@ impl ServerBoxApp {
             )
             .await;
             match init {
-                Ok(()) => Ok(format!("recreated and started container {id}")),
+                Ok(()) => Ok(format!("recreated and started container {id}{tunnel}")),
                 Err(error) => Ok(format!(
-                    "recreated and started container {id} (initialization failed: {error})"
+                    "recreated and started container {id} (initialization failed: {error}{tunnel})"
                 )),
             }
         });
@@ -907,6 +1198,15 @@ impl ServerBoxApp {
     }
 
     fn switch_server(&mut self, id: &str) {
+        if let Some(claim) = &self.playit_claim {
+            claim.cancel.store(true, Ordering::SeqCst);
+        }
+        self.playit_claim = None;
+        self.playit_address = None;
+        self.playit_tunnel_problem = None;
+        self.playit_key_edit.clear();
+        self.playit_fetch_error.clear();
+        self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
         let mut profile = match self.paths.load_profile(id) {
             Ok(profile) => profile,
             Err(error) => {
@@ -1121,6 +1421,61 @@ impl ServerBoxApp {
     fn drain_messages(&mut self) {
         let mut refresh = false;
         while let Ok(message) = self.rx.try_recv() {
+            if let Some(url) = claim_payload(&message, "[playit-url] ", &self.profile.id) {
+                open_url(self, url);
+                continue;
+            }
+            if let Some(body) = claim_payload(&message, "[playit-progress] ", &self.profile.id) {
+                if let Some(claim) = &mut self.playit_claim {
+                    claim.status = body.to_string();
+                }
+                self.status = format!("playit: {body}");
+                continue;
+            }
+            if let Some(secret) = claim_payload(&message, "[playit-secret] ", &self.profile.id) {
+                self.playit_claim = None;
+                self.playit_apply_key(secret);
+                continue;
+            }
+            if claim_payload(&message, "[playit-cancelled] ", &self.profile.id).is_some() {
+                self.playit_claim = None;
+                self.status = "playit setup cancelled".to_string();
+                continue;
+            }
+            if let Some(error) = claim_payload(&message, "[playit-error] ", &self.profile.id) {
+                self.playit_claim = None;
+                self.status = format!("Error: playit setup failed: {error}");
+                continue;
+            }
+            if let Some(address) = message.strip_prefix("[playit-address] ") {
+                self.playit_address = Some(address.to_string());
+                self.playit_fetch_error.clear();
+                if let Some(ctx) = &self.repaint {
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+            if message.starts_with("[playit-no-tunnel]") {
+                self.playit_address = None;
+                self.playit_tunnel_problem = None;
+                self.playit_fetch_error.clear();
+                continue;
+            }
+            if message.starts_with("[playit-tunnel-ok]") {
+                self.playit_tunnel_problem = None;
+                continue;
+            }
+            if let Some(problem) = message.strip_prefix("[playit-tunnel-problem] ") {
+                self.playit_tunnel_problem = Some(problem.to_string());
+                if let Some(ctx) = &self.repaint {
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+            if let Some(error) = message.strip_prefix("[playit-fetch-error] ") {
+                self.playit_fetch_error = error.to_string();
+                continue;
+            }
             if let Some(body) = message.strip_prefix("[client-only-local] ") {
                 self.local_client_only = body
                     .lines()
@@ -1169,6 +1524,18 @@ impl ServerBoxApp {
                 }
                 if matches!(label, "start" | "restart") {
                     self.addons_restart_notice = false;
+                }
+                if !message.contains("Error:")
+                    && matches!(
+                        label,
+                        "start" | "restart" | "create" | "recreate" | "playit-start"
+                    )
+                {
+                    // The relay address is public information but playit only
+                    // returns it over the API; refresh right after the action
+                    // instead of waiting for the slow periodic poll.
+                    self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
+                    self.playit_refresh();
                 }
             }
             if let Some(body) = message.strip_prefix("[tickrate-progress] ") {
@@ -2369,6 +2736,14 @@ impl ServerBoxApp {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
         let busy_label = self.pending_action.as_deref().map(action_status);
+        let public_address = self.playit_address.clone().filter(|_| {
+            self.snapshot.playit_state == "running"
+                && self.snapshot.state == "running"
+                && self.playit_tunnel_problem.is_none()
+        });
+        let endpoint = public_address
+            .clone()
+            .unwrap_or_else(|| copy_endpoint(&self.ip, self.profile.port));
         let (title, subtitle, color) = if let Some(label) = busy_label {
             (
                 label.to_string(),
@@ -2434,17 +2809,19 @@ impl ServerBoxApp {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new(copy_endpoint(&self.ip, self.profile.port))
+                                egui::RichText::new(&endpoint)
                                     .monospace()
                                     .size(16.0)
                                     .strong(),
                             );
+                            if public_address.is_some() {
+                                badge(ui, "public via playit.gg", SUCCESS);
+                            }
                             if ui.button("Copy address").clicked() {
-                                let endpoint = copy_endpoint(&self.ip, self.profile.port);
                                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                                     let _ = clipboard.set_text(endpoint.clone());
                                 }
-                                ui.ctx().copy_text(endpoint);
+                                ui.ctx().copy_text(endpoint.clone());
                                 self.copy_toast = Some(Instant::now());
                             }
                             if self
@@ -2869,6 +3246,10 @@ impl ServerBoxApp {
                 });
             });
 
+            ui.add_space(12.0);
+            self.playit_summary_card(ui);
+            ui.add_space(12.0);
+
             card(ui, |ui| {
                 section_label(ui, "Container resources");
                 ui.add_space(8.0);
@@ -3023,13 +3404,16 @@ impl ServerBoxApp {
                     );
                 });
                 ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Friends connect to your public IP:{} . Forward UDP and TCP {} on your router and allow it in Windows Firewall.",
-                        self.profile.port, self.profile.port
-                    ))
-                    .size(11.5)
-                    .color(MUTED),
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Direct connection needs your public IP and a UDP/TCP {} forward on the router. Without a forward, open the Internet page — it publishes the server through playit.gg and shows the address friends type.",
+                            self.profile.port
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
                 );
                 ui.add_space(6.0);
                 ui.add(
@@ -3128,6 +3512,380 @@ impl ServerBoxApp {
                     });
                 }
             });
+        });
+    }
+
+    fn internet_tab(&mut self, ui: &mut egui::Ui) {
+        page_scope(ui, |ui| {
+            page_header(
+                ui,
+                "Internet access",
+                "Publish the server without router port forwarding.",
+            );
+            self.playit_setup_card(ui);
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                section_label(ui, "How it works");
+                ui.add_space(6.0);
+                ui.columns(3, |columns| {
+                    for (index, column) in columns.iter_mut().enumerate() {
+                        let (title, body) = match index {
+                            0 => (
+                                "1. Connect playit.gg",
+                                "Approve the agent in your browser. The app stores only the agent key, never your password.",
+                            ),
+                            1 => (
+                                "2. Create a tunnel",
+                                "On playit.gg: Left 4 Dead 2, UDP, local port 27016, local address localhost.",
+                            ),
+                            _ => (
+                                "3. Start the server",
+                                "The relay starts with it. Copy the public address and send it to friends.",
+                            ),
+                        };
+                        column.label(egui::RichText::new(title).strong().size(12.5));
+                        column.add(
+                            egui::Label::new(egui::RichText::new(body).size(11.0).color(MUTED))
+                                .wrap(),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "No port forwarding and no public IP needed. Works behind CGNAT and with a dynamic IP; the playit address does not change.",
+                    )
+                    .size(11.5)
+                    .color(SUCCESS),
+                );
+            });
+        });
+    }
+
+    /// Short Server-tab entry point. The full setup lives on the Internet page
+    /// so it fits on one screen instead of being the last card on a long page.
+    fn playit_summary_card(&mut self, ui: &mut egui::Ui) {
+        let connected = playit::secret_looks_valid(&self.profile.playit_secret);
+        let agent_running = self.snapshot.playit_state == "running";
+        let server_running = self.snapshot.state == "running";
+        let text = if self.playit_tunnel_problem.is_some() {
+            "Tunnel needs attention"
+        } else {
+            playit_status_text(
+                connected,
+                self.playit_claim.is_some(),
+                agent_running,
+                server_running,
+            )
+        };
+        let color = match text {
+            "Tunnel running" => SUCCESS,
+            "Tunnel stopped" | "Waiting for browser approval…" | "Tunnel needs attention" => {
+                WARNING
+            }
+            _ => MUTED,
+        };
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "Internet access");
+                ui.add_space(6.0);
+                badge(ui, "playit.gg", SCRIPT);
+                right_aligned(ui, |ui| {
+                    if ui
+                        .add_enabled(!self.busy(), egui::Button::new("Open Internet page"))
+                        .clicked()
+                    {
+                        self.tab = Tab::Internet;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                status_dot(ui, color, 9.0);
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(text).strong().color(color));
+                if connected {
+                    if let Some(address) = &self.playit_address {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(format!("connect {address}")).monospace());
+                    }
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "No router setup: friends join through a playit.gg address.",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                }
+            });
+            if let Some(problem) = &self.playit_tunnel_problem {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(problem).size(11.0).color(WARNING)).wrap(),
+                );
+            }
+            if !connected {
+                ui.add_space(8.0);
+                if ui.add(primary_button("Connect playit.gg")).clicked() {
+                    self.tab = Tab::Internet;
+                    self.playit_connect();
+                }
+            }
+        });
+    }
+
+    /// Full one-page playit.gg setup: key, status, address and tunnel actions.
+    fn playit_setup_card(&mut self, ui: &mut egui::Ui) {
+        let connected = playit::secret_looks_valid(&self.profile.playit_secret);
+        let agent_running = self.snapshot.playit_state == "running";
+        let server_running = self.snapshot.state == "running";
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                section_label(ui, "playit.gg");
+                ui.add_space(6.0);
+                badge(ui, "no port forwarding", SCRIPT);
+                right_aligned(ui, |ui| {
+                    external_link(self, ui, "Create a tunnel", playit::DASHBOARD_URL);
+                });
+            });
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Publish the server without router port forwarding. playit.gg relays the game through its own network, so friends only need the address below.",
+                    )
+                    .size(11.5)
+                    .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ui.horizontal(|ui| {
+                let text = if self.playit_tunnel_problem.is_some() {
+                    "Tunnel needs attention"
+                } else {
+                    playit_status_text(
+                        connected,
+                        self.playit_claim.is_some(),
+                        agent_running,
+                        server_running,
+                    )
+                };
+                let color = match text {
+                    "Tunnel running" => SUCCESS,
+                    "Tunnel stopped"
+                    | "Waiting for browser approval…"
+                    | "Tunnel needs attention" => WARNING,
+                    _ => MUTED,
+                };
+                status_dot(ui, color, 10.0);
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(text).strong().color(color));
+            });
+            if connected && !self.playit_fetch_error.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&self.playit_fetch_error)
+                            .size(11.0)
+                            .color(WARNING),
+                    )
+                    .wrap(),
+                );
+            }
+            if let Some(problem) = self.playit_tunnel_problem.clone() {
+                ui.add_space(6.0);
+                notice_card(ui, WARNING, "Tunnel points to the wrong place", &problem);
+            }
+            ui.add_space(8.0);
+
+            if !connected {
+                if let Some(claim) = self.playit_claim.as_ref() {
+                    let url = claim.url.clone();
+                    let status = claim.status.clone();
+                    ui.label(egui::RichText::new(&url).monospace().size(12.5));
+                    ui.label(egui::RichText::new(status).size(11.5).color(WARNING));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open the page again").clicked() {
+                            open_url(self, &url);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.playit_cancel_claim();
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.busy(), primary_button("Connect playit.gg"))
+                            .clicked()
+                        {
+                            self.playit_connect();
+                        }
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "A browser page opens. Sign in there; this app only keeps the agent key, never your password.",
+                                )
+                                .size(11.0)
+                                .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "After approval, create a Left 4 Dead 2 tunnel once in playit.gg: local port {}, local address localhost.",
+                                self.profile.port
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    ui.collapsing("I already have an agent key", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.playit_key_edit)
+                                    .password(true)
+                                    .desired_width(300.0)
+                                    .hint_text("paste the hex key from playit.gg"),
+                            );
+                            let save = ui.add_enabled(
+                                !self.busy() && !self.playit_key_edit.trim().is_empty(),
+                                egui::Button::new("Save key"),
+                            );
+                            if save.clicked() {
+                                let key = self.playit_key_edit.clone();
+                                self.playit_apply_key(&key);
+                            }
+                        });
+                        help(
+                            ui,
+                            "playit.gg → Account → Agents → Docker creates a key. The key is stored in this profile on your PC.",
+                        );
+                    });
+                }
+            } else {
+                if let Some(address) = self.playit_address.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("connect {address}"))
+                                .monospace()
+                                .size(15.0)
+                                .strong(),
+                        );
+                        if ui.button("Copy address").clicked() {
+                            let endpoint = format!("connect {address}");
+                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                                let _ = clipboard.set_text(endpoint.clone());
+                            }
+                            ui.ctx().copy_text(endpoint);
+                            self.copy_toast = Some(Instant::now());
+                        }
+                        if self
+                            .copy_toast
+                            .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                        {
+                            ui.colored_label(SUCCESS, "Copied");
+                        }
+                    });
+                } else if agent_running {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {}, local address localhost. The public address will appear here automatically.",
+                                self.profile.port
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, local address localhost), then start the server. The public address appears here automatically.",
+                                self.profile.port
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let mut auto = self.profile.playit_enabled;
+                    if ui
+                        .add_enabled(
+                            !self.busy(),
+                            egui::Checkbox::new(&mut auto, "Start with the server"),
+                        )
+                        .changed()
+                    {
+                        self.profile.playit_enabled = auto;
+                        if let Err(error) = self.save_playit_settings() {
+                            self.status = format!("Error: {error}");
+                        }
+                    }
+                    help(
+                        ui,
+                        "When on, starting the server also brings the tunnel online. Stopping the server stops the tunnel.",
+                    );
+                    ui.add_space(12.0);
+                    if agent_running {
+                        if ui
+                            .add_enabled(!self.busy(), egui::Button::new("Stop tunnel"))
+                            .clicked()
+                        {
+                            self.playit_stop();
+                        }
+                    } else if server_running
+                        && ui
+                            .add_enabled(!self.busy(), primary_button("Start tunnel"))
+                            .clicked()
+                    {
+                        self.playit_start();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.collapsing("Advanced", |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.busy(), egui::Button::new("Open playit dashboard"))
+                            .clicked()
+                        {
+                            open_url(self, playit::DASHBOARD_URL);
+                        }
+                        if ui
+                            .add_enabled(!self.busy(), egui::Button::new("Disconnect"))
+                            .on_hover_text(
+                                "Forgets the agent key in this profile and removes the relay container.",
+                            )
+                            .clicked()
+                        {
+                            self.playit_disconnect();
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Agent key: {}",
+                            mask_secret(&self.profile.playit_secret)
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+            }
         });
     }
 
@@ -4646,6 +5404,47 @@ fn copy_endpoint(ip: &str, port: u16) -> String {
     format!("{ip}:{port}")
 }
 
+/// Show that a key exists without copying the whole secret into a screenshot.
+fn mask_secret(secret: &str) -> String {
+    let secret = secret.trim();
+    if secret.len() <= 8 {
+        "••••".to_string()
+    } else {
+        format!("{}…{}", &secret[..4], &secret[secret.len() - 4..])
+    }
+}
+
+/// A background playit task tags its message with the profile it belongs to.
+/// Switching servers while the browser page is open must never save the key to
+/// the newly selected server.
+fn claim_payload<'a>(message: &'a str, prefix: &str, profile_id: &str) -> Option<&'a str> {
+    let rest = message.strip_prefix(prefix)?;
+    let (id, payload) = rest.split_once(' ').unwrap_or((rest, ""));
+    (id == profile_id).then_some(payload)
+}
+
+/// One-line state for the Internet access card.
+fn playit_status_text(
+    connected: bool,
+    claiming: bool,
+    agent_running: bool,
+    server_running: bool,
+) -> &'static str {
+    if claiming {
+        "Waiting for browser approval…"
+    } else if !connected {
+        "Not connected"
+    } else if !server_running {
+        // The relay shares the game container's network namespace, so a
+        // stopped server means there is nothing to publish.
+        "Tunnel starts with the server"
+    } else if agent_running {
+        "Tunnel running"
+    } else {
+        "Tunnel stopped"
+    }
+}
+
 fn motd_attr(tag: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=");
     let start = tag.to_ascii_lowercase().find(&needle)? + needle.len();
@@ -4864,6 +5663,9 @@ fn action_status(action: &str) -> &'static str {
         "remove" => "Removing…",
         "sync-ems" => "Syncing EMS…",
         "image-update" => "Checking image updates…",
+        "playit-start" => "Starting the internet tunnel…",
+        "playit-stop" => "Stopping the internet tunnel…",
+        "playit-disconnect" => "Disconnecting playit.gg…",
         _ => "Working…",
     }
 }
@@ -5096,6 +5898,15 @@ impl eframe::App for ServerBoxApp {
         if self.last_snapshot.elapsed() > Duration::from_secs(2) {
             self.refresh_snapshot();
         }
+        // The public tunnel address changes only when the user edits the
+        // tunnel, so a slow refresh is enough. Do not poll while no key exists.
+        if self.last_playit_fetch.elapsed() > Duration::from_secs(20)
+            && playit::secret_looks_valid(&self.profile.playit_secret)
+            && (self.snapshot.state == "running"
+                || matches!(self.tab, Tab::Containers | Tab::Internet))
+        {
+            self.playit_refresh();
+        }
 
         let previous_tab = self.tab;
         let close_requested = ui.input(|input| input.raw.viewport().close_requested());
@@ -5190,6 +6001,7 @@ impl eframe::App for ServerBoxApp {
             for (tab, label) in [
                 (Tab::Dashboard, "Overview"),
                 (Tab::Containers, "Server"),
+                (Tab::Internet, "Internet"),
                 (Tab::Addons, "Addons"),
                 (Tab::Config, "Config"),
                 (Tab::Motd, "MOTD"),
@@ -5265,7 +6077,20 @@ impl eframe::App for ServerBoxApp {
                 Tab::Console => self.console_tab(&mut content),
                 Tab::Info => self.info_tab(&mut content),
                 Tab::Dashboard => self.dashboard(&mut content),
-                Tab::Containers => self.containers_tab(&mut content),
+                Tab::Internet => self.internet_tab(&mut content),
+                Tab::Containers => {
+                    // `SERVERBOX_SCROLL` is a screenshot/debug hook, like
+                    // `SERVERBOX_TAB`; normal runs start at the top.
+                    let offset = std::env::var("SERVERBOX_SCROLL")
+                        .ok()
+                        .and_then(|value| value.parse::<f32>().ok())
+                        .unwrap_or(0.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("server_page_scroll")
+                        .auto_shrink([false, false])
+                        .vertical_scroll_offset(offset)
+                        .show(&mut content, |ui| self.containers_tab(ui));
+                }
                 Tab::Config => self.config_tab(&mut content),
                 Tab::Motd => self.motd_tab(&mut content),
             }
@@ -5802,7 +6627,93 @@ mod tests {
         assert_eq!(action_status("sync-ems"), "Syncing EMS…");
         assert_eq!(action_status("image-update"), "Checking image updates…");
         assert_eq!(action_status("stop"), "Stopping…");
+        assert_eq!(
+            action_status("playit-start"),
+            "Starting the internet tunnel…"
+        );
+        assert_eq!(
+            action_status("playit-stop"),
+            "Stopping the internet tunnel…"
+        );
         assert_eq!(action_status("whatever"), "Working…");
+    }
+
+    #[test]
+    fn playit_secret_is_masked() {
+        assert_eq!(
+            mask_secret("0123456789abcdef"),
+            "0123…cdef",
+            "the card must not print the whole agent key"
+        );
+        assert_eq!(mask_secret("short"), "••••");
+        assert_eq!(mask_secret(""), "••••");
+    }
+
+    #[test]
+    fn claim_messages_are_bound_to_their_profile() {
+        assert_eq!(
+            claim_payload(
+                "[playit-secret] default 0123",
+                "[playit-secret] ",
+                "default"
+            ),
+            Some("0123")
+        );
+        assert_eq!(
+            claim_payload(
+                "[playit-secret] server2 0123",
+                "[playit-secret] ",
+                "default"
+            ),
+            None,
+            "a key claimed for another server must not be saved here"
+        );
+        assert_eq!(
+            claim_payload(
+                "[playit-cancelled] default",
+                "[playit-cancelled] ",
+                "default"
+            ),
+            Some("")
+        );
+        assert_eq!(
+            claim_payload("[playit-error] default boom", "[playit-error] ", "default"),
+            Some("boom")
+        );
+        assert_eq!(
+            claim_payload("[other] default x", "[playit-secret] ", "default"),
+            None
+        );
+    }
+
+    #[test]
+    fn playit_card_explains_every_state() {
+        assert_eq!(
+            playit_status_text(false, false, false, false),
+            "Not connected"
+        );
+        assert_eq!(
+            playit_status_text(true, false, false, false),
+            "Tunnel starts with the server"
+        );
+        assert_eq!(
+            playit_status_text(true, false, false, true),
+            "Tunnel stopped"
+        );
+        assert_eq!(
+            playit_status_text(true, false, true, true),
+            "Tunnel running"
+        );
+        assert_eq!(
+            playit_status_text(true, false, true, false),
+            "Tunnel starts with the server",
+            "a stopped server has no loopback to publish, even if the relay is still up"
+        );
+        assert_eq!(
+            playit_status_text(false, true, false, false),
+            "Waiting for browser approval…",
+            "an active browser approval wins over the missing key"
+        );
     }
 
     #[test]

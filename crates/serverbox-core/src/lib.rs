@@ -12,6 +12,7 @@ pub mod docker;
 pub mod error;
 pub mod jobs;
 pub mod net;
+pub mod playit;
 pub mod rcon;
 pub mod status;
 pub mod steam;
@@ -36,6 +37,12 @@ pub const DOWNLOAD_SOURCES: &[DownloadSource] = &[
         name: "Dedicated server image",
         url: "https://hub.docker.com/r/left4devops/l4d2",
         note: "Left 4 Dead 2 dedicated server files (app 222860); pulled by Docker. The image name is configurable in app.toml.",
+        license: "",
+    },
+    DownloadSource {
+        name: "playit.gg agent",
+        url: "https://playit.gg/",
+        note: "Optional internet tunnel; Docker pulls the official agent image. No router port forwarding, no password stored in the app.",
         license: "",
     },
     DownloadSource {

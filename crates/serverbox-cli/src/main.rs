@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use clap::{Parser, Subcommand};
-use serverbox_core::config::{self, AppPaths};
+use serverbox_core::config::{self, AppPaths, ServerProfile};
 use serverbox_core::docker::{DockerClient, ONLINE_TIMEOUT};
-use serverbox_core::{Error, Result, addons, catalog, rcon, status, steam, tickrate};
+use serverbox_core::{Error, Result, addons, catalog, playit, rcon, status, steam, tickrate};
 
 #[derive(Parser)]
 #[command(name = "serverbox-cli", about = "L4D2 ServerBox core utility")]
@@ -178,6 +179,21 @@ enum Commands {
         #[arg(long)]
         command: String,
     },
+    /// Connect this server to playit.gg (opens the browser, saves the agent key).
+    PlayitConnect,
+    /// Save an existing playit.gg agent key and enable the tunnel.
+    PlayitKey {
+        #[arg(long)]
+        key: String,
+    },
+    /// Show the playit tunnel state and public address.
+    PlayitStatus,
+    /// Start the playit tunnel for a running server.
+    PlayitStart,
+    /// Stop the playit tunnel.
+    PlayitStop,
+    /// Stop publishing the server and forget the playit agent key.
+    PlayitDisconnect,
 }
 
 fn docker_client() -> Result<DockerClient> {
@@ -186,6 +202,50 @@ fn docker_client() -> Result<DockerClient> {
             "{error}. Start Docker Desktop, use Linux containers mode, and retry."
         ))
     })
+}
+
+fn open_browser(url: &str) {
+    #[cfg(windows)]
+    let opened = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(not(windows))]
+    let opened = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(error) = opened {
+        eprintln!("Open this link manually: {url} ({error})");
+    }
+}
+
+/// Bring the optional internet tunnel online after a successful server start.
+/// A tunnel failure must never fail the server start: the game itself is ready.
+async fn start_playit_if_enabled(docker: &DockerClient, profile: &ServerProfile) {
+    if !playit::should_start(profile) {
+        return;
+    }
+    if let Err(error) = docker.ensure_playit(profile).await {
+        eprintln!("Warning: the playit tunnel did not start: {error}");
+        return;
+    }
+    println!("internet relay started");
+    match playit::fetch_tunnels(&profile.playit_secret).await {
+        Ok(tunnels) => match playit::preferred_tunnel(&tunnels) {
+            Some(tunnel) => {
+                let public =
+                    playit::ipv4_address(&tunnel.address).unwrap_or_else(|| tunnel.address.clone());
+                println!("tunnel online: connect {public}");
+                if let Some(problem) = playit::tunnel_target_problem(tunnel, profile.port) {
+                    eprintln!("Warning: {problem}");
+                }
+            }
+            None => println!(
+                "no UDP tunnel yet; create one for this server at {}",
+                playit::DASHBOARD_URL
+            ),
+        },
+        Err(error) => eprintln!(
+            "Warning: the relay is running but playit did not accept the key yet: {error}"
+        ),
+    }
 }
 
 #[tokio::main]
@@ -267,6 +327,7 @@ async fn main() -> Result<()> {
             }
             if report.online {
                 println!("server ready");
+                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -299,6 +360,7 @@ async fn main() -> Result<()> {
             }
             if report.online {
                 println!("started {}", profile.container_name);
+                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -307,11 +369,14 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Stop => {
-            docker_client()?.stop(&profile.container_name).await?;
+            let docker = docker_client()?;
+            docker.remove_playit(&profile).await?;
+            docker.stop(&profile.container_name).await?;
             println!("stopped {}", profile.container_name);
         }
         Commands::Restart => {
             let docker = docker_client()?;
+            docker.remove_playit(&profile).await?;
             docker.sync_addons_for_profile(&profile, &paths).await?;
             docker.restart(&profile.container_name).await?;
             let report = docker
@@ -336,6 +401,7 @@ async fn main() -> Result<()> {
             }
             if report.online {
                 println!("restarted {}", profile.container_name);
+                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -344,7 +410,9 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Remove => {
-            docker_client()?.remove(&profile.container_name).await?;
+            let docker = docker_client()?;
+            docker.remove_playit(&profile).await?;
+            docker.remove(&profile.container_name).await?;
             println!("removed {}", profile.container_name);
         }
         Commands::Status => {
@@ -694,6 +762,119 @@ async fn main() -> Result<()> {
                 rcon::command("127.0.0.1", profile.port, &profile.rcon_password, &command).await?;
             println!("{response}");
         }
+        Commands::PlayitConnect => {
+            let code = playit::generate_claim_code()?;
+            let url = playit::claim_url(&code)?;
+            println!("Approve this agent in your browser:\n{url}");
+            open_browser(&url);
+            let cancel = AtomicBool::new(false);
+            let secret =
+                playit::wait_for_claim(&code, &cancel, |message| println!("{message}")).await?;
+            profile.playit_secret = secret;
+            profile.playit_enabled = true;
+            paths.save_profile(&profile)?;
+            println!("playit connected; the tunnel starts with the server");
+            match docker_client() {
+                Ok(docker) => start_playit_if_enabled(&docker, &profile).await,
+                Err(error) => eprintln!("Warning: {error}"),
+            }
+        }
+        Commands::PlayitKey { key } => {
+            if !playit::secret_looks_valid(&key) {
+                return Err(Error::InvalidInput(
+                    "the playit agent key must be the hex key generated on playit.gg".into(),
+                ));
+            }
+            profile.playit_secret = key.trim().to_string();
+            profile.playit_enabled = true;
+            paths.save_profile(&profile)?;
+            println!(
+                "playit key saved for {}; the tunnel starts with the server",
+                profile.id
+            );
+            match docker_client() {
+                Ok(docker) => start_playit_if_enabled(&docker, &profile).await,
+                Err(error) => eprintln!("Warning: {error}"),
+            }
+        }
+        Commands::PlayitStatus => {
+            let docker = docker_client()?;
+            let state = docker.playit_state(&profile).await?;
+            println!(
+                "playit: {}, key: {}, relay: {state}",
+                if profile.playit_enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                if playit::secret_looks_valid(&profile.playit_secret) {
+                    "saved"
+                } else {
+                    "missing"
+                }
+            );
+            if playit::secret_looks_valid(&profile.playit_secret) {
+                match playit::fetch_tunnels(&profile.playit_secret).await {
+                    Ok(tunnels) => match playit::preferred_tunnel(&tunnels) {
+                        Some(tunnel) => {
+                            let public = playit::ipv4_address(&tunnel.address)
+                                .unwrap_or_else(|| tunnel.address.clone());
+                            println!("tunnel: {} — connect {}", tunnel.name, public);
+                            if let (Some(ip), Some(port)) = (&tunnel.local_ip, tunnel.local_port) {
+                                println!("tunnel local target: {ip}:{port}");
+                            }
+                            if let Some(problem) =
+                                playit::tunnel_target_problem(tunnel, profile.port)
+                            {
+                                eprintln!("Warning: {problem}");
+                            }
+                        }
+                        None => println!(
+                            "no enabled UDP tunnel; create one at {}",
+                            playit::DASHBOARD_URL
+                        ),
+                    },
+                    Err(error) => println!("cannot read tunnels: {error}"),
+                }
+            }
+        }
+        Commands::PlayitStart => {
+            let docker = docker_client()?;
+            docker.ensure_playit(&profile).await?;
+            println!("internet relay started");
+            match playit::fetch_tunnels(&profile.playit_secret).await {
+                Ok(tunnels) => match playit::preferred_tunnel(&tunnels) {
+                    Some(tunnel) => {
+                        let public = playit::ipv4_address(&tunnel.address)
+                            .unwrap_or_else(|| tunnel.address.clone());
+                        println!("tunnel online: connect {public}");
+                        if let Some(problem) = playit::tunnel_target_problem(tunnel, profile.port) {
+                            eprintln!("Warning: {problem}");
+                        }
+                    }
+                    None => println!(
+                        "no UDP tunnel yet; create one for this server at {}",
+                        playit::DASHBOARD_URL
+                    ),
+                },
+                Err(error) => {
+                    eprintln!("Warning: playit did not accept the key yet: {error}");
+                }
+            }
+        }
+        Commands::PlayitStop => {
+            let docker = docker_client()?;
+            docker.remove_playit(&profile).await?;
+            println!("internet tunnel stopped");
+        }
+        Commands::PlayitDisconnect => {
+            let docker = docker_client()?;
+            docker.remove_playit(&profile).await?;
+            profile.playit_secret.clear();
+            profile.playit_enabled = false;
+            paths.save_profile(&profile)?;
+            println!("playit disconnected for {}", profile.id);
+        }
     }
     Ok(())
 }
@@ -718,5 +899,27 @@ mod tests {
             Commands::ServerSetPort { port } => assert_eq!(port, 27016),
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn parses_playit_commands() {
+        let cli = Cli::try_parse_from(["serverbox-cli", "playit-key", "--key", "0123456789abcdef"])
+            .unwrap();
+        match cli.command {
+            Commands::PlayitKey { key } => assert_eq!(key, "0123456789abcdef"),
+            _ => panic!("wrong command"),
+        }
+        assert!(matches!(
+            Cli::try_parse_from(["serverbox-cli", "playit-connect"])
+                .unwrap()
+                .command,
+            Commands::PlayitConnect
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["serverbox-cli", "playit-status"])
+                .unwrap()
+                .command,
+            Commands::PlayitStatus
+        ));
     }
 }
