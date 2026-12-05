@@ -346,8 +346,8 @@ pub fn is_100tick_installed(paths: &AppPaths, profile_id: &str) -> bool {
 }
 
 /// Write the NPC manager's own config. `AutoExecConfig` executes this after
-/// server.cfg and would otherwise overwrite the per-class values with its
-/// defaults (0.024).
+/// server.cfg, so only the fixes live here; the update frequency stays in
+/// server.cfg and the per-class overrides are intentionally not set.
 pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<()> {
     let path = paths
         .cfg_dir(profile_id)
@@ -355,19 +355,14 @@ pub fn ensure_npc_manager_config(paths: &AppPaths, profile_id: &str) -> Result<(
         .join("l4d2_npc_manager.cfg");
     if let Ok(text) = std::fs::read_to_string(&path) {
         let disabled = text.to_ascii_lowercase().contains("nb_uf_onoff \"0\"");
-        // 0.1 and 0.01 are previous ServerBox defaults; rewrite them to the
-        // current QoL-recommended value instead of keeping a heavier preset.
-        let legacy = [
-            "nb_uf_sb \"0.1\"",
-            "nb_update_frequency \"0.1\"",
-            "nb_uf_sb \"0.01\"",
-            "nb_update_frequency \"0.01\"",
-        ]
-        .iter()
-        .any(|marker| text.contains(marker));
+        // Older ServerBox files set a global frequency and per-class overrides.
+        // Those values now belong to server.cfg (or the plugin defaults), so a
+        // generated file that still has them is rewritten to fixes only.
+        let legacy = text.contains("nb_uf_Common")
+            || text.contains("nb_uf_sb")
+            || text.contains("nb_update_frequency");
         if !disabled && !legacy {
-            // Preserve user edits; only replace a missing, disabled or legacy
-            // ServerBox-generated file.
+            // Preserve hand-written fixes-only files.
             return Ok(());
         }
     }
@@ -383,20 +378,9 @@ fn write_npc_manager_config(paths: &AppPaths, profile_id: &str, enabled: bool) -
     let dir = paths.cfg_dir(profile_id).join("sourcemod");
     std::fs::create_dir_all(&dir)?;
     let text = if enabled {
-        "// L4D2 ServerBox: per-class NextBot smoothing\n\
-         nb_update_frequency \"0.014\"\n\
+        "// L4D2 ServerBox: NextBot fixes; the update frequency is in server.cfg\n\
          nb_uf_onoff \"1\"\n\
-         nb_climb_fix \"1\"\n\
-         nb_uf_Common \"0.014\"\n\
-         nb_uf_Witch \"0.014\"\n\
-         nb_uf_Smoker \"0.014\"\n\
-         nb_uf_Boomer \"0.014\"\n\
-         nb_uf_Hunter \"0.014\"\n\
-         nb_uf_Spitter \"0.014\"\n\
-         nb_uf_Jockey \"0.014\"\n\
-         nb_uf_Charger \"0.014\"\n\
-         nb_uf_Tank \"0.014\"\n\
-         nb_uf_sb \"0.014\"\n"
+         nb_climb_fix \"1\"\n"
             .to_string()
     } else {
         "// L4D2 ServerBox: the 100 tick preset is not active\nnb_uf_onoff \"0\"\n".to_string()
@@ -457,16 +441,26 @@ mod tests {
         )
         .unwrap();
 
-        // The old 100 Hz preset is heavier than the QoL recommendation.
+        // Old files carried a global frequency and per-class overrides.
         ensure_npc_manager_config(&paths, id).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("nb_update_frequency \"0.014\""));
-        assert!(text.contains("nb_uf_Common \"0.014\""));
+        let expect = |key: &str, value: &str| format!("{key} \"{value}\"");
+        assert!(text.contains(&expect("nb_uf_onoff", "1")));
+        assert!(text.contains(&expect("nb_climb_fix", "1")));
+        assert!(!text.contains("nb_update_frequency"));
+        assert!(
+            !text.contains("nb_uf_Common"),
+            "per-class overrides must be removed"
+        );
 
-        // A hand-written value is left alone.
-        fs::write(&path, "nb_update_frequency \"0.05\"\n").unwrap();
+        // A hand-written fixes-only file is left alone.
+        fs::write(&path, "nb_uf_onoff \"1\"\nnb_climb_fix \"0\"\n").unwrap();
         ensure_npc_manager_config(&paths, id).unwrap();
-        assert!(fs::read_to_string(&path).unwrap().contains("0.05"));
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("nb_climb_fix \"0\"")
+        );
 
         fs::remove_dir_all(paths.root).unwrap();
     }

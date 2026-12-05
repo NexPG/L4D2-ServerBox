@@ -753,6 +753,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
             ("fps_max", "999"),
+            ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "5"),
             ("sv_client_min_interp_ratio", "-1"),
@@ -1295,11 +1296,11 @@ mod tests {
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(
             !text.contains("nb_uf_Common"),
-            "NPC manager cvars must live in cfg/sourcemod/l4d2_npc_manager.cfg"
+            "per-class rates must not be written to server.cfg"
         );
         assert!(
-            !text.contains("nb_update_frequency"),
-            "nb_update_frequency is managed by the NPC manager config"
+            text.contains("sm_cvar nb_update_frequency 0.01"),
+            "the global NextBot frequency lives in server.cfg"
         );
         assert!(text.contains("sm_cvar z_resolve_collision 1"));
         assert!(text.contains("exec generalfixes.cfg"));
@@ -1310,14 +1311,25 @@ mod tests {
                 .join("l4d2_npc_manager.cfg"),
         )
         .unwrap();
-        assert!(npc_cfg.contains("nb_uf_Common \"0.014\""));
-        assert!(npc_cfg.contains("nb_uf_sb \"0.014\""));
-        assert!(npc_cfg.contains("nb_update_frequency \"0.014\""));
+        assert!(npc_cfg.contains("nb_uf_onoff \"1\""));
+        assert!(npc_cfg.contains("nb_climb_fix \"1\""));
+        assert!(
+            !npc_cfg.contains("nb_uf_Common"),
+            "per-class rates are intentionally not set"
+        );
+        assert!(
+            !npc_cfg.contains("nb_update_frequency"),
+            "the frequency belongs to server.cfg"
+        );
         assert!(
             !npc_cfg.contains("nb_update_framelimit"),
             "framelimit belongs to server.cfg, not the NPC config"
         );
         let server_cfg = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
+        assert!(
+            server_cfg.contains("sm_cvar nb_update_frequency 0.01"),
+            "the global NextBot frequency lives in server.cfg"
+        );
         assert!(
             server_cfg.contains("sm_cvar nb_update_framelimit 5"),
             "the QoL per-frame budget is 5, not the stock 15"

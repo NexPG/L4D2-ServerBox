@@ -47,17 +47,17 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
-        Find = '"nb_update_frequency \"0.01\"",'
-        Replace = '"nb_update_frequency \"0.0\"",'
+        Find = 'nb_uf_onoff \"1\"'
+        Replace = 'nb_uf_onoff \"0\"'
         Test = 'tickrate::tests::migrates_old_npc_defaults_and_keeps_user_edits'
-        Why = 'old 100 Hz NPC configs must migrate to the lighter QoL default'
+        Why = 'the generated NPC config must keep the plugin enabled'
     },
     @{
-        File = 'crates/serverbox-core/src/tickrate.rs'
-        Find = 'nb_uf_Common \"0.014\"'
-        Replace = 'nb_uf_Common \"0.1\"'
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = '("nb_update_frequency", "0.01")'
+        Replace = '("nb_update_frequency", "0.04")'
         Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
-        Why = 'all infected are smoothed at 100 Hz in the NPC manager config'
+        Why = 'the global NextBot frequency must stay in server.cfg at 0.01'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
