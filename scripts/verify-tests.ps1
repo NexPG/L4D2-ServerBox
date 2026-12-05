@@ -54,10 +54,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
-        Find = 'nb_uf_Common \"0.033\"'
+        Find = 'nb_uf_Common \"0.01\"'
         Replace = 'nb_uf_Common \"0.024\"'
         Test = 'tickrate::tests::migrates_old_npc_defaults_and_keeps_user_edits'
-        Why = 'every infected class must be smoothed at 0.033'
+        Why = 'every infected class must be smoothed at 0.01'
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
@@ -68,10 +68,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = '("nb_update_frequency", "0.033")'
+        Find = '("nb_update_frequency", "0.01")'
         Replace = '("nb_update_frequency", "0.04")'
         Test = 'config::tests::tick_preset_writes_the_npc_block_only_when_components_are_installed'
-        Why = 'the global NextBot frequency must stay in server.cfg at 0.033'
+        Why = 'the global NextBot frequency must stay in server.cfg at 0.01'
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'

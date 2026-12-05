@@ -753,7 +753,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
             ("fps_max", "999"),
-            ("nb_update_frequency", "0.033"),
+            ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "5"),
             ("sv_client_min_interp_ratio", "-1"),
@@ -1298,7 +1298,7 @@ mod tests {
             "per-class rates must not be written to server.cfg"
         );
         assert!(
-            text.contains("sm_cvar nb_update_frequency 0.033"),
+            text.contains("sm_cvar nb_update_frequency 0.01"),
             "the global NextBot frequency lives in server.cfg"
         );
         assert!(text.contains("sm_cvar z_resolve_collision 1"));
@@ -1317,8 +1317,8 @@ mod tests {
             "Tank", "sb",
         ] {
             assert!(
-                npc_cfg.contains(&format!("nb_uf_{class} \"0.033\"")),
-                "{class} must be smoothed at 0.033"
+                npc_cfg.contains(&format!("nb_uf_{class} \"0.01\"")),
+                "{class} must be smoothed at 0.01"
             );
         }
         assert!(
@@ -1331,7 +1331,7 @@ mod tests {
         );
         let server_cfg = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(
-            server_cfg.contains("sm_cvar nb_update_frequency 0.033"),
+            server_cfg.contains("sm_cvar nb_update_frequency 0.01"),
             "the global NextBot frequency lives in server.cfg"
         );
         assert!(

@@ -380,19 +380,19 @@ fn write_npc_manager_config(paths: &AppPaths, profile_id: &str, enabled: bool) -
     let dir = paths.cfg_dir(profile_id).join("sourcemod");
     std::fs::create_dir_all(&dir)?;
     let text = if enabled {
-        "// L4D2 ServerBox: per-class NextBot smoothing (0.033 s = 3 ticks at 100 tick)\n\
+        "// L4D2 ServerBox: per-class NextBot smoothing (0.01 s = 1 tick at 100 tick)\n\
          nb_uf_onoff \"1\"\n\
          nb_climb_fix \"1\"\n\
-         nb_uf_Common \"0.033\"\n\
-         nb_uf_Witch \"0.033\"\n\
-         nb_uf_Smoker \"0.033\"\n\
-         nb_uf_Boomer \"0.033\"\n\
-         nb_uf_Hunter \"0.033\"\n\
-         nb_uf_Spitter \"0.033\"\n\
-         nb_uf_Jockey \"0.033\"\n\
-         nb_uf_Charger \"0.033\"\n\
-         nb_uf_Tank \"0.033\"\n\
-         nb_uf_sb \"0.033\"\n"
+         nb_uf_Common \"0.01\"\n\
+         nb_uf_Witch \"0.01\"\n\
+         nb_uf_Smoker \"0.01\"\n\
+         nb_uf_Boomer \"0.01\"\n\
+         nb_uf_Hunter \"0.01\"\n\
+         nb_uf_Spitter \"0.01\"\n\
+         nb_uf_Jockey \"0.01\"\n\
+         nb_uf_Charger \"0.01\"\n\
+         nb_uf_Tank \"0.01\"\n\
+         nb_uf_sb \"0.01\"\n"
             .to_string()
     } else {
         "// L4D2 ServerBox: the 100 tick preset is not active\nnb_uf_onoff \"0\"\n".to_string()
@@ -466,8 +466,8 @@ mod tests {
         assert!(!text.contains("nb_update_frequency"));
         for class in classes {
             assert!(
-                text.contains(&expect(&format!("nb_uf_{class}"), "0.033")),
-                "{class} must be smoothed at 0.033"
+                text.contains(&expect(&format!("nb_uf_{class}"), "0.01")),
+                "{class} must be smoothed at 0.01"
             );
         }
 
@@ -483,7 +483,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         for class in classes {
             assert!(
-                text.contains(&expect(&format!("nb_uf_{class}"), "0.033")),
+                text.contains(&expect(&format!("nb_uf_{class}"), "0.01")),
                 "a generated fixes-only file must be upgraded for {class}"
             );
         }
