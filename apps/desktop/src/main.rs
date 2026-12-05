@@ -3114,15 +3114,6 @@ impl ServerBoxApp {
                             }
                         });
                     });
-                    if let Some(action) = &self.pending_action {
-                        ui.add_space(6.0);
-                        let text = if action == "create" {
-                            "Creating container and installing the server…"
-                        } else {
-                            action_status(action)
-                        };
-                        ui.label(egui::RichText::new(text).color(WARNING));
-                    }
                 }
             });
         });
@@ -3903,8 +3894,8 @@ impl ServerBoxApp {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt("motd_editor")
-                    .max_height(420.0)
-                    .min_scrolled_height(420.0)
+                    .max_height(360.0)
+                    .min_scrolled_height(360.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if ui
@@ -3976,6 +3967,7 @@ impl ServerBoxApp {
                     );
                 });
             });
+            ui.add_space(24.0);
         });
 
         if self.motd_preview_open {
