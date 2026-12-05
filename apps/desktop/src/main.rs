@@ -2342,15 +2342,7 @@ impl ServerBoxApp {
     fn connection_card(&mut self, ui: &mut egui::Ui) {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
-        let busy_label = self.pending_action.as_deref().map(|action| match action {
-            "stop" => "Stopping…",
-            "start" => "Starting…",
-            "restart" => "Restarting…",
-            "create" => "Creating…",
-            "recreate" => "Recreating…",
-            "remove" => "Removing…",
-            _ => "Working…",
-        });
+        let busy_label = self.pending_action.as_deref().map(action_status);
         let (title, subtitle, color) = if let Some(label) = busy_label {
             (
                 label.to_string(),
@@ -3058,13 +3050,10 @@ impl ServerBoxApp {
                     ui.horizontal(|ui| {
                         let busy = self.busy();
                         let (label, color) = if let Some(action) = &self.pending_action {
-                            let text = match action.as_str() {
-                                "create" => "Creating container…",
-                                "remove" => "Removing container…",
-                                "start" => "Starting…",
-                                "stop" => "Stopping…",
-                                "restart" => "Restarting…",
-                                _ => "Working…",
+                            let text = if action == "create" {
+                                "Creating container…"
+                            } else {
+                                action_status(action)
                             };
                             (text, WARNING)
                         } else if !self.snapshot_ready || !self.snapshot.scan_ok {
@@ -3119,13 +3108,10 @@ impl ServerBoxApp {
                     });
                     if let Some(action) = &self.pending_action {
                         ui.add_space(6.0);
-                        let text = match action.as_str() {
-                            "create" => "Creating container and installing the server…",
-                            "remove" => "Removing container…",
-                            "start" => "Starting…",
-                            "stop" => "Stopping…",
-                            "restart" => "Restarting…",
-                            _ => "Working…",
+                        let text = if action == "create" {
+                            "Creating container and installing the server…"
+                        } else {
+                            action_status(action)
                         };
                         ui.label(egui::RichText::new(text).color(WARNING));
                     }
@@ -3274,6 +3260,14 @@ impl ServerBoxApp {
                     egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
                         format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
                     ),
+                );
+            }
+            if self.pending_action.as_deref() == Some("sync-ems") {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(1.0)
+                        .animate(true)
+                        .text("Syncing EMS from your game folder…"),
                 );
             }
             if self.art_total > 0 {
@@ -4077,21 +4071,11 @@ impl ServerBoxApp {
         }
     }
     fn info_tab(&mut self, ui: &mut egui::Ui) {
-        // The Info page is taller than the window on small screens.
-        egui::ScrollArea::vertical()
-            .id_salt("info_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                self.info_content(ui);
-            });
-    }
-
-    fn info_content(&mut self, ui: &mut egui::Ui) {
         page_scope(ui, |ui| {
             page_header(
                 ui,
                 "Info",
-                "About L4D2 ServerBox and how the dedicated server is installed.",
+                "About L4D2 ServerBox and where its components come from.",
             );
 
             card(ui, |ui| {
@@ -4115,20 +4099,6 @@ impl ServerBoxApp {
                 });
             });
 
-            let width = ((ui.available_width() - 16.0) / 3.0).floor();
-            ui.horizontal(|ui| {
-                stat_tile(ui, width, "Version", serverbox_core::VERSION, ACCENT);
-                stat_tile(
-                    ui,
-                    width,
-                    "Author",
-                    serverbox_core::AUTHOR,
-                    egui::Color32::WHITE,
-                );
-                stat_tile(ui, width, "License", "GPL-3.0-only", MUTED);
-            });
-            ui.add_space(10.0);
-
             card(ui, |ui| {
                 section_label(ui, "Project");
                 ui.add_space(6.0);
@@ -4147,39 +4117,11 @@ impl ServerBoxApp {
             });
 
             card(ui, |ui| {
-                section_label(ui, "How the server is installed");
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "On first start the Docker image provides the left4dead2 dedicated-server files (app 222860). SteamCMD keeps them updated with an anonymous login; no Steam account is required.",
-                    )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Game files live in the Docker image, so recreating the container reuses them. Your configs, profiles and addons stay on this PC.",
-                    )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Point the Addons tab at your installed Left 4 Dead 2 folder to copy addons. Steam and Docker paths are detected automatically; Docker Desktop must be running.",
-                    )
-                    .size(12.5)
-                    .color(MUTED),
-                );
-            });
-
-            card(ui, |ui| {
                 section_label(ui, "Downloads and sources");
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Everything the utility fetches from the internet. Addons and their previews are read from your local Steam Workshop cache and are not downloaded again.",
+                        "Components the utility downloads and installs. Addons and their previews come from your local Steam Workshop cache.",
                     )
                     .size(12.5)
                     .color(MUTED),
@@ -4883,6 +4825,21 @@ fn image_update_message(before: Option<&str>, after: Option<&str>) -> &'static s
         "Image is up to date"
     } else {
         "Image updated — recreate the container to use it"
+    }
+}
+
+/// Human status for the action currently running.
+fn action_status(action: &str) -> &'static str {
+    match action {
+        "stop" => "Stopping…",
+        "start" => "Starting…",
+        "restart" => "Restarting…",
+        "create" => "Creating…",
+        "recreate" => "Recreating…",
+        "remove" => "Removing…",
+        "sync-ems" => "Syncing EMS…",
+        "image-update" => "Checking image updates…",
+        _ => "Working…",
     }
 }
 
@@ -5766,6 +5723,14 @@ mod tests {
             path: path.to_string(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn action_status_names_the_new_actions() {
+        assert_eq!(action_status("sync-ems"), "Syncing EMS…");
+        assert_eq!(action_status("image-update"), "Checking image updates…");
+        assert_eq!(action_status("stop"), "Stopping…");
+        assert_eq!(action_status("whatever"), "Working…");
     }
 
     #[test]

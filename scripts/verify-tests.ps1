@@ -187,6 +187,13 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = '"sync-ems" =>'
+        Replace = '"sync-ems-disabled" =>'
+        Test = 'tests::action_status_names_the_new_actions'
+        Why = 'the EMS action must show its own status, not the generic one'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = 'if before.is_some() && before == after {'
         Replace = 'if true {'
         Test = 'tests::image_update_message_distinguishes_a_changed_image'

@@ -74,12 +74,6 @@ pub const DOWNLOAD_SOURCES: &[DownloadSource] = &[
         note: "Per-class smoothing and the climb fix (raw GitHub).",
         license: "",
     },
-    DownloadSource {
-        name: "Workshop titles",
-        url: "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
-        note: "Steam Web API; only addon names are requested.",
-        license: "",
-    },
 ];
 
 pub use error::{Error, Result};
@@ -98,7 +92,7 @@ mod tests {
     #[test]
     fn download_sources_are_https_and_unique() {
         assert!(
-            DOWNLOAD_SOURCES.len() >= 8,
+            DOWNLOAD_SOURCES.len() >= 7,
             "every external component needs a source entry"
         );
         let mut urls = HashSet::new();
@@ -129,7 +123,6 @@ mod tests {
         assert_eq!(license("SourceMod 1.12"), "GPL-3.0");
         assert_eq!(license("Competitive Rework v1.0.0"), "GPL-3.0");
         assert!(license("L4DToolZ 2.5.1").is_empty());
-        assert!(license("Workshop titles").is_empty());
     }
 
     #[test]
