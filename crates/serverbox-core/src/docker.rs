@@ -45,7 +45,7 @@ pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
 
 /// Bumped whenever `runtime_dockerfile` changes so existing installs rebuild
 /// the derived image instead of silently reusing a stale one.
-const RUNTIME_IMAGE_VERSION: u32 = 3;
+const RUNTIME_IMAGE_VERSION: u32 = 4;
 
 /// Stable per-base tag so switching the base image never reuses a stale runtime.
 pub fn runtime_image_tag(base: &str) -> String {
@@ -62,7 +62,8 @@ pub fn runtime_dockerfile(base: &str) -> String {
          USER root\n\
          RUN rm -f /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg \\\n\
          && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg /home/louis/l4d2/left4dead2/ems \\\n\
-         && chown louis:louis /home/louis/l4d2/left4dead2/ems\n\
+         && chown louis:louis /home/louis/l4d2/left4dead2/ems \\\n\
+         && ln -sfn cfg/motd.txt /home/louis/l4d2/left4dead2/motd.txt\n\
          USER louis\n"
     )
 }
@@ -1576,6 +1577,11 @@ mod tests {
         assert!(
             dockerfile.contains(&ems_owner),
             "a fresh ems volume must be writable by the game user"
+        );
+        let motd_link = format!("ln -sfn cfg/{}", "motd.txt");
+        assert!(
+            dockerfile.contains(&motd_link),
+            "the engine reads left4dead2/motd.txt, so it must point at the cfg volume"
         );
         assert!(dockerfile.contains("USER louis"));
     }

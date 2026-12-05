@@ -82,6 +82,13 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'ln -sfn cfg/motd.txt'
+        Replace = 'true'
+        Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
+        Why = 'left4dead2/motd.txt must point at the cfg volume the editor writes'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
         Find = 'chown louis:louis /home/louis/l4d2/left4dead2/ems'
         Replace = 'true'
         Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
@@ -184,6 +191,13 @@ $cases = @(
         Replace = 'raw'
         Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allowed_threads'
         Why = 'Docker CPU percent must be scaled to the server thread count'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '.replace(''&'', "&amp;")'
+        Replace = '.replace(''&'', "&")'
+        Test = 'tests::provider_notice_names_the_server_and_escapes_html'
+        Why = 'the provider name must be HTML-escaped in the MOTD'
     },
     @{
         File = 'apps/desktop/src/main.rs'

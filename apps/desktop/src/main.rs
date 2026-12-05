@@ -174,6 +174,7 @@ struct ServerBoxApp {
     saved_motd_text: String,
     image_url_popup: bool,
     motd_preview_open: bool,
+    motd_images_open: bool,
     cpu_picker_open: bool,
     cpu_picker_cores: Vec<serverbox_core::cpu::CpuCore>,
     cpu_picker_selected: HashSet<u32>,
@@ -355,6 +356,7 @@ impl ServerBoxApp {
             saved_motd_text: String::new(),
             image_url_popup: false,
             motd_preview_open: false,
+            motd_images_open: false,
             cpu_picker_open: false,
             cpu_picker_cores: Vec::new(),
             cpu_picker_selected: HashSet::new(),
@@ -3933,6 +3935,14 @@ impl ServerBoxApp {
                         if ui.button("Upload image").clicked() {
                             self.upload_motd_image();
                         }
+                        ui.add_space(6.0);
+                        if ui.button("Insert provider notice").clicked()
+                            && !self.motd_text.contains("Server provided by a third party")
+                        {
+                            let notice = provider_notice(&self.profile.hostname);
+                            self.motd_text = format!("{notice}{}", self.motd_text);
+                            self.dirty.insert("motd".to_string());
+                        }
                     });
                 });
             });
@@ -3959,42 +3969,18 @@ impl ServerBoxApp {
                     );
                 });
                 ui.add_space(8.0);
-                let images = self.motd_images.clone();
-                if images.is_empty() {
-                    ui.label(egui::RichText::new("No images uploaded yet.").color(MUTED));
-                } else {
-                    egui::Frame::default()
-                        .fill(ui.visuals().extreme_bg_color)
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("motd_images")
-                                .max_height(140.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    for name in images {
-                                        ui.horizontal(|ui| {
-                                            ui.label(egui::RichText::new(&name).monospace());
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if ui.button("Delete").clicked() {
-                                                        self.confirm_delete_motd_image =
-                                                            Some(name.clone());
-                                                    }
-                                                    ui.add_space(6.0);
-                                                    if ui.button("Insert").clicked() {
-                                                        self.insert_motd_image(&name);
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                        });
-                }
+                ui.horizontal(|ui| {
+                    let count = self.motd_images.len();
+                    if ui.button(format!("Manage images ({count})")).clicked() {
+                        self.refresh_motd_images();
+                        self.motd_images_open = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("Opens the uploaded images in a separate window.")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
             });
         });
 
@@ -4036,37 +4022,74 @@ impl ServerBoxApp {
                 .default_width(820.0)
                 .show(ui.ctx(), |ui| {
                     ui.label(
-                        egui::RichText::new("Fixed 760 px panel, similar to the in-game 2:1 view.")
-                            .size(11.5)
-                            .color(MUTED),
+                        egui::RichText::new(
+                            "760 px wide, like the in-game panel. The window grows to the full content height.",
+                        )
+                        .size(11.5)
+                        .color(MUTED),
                     );
                     ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("motd_preview_scroll")
-                        .max_height(440.0)
-                        .auto_shrink([false, false])
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgb(28, 24, 20))
+                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(16.0)
                         .show(ui, |ui| {
-                            egui::Frame::default()
-                                .fill(egui::Color32::from_rgb(28, 24, 20))
-                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(16.0)
-                                .show(ui, |ui| {
-                                    ui.set_width(760.0);
-                                    let html = self.motd_text.clone();
-                                    render_motd_html(self, ui, &html);
-                                    ui.add_space(10.0);
-                                    ui.separator();
-                                    ui.label(
-                                        egui::RichText::new("Shown on connect")
-                                            .size(11.5)
-                                            .color(MUTED),
-                                    );
-                                });
+                            ui.set_width(760.0);
+                            let html = self.motd_text.clone();
+                            render_motd_html(self, ui, &html);
+                            ui.add_space(10.0);
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("Shown on connect")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
                         });
                 });
             if !open {
                 self.motd_preview_open = false;
+            }
+        }
+        if self.motd_images_open {
+            let mut open = true;
+            egui::Window::new("MOTD images")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(560.0)
+                .show(ui.ctx(), |ui| {
+                    let images = self.motd_images.clone();
+                    if images.is_empty() {
+                        ui.label(egui::RichText::new("No images uploaded yet.").color(MUTED));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("motd_images_window")
+                            .max_height(380.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for name in images {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(&name).monospace());
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("Delete").clicked() {
+                                                    self.confirm_delete_motd_image =
+                                                        Some(name.clone());
+                                                }
+                                                ui.add_space(6.0);
+                                                if ui.button("Insert").clicked() {
+                                                    self.insert_motd_image(&name);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
+            if !open {
+                self.motd_images_open = false;
             }
         }
     }
@@ -4128,6 +4151,11 @@ impl ServerBoxApp {
                 );
                 let sources = serverbox_core::DOWNLOAD_SOURCES;
                 ui.columns(2, |columns| {
+                    // Keep a visual gutter so the left column text never
+                    // touches the right column.
+                    let gutter = 18.0;
+                    let left = (columns[0].available_width() - gutter).max(0.0);
+                    columns[0].set_max_width(left);
                     for (index, source) in sources.iter().enumerate() {
                         let column = &mut columns[index % 2];
                         column.add_space(6.0);
@@ -4816,6 +4844,17 @@ fn render_motd_html(app: &mut ServerBoxApp, ui: &mut egui::Ui, html: &str) {
         index += 1;
     }
     motd_flush(ui, &text, bold, italic, size, color, &link);
+}
+
+/// HTML snippet that identifies who provides the server to connecting players.
+fn provider_notice(hostname: &str) -> String {
+    let name = hostname
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<h1>{name}</h1>\n<p><b>Server provided by a third party.</b> This server is not affiliated with Valve Corporation.</p>\n"
+    )
 }
 
 /// Message shown after checking for image updates. A missing previous image
@@ -5723,6 +5762,14 @@ mod tests {
             path: path.to_string(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn provider_notice_names_the_server_and_escapes_html() {
+        let notice = provider_notice("A&B <Server>");
+        assert!(notice.contains("A&amp;B &lt;Server&gt;"));
+        assert!(notice.contains("Server provided by a third party"));
+        assert!(notice.contains("not affiliated with Valve"));
     }
 
     #[test]
