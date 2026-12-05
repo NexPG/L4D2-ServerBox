@@ -824,21 +824,16 @@ mod tests {
         let server = dir.join("server");
         fs::create_dir_all(server.join("workshop")).unwrap();
         for index in 0..300u32 {
-            let (directory, _kind): (&[u8], u8) = match index % 3 {
-                0 => (b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\0\0\0\0", 0),
-                1 => (
-                    b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0",
-                    1,
-                ),
-                _ => (
-                    b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0",
-                    2,
-                ),
+            let mut directory: Vec<u8> = match index % 3 {
+                0 => b"bsp\0maps\0custom_01\0".to_vec(),
+                1 => b"nut\0scripts/vscripts\0director_base_addon\0".to_vec(),
+                _ => b"vmt\0materials\0survivor_skin\0".to_vec(),
             };
+            directory.extend_from_slice(&test_entry());
             write_test_vpk(
                 &server.join("workshop").join(format!("{index}.vpk")),
                 2,
-                directory,
+                &directory,
             );
         }
 
@@ -963,21 +958,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("serverbox-kind-{stamp}"));
         let server = dir.join("server");
         fs::create_dir_all(server.join("workshop")).unwrap();
-        write_test_vpk(
-            &server.join("workshop/100.vpk"),
-            2,
-            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\0\0\0\0",
-        );
-        write_test_vpk(
-            &server.join("workshop/200.vpk"),
-            2,
-            b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0",
-        );
-        write_test_vpk(
-            &server.join("workshop/300.vpk"),
-            2,
-            b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0",
-        );
+        let mut map_directory = b"bsp\0maps\0custom_01\0".to_vec();
+        map_directory.extend_from_slice(&test_entry());
+        write_test_vpk(&server.join("workshop/100.vpk"), 2, &map_directory);
+        let mut script_directory = b"nut\0scripts/vscripts\0director_base_addon\0".to_vec();
+        script_directory.extend_from_slice(&test_entry());
+        write_test_vpk(&server.join("workshop/200.vpk"), 2, &script_directory);
+        let mut cosmetic_directory = b"vmt\0materials\0survivor_skin\0".to_vec();
+        cosmetic_directory.extend_from_slice(&test_entry());
+        write_test_vpk(&server.join("workshop/300.vpk"), 2, &cosmetic_directory);
 
         assert_eq!(
             addon_kind(&server, "workshop/100.vpk"),
@@ -1064,6 +1053,15 @@ mod tests {
         let after = sync_diff(&game, &server).unwrap();
         assert!(after.synced());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_entry() -> [u8; 18] {
+        let mut entry = [0u8; 18];
+        entry[6] = 0xFF;
+        entry[7] = 0x7F;
+        entry[16] = 0xFF;
+        entry[17] = 0xFF;
+        entry
     }
 
     fn write_test_vpk(path: &Path, version: u32, directory: &[u8]) {

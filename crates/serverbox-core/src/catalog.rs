@@ -155,14 +155,22 @@ fn chapter_label(map: &str) -> String {
             None => String::new(),
         }
     };
-    let number = map
-        .split('_')
-        .next()
-        .unwrap_or(map)
-        .split('m')
-        .nth(1)
-        .unwrap_or("1")
-        .to_string();
+    let number = {
+        let prefix = map.split('_').next().unwrap_or(map);
+        match prefix.rsplit('m').next() {
+            Some(digits) if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => {
+                digits.to_string()
+            }
+            _ => {
+                let digits: String = prefix.chars().filter(|c| c.is_ascii_digit()).collect();
+                if digits.is_empty() {
+                    "1".to_string()
+                } else {
+                    digits
+                }
+            }
+        }
+    };
     if name.is_empty() {
         format!("Chapter {number}")
     } else {
@@ -421,47 +429,85 @@ pub fn vpk_contents(path: &Path) -> VpkContents {
         return VpkContents::default();
     }
     let directory_offset = if version == 1 { 12 } else { 28 };
-    // The directory is a sequence of null-separated strings followed by binary
-    // metadata. Empty ext/path entries are omitted entirely, so parse the
-    // strings in order and remember the last `bsp`/`maps` or `nut`/`scripts`
-    // pair.
+    // The directory is a sequence of groups: extension, path, then one or more
+    // file names, each followed by an 18-byte entry and its preload data.
+    // Only the first file of a group repeats the extension and path, so a
+    // parser must skip the binary entry structurally instead of splitting the
+    // whole tree on null bytes (binary metadata contains printable fragments
+    // that used to desync the old string scan and hide every map after the
+    // first one).
     let mut data = vec![0u8; directory_size];
     if file.seek(SeekFrom::Start(directory_offset)).is_err() || file.read_exact(&mut data).is_err()
     {
         return VpkContents::default();
     }
-    let strings: Vec<&str> = data
-        .split(|byte| *byte == 0)
-        .filter_map(|part| std::str::from_utf8(part).ok())
-        .filter(|part| {
-            !part.is_empty()
-                && part
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '.')
-        })
-        .collect();
 
-    let mut extension = String::new();
-    let mut folder = String::new();
     let mut contents = VpkContents::default();
-    for text in strings {
-        let lower = text.to_ascii_lowercase();
-        if lower == "bsp" || lower == "nav" || lower == "txt" || lower == "nut" || lower == "vpk" {
-            extension = lower;
-        } else if lower.contains('/') || lower == "maps" {
-            folder = lower;
-        } else if extension == "bsp" && folder == "maps" {
-            let name = text.to_string();
-            if name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                && !contents.maps.contains(&name)
-            {
+    // Campaign VPKs write `bsp\0maps\0` once and then every map name with its
+    // 18-byte entry. Scan for that group instead of parsing the whole tree:
+    // other groups contain binary metadata whose printable fragments used to
+    // desync a string scan and hide all maps after the first one.
+    let mut search = 0;
+    while let Some(found) = find_subslice(&data[search..], b"bsp\0maps\0") {
+        let mut pos = search + found + b"bsp\0maps\0".len();
+        while pos < data.len() {
+            let Some(name) = read_cstring(&data, &mut pos) else {
+                break;
+            };
+            if name.is_empty() || !is_map_name(&name) {
+                break;
+            }
+            let Some(end) = entry_end(&data, pos) else {
+                break;
+            };
+            pos = end;
+            if !contents.maps.contains(&name) {
                 contents.maps.push(name);
             }
-        } else if extension == "nut" && folder.starts_with("scripts") {
-            contents.has_scripts = true;
         }
+        search = search + found + 1;
+    }
+    if find_subslice(&data, b"nut\0scripts").is_some() {
+        contents.has_scripts = true;
     }
     contents
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Read a null-terminated string from a VPK directory tree.
+fn read_cstring(data: &[u8], pos: &mut usize) -> Option<String> {
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    if *pos >= data.len() {
+        return None;
+    }
+    let text = std::str::from_utf8(&data[start..*pos]).ok()?.to_string();
+    *pos += 1;
+    Some(text)
+}
+
+fn is_map_name(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// End of one 18-byte directory entry plus its inline preload bytes.
+fn entry_end(data: &[u8], pos: usize) -> Option<usize> {
+    if pos + 18 > data.len() {
+        return None;
+    }
+    if data[pos + 16] != 0xFF || data[pos + 17] != 0xFF {
+        return None;
+    }
+    let preload = u16::from_le_bytes([data[pos + 4], data[pos + 5]]) as usize;
+    let end = pos + 18 + preload;
+    (end <= data.len()).then_some(end)
 }
 
 fn maps_in_vpk(path: &Path) -> Vec<String> {
@@ -609,6 +655,39 @@ pub fn campaigns_from_vpks(
 mod tests {
     use super::*;
 
+    /// One real 18-byte VPK directory entry (empty preload, inline data).
+    fn entry() -> [u8; 18] {
+        let mut entry = [0u8; 18];
+        entry[6] = 0xFF;
+        entry[7] = 0x7F;
+        entry[16] = 0xFF;
+        entry[17] = 0xFF;
+        entry
+    }
+
+    fn vpk_file(version: u32, directory: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
+        bytes.extend_from_slice(&version.to_le_bytes());
+        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        if version == 2 {
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(directory);
+        bytes
+    }
+
+    #[test]
+    fn custom_campaign_chapters_keep_their_numbers() {
+        assert_eq!(chapter_label("bte1_housing"), "1. Housing");
+        assert_eq!(chapter_label("bte2_aviation"), "2. Aviation");
+        assert_eq!(chapter_label("c1m2_streets"), "2. Streets");
+        assert_eq!(chapter_label("sm02_pier"), "02. Pier");
+    }
+
     #[test]
     fn ensure_campaign_keeps_an_unknown_map_visible() {
         let mut list = campaigns();
@@ -661,13 +740,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("serverbox_addon_maps_{}", std::process::id()));
         let workshop = dir.join("workshop");
         std::fs::create_dir_all(&workshop).unwrap();
-        let directory =
-            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(directory);
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"bsp\0maps\0custom_01\0");
+        directory.extend_from_slice(&entry());
+        let bytes = vpk_file(1, &directory);
         std::fs::write(workshop.join("123.vpk"), &bytes).unwrap();
 
         assert_eq!(addon_maps(&dir), vec!["custom_01".to_string()]);
@@ -685,14 +761,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("serverbox_vpk_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let vpk = dir.join("my_campaign.vpk");
-        let directory =
-            b"bsp\0maps\0custom_01\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(directory);
-        std::fs::write(&vpk, &bytes).unwrap();
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"bsp\0maps\0custom_01\0");
+        directory.extend_from_slice(&entry());
+        std::fs::write(&vpk, vpk_file(1, &directory)).unwrap();
         let found = maps_in_vpk(&vpk);
         assert_eq!(found, vec!["custom_01".to_string()]);
         assert!(vpk_server_compatible(&vpk));
@@ -704,32 +776,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("serverbox_vpk_v2_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let map_vpk = dir.join("campaign.vpk");
-        let directory = b"bsp\0maps\0v2_campaign\0\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // file data size
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // archive md5 size
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // other md5 size
-        bytes.extend_from_slice(&0u32.to_le_bytes()); // signature size
-        bytes.extend_from_slice(directory);
-        std::fs::write(&map_vpk, &bytes).unwrap();
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"bsp\0maps\0v2_campaign\0");
+        directory.extend_from_slice(&entry());
+        std::fs::write(&map_vpk, vpk_file(2, &directory)).unwrap();
         assert_eq!(maps_in_vpk(&map_vpk), vec!["v2_campaign".to_string()]);
         assert!(vpk_server_compatible(&map_vpk));
 
         let client_vpk = dir.join("client_mod.vpk");
-        let directory = b"vmt\0materials\0models\0survivor_skin\0\x01\x02\x03\x04\0\0\0\0";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(directory);
-        std::fs::write(&client_vpk, &bytes).unwrap();
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"vmt\0materials\0survivor_skin\0");
+        directory.extend_from_slice(&entry());
+        std::fs::write(&client_vpk, vpk_file(2, &directory)).unwrap();
         assert!(maps_in_vpk(&client_vpk).is_empty());
         assert!(!vpk_server_compatible(&client_vpk));
         std::fs::remove_dir_all(dir).unwrap();
@@ -740,17 +798,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("serverbox_vpk_nut_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script_vpk = dir.join("gameplay.vpk");
-        let directory = b"nut\0scripts/vscripts\0director_base_addon\0\x01\x02\x03\x04\0\0\0\0";
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&2u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(&0u32.to_le_bytes());
-        bytes.extend_from_slice(directory);
-        std::fs::write(&script_vpk, &bytes).unwrap();
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"nut\0scripts/vscripts\0director_base_addon\0");
+        directory.extend_from_slice(&entry());
+        std::fs::write(&script_vpk, vpk_file(2, &directory)).unwrap();
 
         let contents = vpk_contents(&script_vpk);
         assert!(contents.maps.is_empty());
@@ -798,19 +849,44 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let vpk = dir.join("many.vpk");
         let mut directory = Vec::new();
+        directory.extend_from_slice(b"bsp\0maps\0");
         for index in 0..5000 {
-            directory.extend_from_slice(b"bsp\0maps\0");
             directory.extend_from_slice(format!("map_{index:04}\0").as_bytes());
+            directory.extend_from_slice(&entry());
         }
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&0x55aa1234u32.to_le_bytes());
-        bytes.extend_from_slice(&1u32.to_le_bytes());
-        bytes.extend_from_slice(&(directory.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(&directory);
-        std::fs::write(&vpk, &bytes).unwrap();
+        std::fs::write(&vpk, vpk_file(1, &directory)).unwrap();
         let contents = vpk_contents(&vpk);
         assert_eq!(contents.maps.len(), 5000);
         assert!(contents.maps.contains(&"map_4999".to_string()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn vpk_maps_after_the_first_share_the_group() {
+        // Real campaign VPKs write `bsp\0maps\0` once, then all map names with
+        // their 18-byte entries. The old string scan found only the first map,
+        // so a campaign offered a single chapter and could not start.
+        let dir = std::env::temp_dir().join(format!("serverbox_vpk_group_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpk = dir.join("beyond_the_exosphere.vpk");
+        let mut directory = Vec::new();
+        directory.extend_from_slice(b"bsp\0maps\0");
+        for name in [
+            "bte5_escape",
+            "bte4_outskirts",
+            "bte3_under",
+            "bte2_aviation",
+            "bte1_housing",
+        ] {
+            directory.extend_from_slice(name.as_bytes());
+            directory.push(0);
+            directory.extend_from_slice(&entry());
+        }
+        std::fs::write(&vpk, vpk_file(1, &directory)).unwrap();
+        let maps = maps_in_vpk(&vpk);
+        assert_eq!(maps.len(), 5, "every map in the shared group must be found");
+        assert!(maps.contains(&"bte1_housing".to_string()));
+        assert!(maps.contains(&"bte5_escape".to_string()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
