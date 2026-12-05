@@ -797,7 +797,7 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
             ("net_splitpacket_maxrate", "100000"),
             ("net_splitrate", "2"),
             ("net_maxcleartime", "0.0001"),
-            ("fps_max", "999"),
+            ("fps_max", "150"),
             ("nb_update_frequency", "0.01"),
             ("nb_update_maxslide", "1"),
             ("nb_update_framelimit", "5"),
@@ -1162,13 +1162,13 @@ mod tests {
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         assert_eq!(profile.tickrate, 100);
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(text.contains("sm_cvar fps_max 999"));
+        assert!(text.contains("sm_cvar fps_max 150"));
         assert!(text.contains("sv_maxcmdrate 100"));
 
         apply_tick_preset(&paths, &mut profile, 30).unwrap();
         assert_eq!(profile.tickrate, 30);
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(!text.contains("fps_max 999"));
+        assert!(!text.contains("fps_max 150"));
         assert!(!text.contains("sv_maxcmdrate 100"));
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1221,12 +1221,12 @@ mod tests {
         )
         .unwrap();
         let before = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
-        assert!(!before.contains("sm_cvar fps_max 999"));
+        assert!(!before.contains("sm_cvar fps_max 150"));
 
         apply_tick_preset(&paths, &mut profile, 100).unwrap();
         let after = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(after.contains("// 100 tick preset"));
-        assert!(after.contains("sm_cvar fps_max 999"));
+        assert!(after.contains("sm_cvar fps_max 150"));
         assert_eq!(profile.tickrate, 100);
         assert!(profile.extra_args.contains("-tickrate 100"));
 
@@ -1321,14 +1321,14 @@ mod tests {
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(text.contains("sv_tickrate 100"));
         assert!(text.contains("sm_cvar sv_tickrate 100"));
-        assert!(text.contains("fps_max 999"));
+        assert!(text.contains("fps_max 150"));
         assert!(text.contains("sm_cvar sv_maxplayers 8"));
         assert!(!text.contains("TickrateEnabler"));
 
         apply_tick_preset(&paths, &mut profile, 30).unwrap();
         let text = read_text(&paths.cfg_dir(&profile.id).join("server.cfg")).unwrap();
         assert!(!text.contains("sv_tickrate"));
-        assert!(!text.contains("fps_max 999"));
+        assert!(!text.contains("fps_max 150"));
         assert!(!text.contains("sm_cvar sv_maxupdaterate"));
         fs::remove_dir_all(dir).unwrap();
     }

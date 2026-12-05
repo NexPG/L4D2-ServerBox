@@ -48,10 +48,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/config.rs'
-        Find = '("fps_max", "999")'
-        Replace = '("fps_max", "150")'
+        Find = '("fps_max", "150")'
+        Replace = '("fps_max", "60")'
         Test = 'config::tests::tick_preset_uses_l4dtoolz_and_bounded_fps'
-        Why = 'the 100 tick preset must use stable high-frequency frame pacing'
+        Why = '100 tick needs fps_max above the tickrate; 150 is the documented minimum'
     },
     @{
         File = 'crates/serverbox-core/src/tickrate.rs'
