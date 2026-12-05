@@ -6,6 +6,14 @@
 # then expects the same test to pass (green). A test that stays green under its
 # mutation is reported as a failure.
 
+param(
+    # Verify only cases whose source file is changed in the working tree.
+    [switch]$Changed,
+    # Keep the old per-case green run (slower); by default one final suite run
+    # proves that every restored test is green.
+    [switch]$PerCaseGreen
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 
@@ -89,8 +97,8 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
-        Find = 'mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg'
-        Replace = 'true'
+        Find = '&& mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg /home/louis/l4d2/left4dead2/ems'
+        Replace = '&& true'
         Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
         Why = 'the runtime image must turn the symlinked addons/cfg into real mount points'
     },
@@ -208,10 +216,24 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
-        Find = '.replace(''&'', "&amp;")'
-        Replace = '.replace(''&'', "&")'
-        Test = 'tests::provider_notice_names_the_server_and_escapes_html'
-        Why = 'the provider name must be HTML-escaped in the MOTD'
+        Find = 'prefix.starts_with("http://") || prefix.starts_with("https://")'
+        Replace = 'true'
+        Test = 'tests::motd_image_src_requires_an_http_prefix_and_a_safe_name'
+        Why = 'the game cannot load relative MOTD image paths'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'content=\"text/html; charset=utf-8\"'
+        Replace = 'content=\"text/html; charset=windows-1252\"'
+        Test = 'config::tests::motd_charset_is_inserted_into_fragments_and_documents'
+        Why = 'the MOTD must declare UTF-8 for Russian text'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'EXPOSE 27080'
+        Replace = 'EXPOSE 27081'
+        Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
+        Why = 'the MOTD image server must be exposed on the published port'
     },
     @{
         File = 'apps/desktop/src/main.rs'
@@ -463,8 +485,56 @@ function Invoke-CargoTest([string]$name, [string]$file) {
     }
 }
 
+function Invoke-GreenForCases([object[]]$cases) {
+    $packages = @(
+        $cases |
+            ForEach-Object {
+                if ($_.File -like 'apps/desktop/*') {
+                    'l4d2-serverbox'
+                } else {
+                    'serverbox-core'
+                }
+            } |
+            Sort-Object -Unique
+    )
+    Push-Location $root
+    try {
+        foreach ($package in $packages) {
+            if ($package -eq 'serverbox-core') {
+                & cmd /c "cargo test -p serverbox-core --lib >nul 2>&1"
+            } else {
+                & cmd /c "cargo test -p l4d2-serverbox --bins >nul 2>&1"
+            }
+            if ($LASTEXITCODE -ne 0) {
+                return $false
+            }
+        }
+        return $true
+    } finally {
+        Pop-Location
+    }
+}
+
+$casesToRun = $cases
+if ($Changed) {
+    $changedFiles = @(
+        git -C $root diff --name-only
+        git -C $root diff --cached --name-only
+        git -C $root ls-files --others --exclude-standard
+    ) |
+        Where-Object { $_ } |
+        ForEach-Object { $_.Trim() } |
+        Sort-Object -Unique
+    $casesToRun = @($cases | Where-Object { $changedFiles -contains $_.File })
+    Write-Host "Changed mode: $($casesToRun.Count) of $($cases.Count) cases match the working tree." -ForegroundColor Cyan
+    if ($casesToRun.Count -eq 0) {
+        Write-Host "No red/green cases for the changed files." -ForegroundColor Yellow
+        exit 0
+    }
+}
+
 $failed = 0
-foreach ($case in $cases) {
+foreach ($case in $casesToRun) {
     $path = Join-Path $root $case.File
     $original = [IO.File]::ReadAllText($path)
     try {
@@ -483,12 +553,34 @@ foreach ($case in $cases) {
     } finally {
         [IO.File]::WriteAllText($path, $original)
     }
-    $green = Invoke-CargoTest $case.Test $case.File
-    if ($green -ne 0) {
-        Write-Host "FAIL green: $($case.Test) did not pass after restore" -ForegroundColor Red
-        $failed++
+    if ($PerCaseGreen) {
+        $green = Invoke-CargoTest $case.Test $case.File
+        if ($green -ne 0) {
+            Write-Host "FAIL green: $($case.Test) did not pass after restore" -ForegroundColor Red
+            $failed++
+        } else {
+            Write-Host "ok green: $($case.Test) passes after restore" -ForegroundColor Green
+        }
+    }
+}
+
+if ($failed -eq 0) {
+    $green = if ($Changed) {
+        Invoke-GreenForCases $casesToRun
     } else {
-        Write-Host "ok green: $($case.Test) passes after restore" -ForegroundColor Green
+        Push-Location $root
+        try {
+            & cmd /c "cargo test --workspace >nul 2>&1"
+            $LASTEXITCODE -eq 0
+        } finally {
+            Pop-Location
+        }
+    }
+    if ($green) {
+        Write-Host "ok green: the restored test suite passes" -ForegroundColor Green
+    } else {
+        Write-Host "FAIL green: the restored test suite did not pass" -ForegroundColor Red
+        $failed++
     }
 }
 
@@ -496,4 +588,4 @@ if ($failed -gt 0) {
     Write-Host "$failed red/green proof(s) failed" -ForegroundColor Red
     exit 1
 }
-Write-Host "All $($cases.Count) red/green proofs passed" -ForegroundColor Green
+Write-Host "All $($casesToRun.Count) red/green proofs passed" -ForegroundColor Green
