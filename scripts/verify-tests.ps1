@@ -82,6 +82,48 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'chown louis:louis /home/louis/l4d2/left4dead2/ems'
+        Replace = 'true'
+        Test = 'docker::tests::runtime_dockerfile_keeps_the_game_libs_and_fixes_symlinks'
+        Why = 'a fresh ems volume must be writable by the game user'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'format!("serverbox-ems-{profile_id}")'
+        Replace = 'format!("serverbox-ems-x-{profile_id}")'
+        Test = 'docker::tests::addons_volume_is_profile_specific'
+        Why = 'the ems volume must keep its stable per-profile name'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'cp -a /dst/. /backup/'
+        Replace = 'true'
+        Test = 'docker::tests::ems_sync_backs_up_then_replaces_the_volume'
+        Why = 'the server ems must be backed up before an explicit replace'
+    },
+    @{
+        File = 'crates/serverbox-core/src/lib.rs'
+        Find = '(!source.license.trim().is_empty()).then_some(source.license)'
+        Replace = 'Some(source.license)'
+        Test = 'tests::license_label_is_hidden_when_the_upstream_has_none'
+        Why = 'an empty license must not produce a License row'
+    },
+    @{
+        File = 'crates/serverbox-core/src/lib.rs'
+        Find = 'https://mms.alliedmods.net/mmsdrop/1.12/'
+        Replace = 'http://mms.alliedmods.net/mmsdrop/1.12/'
+        Test = 'tests::download_sources_are_https_and_unique'
+        Why = 'every downloaded component must use https'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'normalize_game_root(game_root).join("ems")'
+        Replace = 'normalize_game_root(game_root).join("ems-old")'
+        Test = 'addons::tests::ems_dir_accepts_the_game_root_or_left4dead2'
+        Why = 'ems settings live in left4dead2/ems, not an old path'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
         Find = 'cp -a -n /src/. /dst/'
         Replace = 'true'
         Test = 'docker::tests::addon_top_up_adds_files_without_wiping_the_volume'
@@ -142,6 +184,13 @@ $cases = @(
         Replace = 'raw'
         Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allowed_threads'
         Why = 'Docker CPU percent must be scaled to the server thread count'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '!titles.contains_key(&id.to_string())'
+        Replace = 'true'
+        Test = 'tests::unresolved_workshop_ids_skip_cached_and_dedupe'
+        Why = 'cached Workshop titles must not be requested again'
     },
     @{
         File = 'apps/desktop/src/main.rs'
@@ -355,10 +404,17 @@ $cases = @(
     }
 )
 
-function Invoke-CargoTest([string]$name) {
+function Invoke-CargoTest([string]$name, [string]$file) {
+    # Mutating serverbox-core used to rebuild the GUI and CLI too, which made
+    # every proof take tens of seconds. Test only the crate that owns the test.
+    $package = if ($file -like 'apps/desktop/*') { 'l4d2-serverbox' } else { 'serverbox-core' }
     Push-Location $root
     try {
-        & cmd /c "cargo test --workspace $name -- --exact >nul 2>&1"
+        if ($package -eq 'serverbox-core') {
+            & cmd /c "cargo test -p serverbox-core --lib $name -- --exact >nul 2>&1"
+        } else {
+            & cmd /c "cargo test -p l4d2-serverbox --bins $name -- --exact >nul 2>&1"
+        }
         return $LASTEXITCODE
     } finally {
         Pop-Location
@@ -375,7 +431,7 @@ foreach ($case in $cases) {
             throw "mutation text not found in $($case.File): $($case.Find)"
         }
         [IO.File]::WriteAllText($path, $mutated)
-        $red = Invoke-CargoTest $case.Test
+        $red = Invoke-CargoTest $case.Test $case.File
         if ($red -eq 0) {
             Write-Host "FAIL red: $($case.Test) stayed green ($($case.Why))" -ForegroundColor Red
             $failed++
@@ -385,7 +441,7 @@ foreach ($case in $cases) {
     } finally {
         [IO.File]::WriteAllText($path, $original)
     }
-    $green = Invoke-CargoTest $case.Test
+    $green = Invoke-CargoTest $case.Test $case.File
     if ($green -ne 0) {
         Write-Host "FAIL green: $($case.Test) did not pass after restore" -ForegroundColor Red
         $failed++

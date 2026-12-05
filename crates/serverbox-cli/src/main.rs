@@ -58,6 +58,8 @@ enum Commands {
         #[arg(long)]
         restart: bool,
     },
+    /// Replace the server ems folder with the local game's ems (server must be stopped).
+    SyncEms,
     /// Detect the local L4D2 game folder automatically.
     DetectGame,
     /// List selectable maps (official plus custom from the local game).
@@ -408,6 +410,18 @@ async fn main() -> Result<()> {
                 }
                 println!("server restarted");
             }
+        }
+        Commands::SyncEms => {
+            let docker = docker_client()?;
+            let Some(root) = game_root else {
+                return Err(Error::InvalidInput(
+                    "game folder not found; pass --game-path or set it in the app".into(),
+                ));
+            };
+            let ems = addons::ems_dir_for_game_root(root);
+            let backup = docker.sync_ems_volume(&profile, &paths, &ems).await?;
+            println!("ems replaced from {}", ems.display());
+            println!("backup: {}", backup.display());
         }
         Commands::DetectGame => match addons::detect_game_path() {
             Some(path) => println!("{}", path.display()),

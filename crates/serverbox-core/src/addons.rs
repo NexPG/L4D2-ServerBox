@@ -226,6 +226,12 @@ pub fn addons_dir_for_game_root(game_root: &Path) -> PathBuf {
     normalize_game_root(game_root).join("addons")
 }
 
+/// The VScript `ems` settings directory for a game root. Addons using
+/// Left4Lib store their settings here and the engine writes to it at runtime.
+pub fn ems_dir_for_game_root(game_root: &Path) -> PathBuf {
+    normalize_game_root(game_root).join("ems")
+}
+
 /// Inventory of local VPKs merged with the enabled flags from `addonlist.txt`.
 pub fn local_addons(game_root: &Path) -> Result<Vec<AddonEntry>> {
     let game_dir = normalize_game_root(game_root);
@@ -742,6 +748,17 @@ pub fn set_addon_enabled(server_addons: &Path, relative: &str, enabled: bool) ->
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn ems_dir_accepts_the_game_root_or_left4dead2() {
+        let root = Path::new("D:/Games/Left 4 Dead 2");
+        assert_eq!(
+            ems_dir_for_game_root(root),
+            root.join("left4dead2").join("ems")
+        );
+        let l4d2 = root.join("left4dead2");
+        assert_eq!(ems_dir_for_game_root(&l4d2), l4d2.join("ems"));
+    }
 
     #[test]
     fn parses_addonlist_and_keeps_order() {

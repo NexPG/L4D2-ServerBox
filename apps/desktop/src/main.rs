@@ -146,6 +146,7 @@ struct ServerBoxApp {
     sync_diff: Option<addons::SyncDiff>,
     titles_loading: bool,
     title_retry_after: Instant,
+    last_title_check: Instant,
     new_profile_name: String,
     create_profile_open: bool,
     rename_profile_open: bool,
@@ -328,6 +329,7 @@ impl ServerBoxApp {
             sync_diff: None,
             titles_loading: false,
             title_retry_after: Instant::now(),
+            last_title_check: Instant::now(),
             new_profile_name: String::new(),
             create_profile_open: false,
             rename_profile_open: false,
@@ -1581,22 +1583,8 @@ impl ServerBoxApp {
         if self.titles_loading || Instant::now() < self.title_retry_after {
             return;
         }
-        let mut ids: Vec<u64> = self
-            .server_addons
-            .iter()
-            .chain(self.local_addons.iter())
-            .filter_map(|entry| {
-                entry
-                    .path
-                    .strip_prefix("workshop/")?
-                    .trim_end_matches(".vpk")
-                    .parse::<u64>()
-                    .ok()
-            })
-            .filter(|id| !self.addon_titles.contains_key(&id.to_string()))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
+        let ids =
+            unresolved_workshop_ids(&self.server_addons, &self.local_addons, &self.addon_titles);
         if ids.is_empty() {
             return;
         }
@@ -3187,7 +3175,38 @@ impl ServerBoxApp {
                             self.addons_restart_notice = true;
                         }
                         ui.add_space(6.0);
+                        let can_sync_ems = !self.busy()
+                            && self.snapshot.created
+                            && self.snapshot.state != "running"
+                            && !self.local_game_path.trim().is_empty();
+                        let ems_button = ui
+                            .add_enabled(can_sync_ems, egui::Button::new("Sync EMS"))
+                            .on_hover_text(
+                                "Replaces the server's ems folder with the one from your game. \
+                                 The server must be stopped; the current folder is backed up.",
+                            )
+                            .on_disabled_hover_text(
+                                "Stop the server and set your game folder to sync EMS.",
+                            );
+                        if ems_button.clicked() {
+                            self.pending_action = Some("sync-ems".to_string());
+                            let game = PathBuf::from(self.local_game_path.trim());
+                            let profile = self.profile.clone();
+                            let paths = self.paths.clone();
+                            self.dispatch("sync-ems", async move {
+                                let docker = DockerClient::connect()?;
+                                let ems = addons::ems_dir_for_game_root(&game);
+                                let backup =
+                                    docker.sync_ems_volume(&profile, &paths, &ems).await?;
+                                Ok(format!(
+                                    "EMS replaced from your game (backup: {})",
+                                    backup.display()
+                                ))
+                            });
+                        }
+                        ui.add_space(6.0);
                         if ui.button("Refresh").clicked() {
+                            self.refresh_local_addons();
                             self.refresh_server_addons();
                         }
                     });
@@ -4114,6 +4133,43 @@ impl ServerBoxApp {
             });
 
             card(ui, |ui| {
+                section_label(ui, "Downloads and sources");
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Everything the utility fetches from the internet. Addons and their previews are read from your local Steam Workshop cache and are not downloaded again.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                for source in serverbox_core::DOWNLOAD_SOURCES {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        key_label(ui, source.name);
+                        external_link(self, ui, "Open", source.url);
+                    });
+                    ui.label(egui::RichText::new(source.note).size(11.5).color(MUTED));
+                    if let Some(license) = serverbox_core::license_label(source) {
+                        ui.label(
+                            egui::RichText::new(format!("License: {license}"))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    key_label(ui, "Server image");
+                    ui.label(
+                        egui::RichText::new(&self.image)
+                            .monospace()
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                });
+            });
+
+            card(ui, |ui| {
                 section_label(ui, "Legal");
                 ui.add_space(6.0);
                 ui.label(
@@ -4780,6 +4836,31 @@ fn titles_to_u64(titles: &HashMap<String, String>) -> HashMap<u64, String> {
         .collect()
 }
 
+/// Workshop IDs that still need a title. Cached titles are skipped and the
+/// same ID appearing in both the server and the local list is requested once.
+fn unresolved_workshop_ids(
+    server: &[AddonEntry],
+    local: &[AddonEntry],
+    titles: &HashMap<String, String>,
+) -> Vec<u64> {
+    let mut ids: Vec<u64> = server
+        .iter()
+        .chain(local.iter())
+        .filter_map(|entry| {
+            entry
+                .path
+                .strip_prefix("workshop/")?
+                .trim_end_matches(".vpk")
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|id| !titles.contains_key(&id.to_string()))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 fn set_dirty(dirty: &mut HashSet<String>, key: &str, value: bool) {
     if value {
         dirty.insert(key.to_string());
@@ -4914,6 +4995,15 @@ impl eframe::App for ServerBoxApp {
                 )));
         }
         self.drain_messages();
+        // Pick up addons that appeared while a title batch was running, and
+        // honour the retry backoff after a failed Steam request.
+        if !self.titles_loading
+            && Instant::now() >= self.title_retry_after
+            && self.last_title_check.elapsed() >= Duration::from_secs(5)
+        {
+            self.last_title_check = Instant::now();
+            self.load_addon_titles();
+        }
         if self.last_docker_check.elapsed() > Duration::from_secs(15) {
             self.last_docker_check = Instant::now();
             let tx = self.tx.clone();
@@ -5613,6 +5703,31 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(path: &str) -> AddonEntry {
+        AddonEntry {
+            path: path.to_string(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn unresolved_workshop_ids_skip_cached_and_dedupe() {
+        let server = vec![
+            entry("workshop/111.vpk"),
+            entry("workshop/222.vpk"),
+            entry("santa_monica.vpk"),
+        ];
+        let local = vec![entry("workshop/222.vpk"), entry("workshop/333.vpk")];
+        let mut titles = HashMap::new();
+        titles.insert("111".to_string(), "Known addon".to_string());
+
+        // 111 is cached, the non-workshop VPK is ignored, 222 is requested once.
+        assert_eq!(
+            unresolved_workshop_ids(&server, &local, &titles),
+            vec![222, 333]
+        );
+    }
 
     #[test]
     fn live_mode_and_difficulty_labels_are_human_readable() {

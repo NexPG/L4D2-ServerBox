@@ -45,7 +45,7 @@ pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
 
 /// Bumped whenever `runtime_dockerfile` changes so existing installs rebuild
 /// the derived image instead of silently reusing a stale one.
-const RUNTIME_IMAGE_VERSION: u32 = 2;
+const RUNTIME_IMAGE_VERSION: u32 = 3;
 
 /// Stable per-base tag so switching the base image never reuses a stale runtime.
 pub fn runtime_image_tag(base: &str) -> String {
@@ -61,7 +61,8 @@ pub fn runtime_dockerfile(base: &str) -> String {
         "FROM {base}\n\
          USER root\n\
          RUN rm -f /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg \\\n\
-         && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg\n\
+         && mkdir -p /home/louis/l4d2/left4dead2/addons /home/louis/l4d2/left4dead2/cfg /home/louis/l4d2/left4dead2/ems \\\n\
+         && chown louis:louis /home/louis/l4d2/left4dead2/ems\n\
          USER louis\n"
     )
 }
@@ -78,6 +79,16 @@ pub fn addons_volume_name(profile_id: &str) -> String {
 pub fn cfg_volume_name(profile_id: &str) -> String {
     format!("serverbox-cfg-{profile_id}")
 }
+
+/// Docker volume for the VScript `ems` settings directory. The engine writes
+/// to it at runtime (settings, admin lists, caches), so it must survive
+/// container recreation and is only replaced on an explicit user sync.
+pub fn ems_volume_name(profile_id: &str) -> String {
+    format!("serverbox-ems-{profile_id}")
+}
+
+/// Where the engine looks for VScript settings inside the container.
+pub const EMS_MOUNT: &str = "/home/louis/l4d2/left4dead2/ems";
 
 #[derive(Debug, Clone)]
 pub struct ContainerBrief {
@@ -333,6 +344,97 @@ impl DockerClient {
         Ok(())
     }
 
+    /// True when the container was created with the `ems` volume mounted.
+    /// Containers from older versions need one recreate to get it.
+    pub async fn has_ems_mount(&self, name: &str) -> Result<bool> {
+        let info = self.inner.inspect_container(name, None).await?;
+        Ok(info
+            .mounts
+            .unwrap_or_default()
+            .iter()
+            .any(|mount| mount.destination.as_deref() == Some(EMS_MOUNT)))
+    }
+
+    /// Replace the server's VScript `ems` folder with the client copy.
+    ///
+    /// The server writes to `ems` at runtime (settings, admins, caches), so
+    /// this is a deliberate full replace requested by the user, not a startup
+    /// mirror. The container must exist and be stopped: replacing files under
+    /// a running addon can leave it with a half-written settings file. The
+    /// current volume is copied to `backups/ems-<timestamp>` first.
+    pub async fn sync_ems_volume(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        client_ems: &Path,
+    ) -> Result<PathBuf> {
+        if !client_ems.is_dir() {
+            return Err(Error::InvalidInput(format!(
+                "ems folder not found in your game: {}",
+                client_ems.display()
+            )));
+        }
+        let name = &profile.container_name;
+        if !self.exists(name).await {
+            return Err(Error::InvalidInput(
+                "create the server container before syncing EMS".into(),
+            ));
+        }
+        if !self.has_ems_mount(name).await? {
+            return Err(Error::InvalidInput(
+                "this container predates EMS support: recreate it once, then sync again".into(),
+            ));
+        }
+        if self.state(name).await?.as_str() == "running" {
+            return Err(Error::InvalidInput(
+                "stop the server before syncing EMS".into(),
+            ));
+        }
+
+        let backup = paths.backups_dir(&profile.id).join(format!(
+            "ems-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0)
+        ));
+        tokio::fs::create_dir_all(&backup).await?;
+
+        let base = profile_image(profile, paths)?;
+        let image = self.ensure_runtime_image(&base, paths).await?;
+        let volume = ems_volume_name(&profile.id);
+        let src = crate::config::docker_host_path(client_ems);
+        let dst = crate::config::docker_host_path(&backup);
+        let output = quiet(tokio::process::Command::new("docker"))
+            .args([
+                "run",
+                "--rm",
+                "--user",
+                "0",
+                "--entrypoint",
+                "sh",
+                "-v",
+                &format!("{src}:/src:ro"),
+                "-v",
+                &format!("{volume}:/dst"),
+                "-v",
+                &format!("{dst}:/backup"),
+                &image,
+                "-c",
+                ems_sync_script(),
+            ])
+            .output()
+            .await
+            .map_err(|e| Error::Other(format!("docker ems sync: {e}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not sync the ems folder: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(backup)
+    }
+
     /// Mirror the host cfg directory into a Docker volume (the engine's `exec`
     /// does not reliably read a Windows bind-mounted cfg).
     pub async fn sync_cfg_volume(
@@ -510,6 +612,7 @@ impl DockerClient {
         self.sync_cfg_volume(profile, paths, &image).await?;
         let volume = addons_volume_name(&profile.id);
         let cfg_volume = cfg_volume_name(&profile.id);
+        let ems_volume = ems_volume_name(&profile.id);
         let (auto_set, auto_threads) = crate::cpu::server_cpuset(profile.cpu_cores);
         let available = crate::cpu::available_cores();
         let (cpuset, threads) =
@@ -535,6 +638,7 @@ impl DockerClient {
                 binds: Some(vec![
                     format!("{volume}:/addons"),
                     format!("{cfg_volume}:/cfg"),
+                    format!("{ems_volume}:{EMS_MOUNT}"),
                     format!("{volume}:/home/louis/l4d2/left4dead2/addons"),
                     format!("{cfg_volume}:/home/louis/l4d2/left4dead2/cfg"),
                 ]),
@@ -1083,6 +1187,16 @@ pub fn addons_add_script() -> &'static str {
     "mkdir -p /dst && cp -a -n /src/. /dst/ && chown -R louis:louis /dst"
 }
 
+/// Script that replaces the engine `ems` volume with the client copy. The
+/// server writes its own settings there at runtime, so a sync is a deliberate
+/// full replace: back up the current volume first, then copy the client one.
+pub fn ems_sync_script() -> &'static str {
+    "mkdir -p /backup && cp -a /dst/. /backup/ 2>/dev/null || true; \
+     rm -rf /dst/* && \
+     cp -a /src/. /dst/ && \
+     chown -R louis:louis /dst"
+}
+
 /// Script that mirrors the user's cfg into the engine-facing Docker volume.
 ///
 /// The volume mounts over the image's `/cfg`, which also holds the engine's
@@ -1439,6 +1553,13 @@ mod tests {
         assert!(dockerfile.contains("rm -f /home/louis/l4d2/left4dead2/addons"));
         assert!(dockerfile.contains("mkdir -p"));
         assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/cfg"));
+        // Build the marker from the constant so a mutation of the Dockerfile
+        // line cannot rewrite the assertion too.
+        let ems_owner = format!("chown louis:louis {EMS_MOUNT}");
+        assert!(
+            dockerfile.contains(&ems_owner),
+            "a fresh ems volume must be writable by the game user"
+        );
         assert!(dockerfile.contains("USER louis"));
     }
 
@@ -1463,5 +1584,28 @@ mod tests {
         assert_ne!(addons_volume_name("default"), addons_volume_name("server2"));
         assert_eq!(cfg_volume_name("default"), "serverbox-cfg-default");
         assert_ne!(cfg_volume_name("default"), cfg_volume_name("server2"));
+        assert_eq!(ems_volume_name("default"), "serverbox-ems-default");
+        assert_ne!(ems_volume_name("default"), ems_volume_name("server2"));
+    }
+
+    #[test]
+    fn ems_sync_backs_up_then_replaces_the_volume() {
+        let script = ems_sync_script();
+        // Build the marker from parts so the mutation of the script does not
+        // also rewrite this assertion.
+        let backup_marker = format!("cp -a /dst/. {}", "/backup/");
+        assert!(
+            script.contains(&backup_marker),
+            "the current server ems must be backed up before it is replaced"
+        );
+        assert!(
+            script.contains("rm -rf /dst/*"),
+            "the sync is a full replace, not a merge"
+        );
+        assert!(
+            script.contains("cp -a /src/. /dst/"),
+            "the client ems must become the new content"
+        );
+        assert!(script.contains("chown -R louis:louis /dst"));
     }
 }
