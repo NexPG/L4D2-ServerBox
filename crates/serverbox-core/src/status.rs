@@ -24,11 +24,17 @@ pub struct QueryStatus {
 /// "did not start". Netcon is the authoritative fallback. The A2S probe is
 /// short so the fallback still fits inside the UI's status timeout.
 pub async fn query(address: SocketAddr) -> QueryStatus {
+    query_with_timeout(address, Duration::from_millis(500)).await
+}
+
+/// A2S query with an explicit timeout. The playit relay can add 150-400 ms,
+/// so its ping probe needs more than the local half-second budget.
+pub async fn query_with_timeout(address: SocketAddr, timeout: Duration) -> QueryStatus {
     let a2s = tokio::task::spawn_blocking(move || {
         let Ok(mut client) = A2SClient::new() else {
             return QueryStatus::default();
         };
-        if client.set_timeout(Duration::from_millis(500)).is_err() {
+        if client.set_timeout(timeout).is_err() {
             return QueryStatus::default();
         }
         let started = std::time::Instant::now();

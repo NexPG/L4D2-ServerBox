@@ -604,6 +604,27 @@ $cases = @(
         Why = 'the masked agent key must keep exactly the first and last four characters'
     },
     @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = '"/permissions/has_premium"'
+        Replace = '"/permissions/missing"'
+        Test = 'playit::tests::agent_status_reports_the_plan'
+        Why = 'the plan next to the agent key must come from the agent has_premium flag'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'Some(true) => "Premium"'
+        Replace = 'Some(true) => "Free"'
+        Test = 'tests::playit_plan_label_uses_the_agent_flag'
+        Why = 'a premium agent must show Premium, not Free'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'if ms <= 120 {'
+        Replace = 'if ms <= 121 {'
+        Test = 'tests::ping_colors_follow_the_green_yellow_red_thresholds'
+        Why = 'the Overview ping must turn yellow above 120 ms'
+    },
+    @{
         File = 'apps/desktop/src/main.rs'
         Find = 'format!("{used:.0} / {limit:.0} MB")'
         Replace = 'format!("{used:.0} MB")'

@@ -228,9 +228,17 @@ pub struct Tunnel {
     pub local_port: Option<u16>,
 }
 
+/// Everything the agent reports: tunnels plus the account plan. The login and
+/// email are not exposed by the agent key, only the account permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentStatus {
+    pub tunnels: Vec<Tunnel>,
+    pub has_premium: bool,
+}
+
 /// Parse `/v1/agents/rundata`. Disabled tunnels are kept so the UI can explain
 /// why there is no address instead of silently showing nothing.
-pub fn tunnels_from_reply(reply: ApiReply) -> Result<Vec<Tunnel>> {
+pub fn agent_status_from_reply(reply: ApiReply) -> Result<AgentStatus> {
     let value = match reply {
         ApiReply::Success(value) => value,
         ApiReply::Fail(value) => {
@@ -249,6 +257,10 @@ pub fn tunnels_from_reply(reply: ApiReply) -> Result<Vec<Tunnel>> {
             "playit did not return a tunnel list for this agent".into(),
         ));
     };
+    let has_premium = value
+        .pointer("/permissions/has_premium")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut tunnels = Vec::new();
     for item in list {
         let address = item
@@ -301,7 +313,15 @@ pub fn tunnels_from_reply(reply: ApiReply) -> Result<Vec<Tunnel>> {
             local_port,
         });
     }
-    Ok(tunnels)
+    Ok(AgentStatus {
+        tunnels,
+        has_premium,
+    })
+}
+
+/// Backwards-compatible helper for callers that only need the tunnel list.
+pub fn tunnels_from_reply(reply: ApiReply) -> Result<Vec<Tunnel>> {
+    Ok(agent_status_from_reply(reply)?.tunnels)
 }
 
 /// Why a tunnel cannot reach this server, if the origin is known.
@@ -467,15 +487,20 @@ where
     ))
 }
 
-/// Tunnel list for the account behind `secret`.
-pub async fn fetch_tunnels(secret: &str) -> Result<Vec<Tunnel>> {
+/// Tunnels and plan for the agent behind `secret`.
+pub async fn fetch_status(secret: &str) -> Result<AgentStatus> {
     if !secret_looks_valid(secret) {
         return Err(Error::InvalidInput(
             "connect playit.gg before loading tunnels".into(),
         ));
     }
     let reply = post("/v1/agents/rundata", json!({}), Some(secret)).await?;
-    tunnels_from_reply(reply)
+    agent_status_from_reply(reply)
+}
+
+/// Tunnel list for the account behind `secret`.
+pub async fn fetch_tunnels(secret: &str) -> Result<Vec<Tunnel>> {
+    Ok(fetch_status(secret).await?.tunnels)
 }
 
 /// Container name for the relay that belongs to this server.
@@ -685,6 +710,23 @@ mod tests {
             Some("192.168.1.90:27016")
         );
         assert_eq!(ipv4_address("not an address"), None);
+    }
+
+    #[test]
+    fn agent_status_reports_the_plan() {
+        let body =
+            r#"{"status":"success","data":{"tunnels":[],"permissions":{"has_premium":true}}}"#;
+        let status = agent_status_from_reply(parse_reply(body).unwrap()).unwrap();
+        assert!(status.has_premium);
+        assert!(status.tunnels.is_empty());
+
+        let body = r#"{"status":"success","data":{"tunnels":[]}}"#;
+        assert!(
+            !agent_status_from_reply(parse_reply(body).unwrap())
+                .unwrap()
+                .has_premium,
+            "a missing permissions block means the free plan"
+        );
     }
 
     #[test]

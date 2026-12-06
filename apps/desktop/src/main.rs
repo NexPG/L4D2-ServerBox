@@ -205,6 +205,7 @@ struct ServerBoxApp {
     playit_claim: Option<PlayitClaim>,
     playit_address: Option<String>,
     playit_tunnel_problem: Option<String>,
+    playit_plan: Option<bool>,
     playit_fetch_in_flight: Arc<AtomicBool>,
     last_playit_fetch: Instant,
     playit_fetch_error: String,
@@ -392,6 +393,7 @@ impl ServerBoxApp {
             playit_claim: None,
             playit_address: None,
             playit_tunnel_problem: None,
+            playit_plan: None,
             playit_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             last_playit_fetch: Instant::now() - Duration::from_secs(30),
             playit_fetch_error: String::new(),
@@ -613,12 +615,13 @@ impl ServerBoxApp {
                     },
                     async {
                         match playit_addr {
-                            Some(address) => {
-                                tokio::time::timeout(Duration::from_secs(1), status::query(address))
-                                    .await
-                                    .ok()
-                                    .and_then(|query| query.ping_ms)
-                            }
+                            Some(address) => tokio::time::timeout(
+                                Duration::from_secs(2),
+                                status::query_with_timeout(address, Duration::from_millis(1500)),
+                            )
+                            .await
+                            .ok()
+                            .and_then(|query| query.ping_ms),
                             None => None,
                         }
                     }
@@ -958,14 +961,6 @@ impl ServerBoxApp {
         });
     }
 
-    fn copy_to_clipboard(&mut self, ui: &egui::Ui, address: &str) {
-        if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(address.to_string());
-        }
-        ui.ctx().copy_text(address.to_string());
-        self.copy_toast = Some(Instant::now());
-    }
-
     /// Persist only the playit fields: this must never recreate the container
     /// or touch the game config.
     fn save_playit_settings(&mut self) -> Result<()> {
@@ -986,6 +981,7 @@ impl ServerBoxApp {
         self.profile.playit_enabled = true;
         self.playit_key_edit.clear();
         self.playit_tunnel_problem = None;
+        self.playit_plan = None;
         match self.save_playit_settings() {
             Ok(()) => {
                 self.playit_fetch_error.clear();
@@ -1144,6 +1140,7 @@ impl ServerBoxApp {
         self.profile.playit_enabled = false;
         self.playit_address = None;
         self.playit_tunnel_problem = None;
+        self.playit_plan = None;
         self.playit_key_edit.clear();
         if let Err(error) = self.save_playit_settings() {
             self.status = format!("Error: {error}");
@@ -1164,6 +1161,7 @@ impl ServerBoxApp {
         if !playit::secret_looks_valid(&self.profile.playit_secret) {
             self.playit_address = None;
             self.playit_tunnel_problem = None;
+            self.playit_plan = None;
             return;
         }
         if self.playit_fetch_in_flight.swap(true, Ordering::SeqCst) {
@@ -1177,37 +1175,44 @@ impl ServerBoxApp {
         let in_flight = self.playit_fetch_in_flight.clone();
         self.runtime.spawn(async move {
             let result =
-                tokio::time::timeout(Duration::from_secs(8), playit::fetch_tunnels(&secret)).await;
+                tokio::time::timeout(Duration::from_secs(8), playit::fetch_status(&secret)).await;
             let message = match result {
-                Ok(Ok(tunnels)) => match playit::preferred_tunnel(&tunnels) {
-                    Some(tunnel) => {
-                        // playit also publishes an AAAA record; the L4D2
-                        // client may try IPv6 first and never fall back. Give
-                        // it the A record so Copy always produces a working
-                        // address. DNS can block, so keep it off the runtime.
-                        let host_address = tunnel.address.clone();
-                        let fallback = tunnel.address.clone();
-                        let public = tokio::task::spawn_blocking(move || {
-                            playit::ipv4_address(&host_address)
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or(fallback);
-                        let address = format!("[playit-address] {public}");
-                        match playit::tunnel_target_problem(tunnel, expected_port) {
-                            Some(problem) => {
-                                let _ = tx.send(address);
-                                format!("[playit-tunnel-problem] {problem}")
-                            }
-                            None => {
-                                let _ = tx.send(address);
-                                "[playit-tunnel-ok]".to_string()
+                Ok(Ok(status)) => {
+                    let _ = tx.send(if status.has_premium {
+                        "[playit-plan] premium".to_string()
+                    } else {
+                        "[playit-plan] free".to_string()
+                    });
+                    match playit::preferred_tunnel(&status.tunnels) {
+                        Some(tunnel) => {
+                            // playit also publishes an AAAA record; the L4D2
+                            // client may try IPv6 first and never fall back. Give
+                            // it the A record so Copy always produces a working
+                            // address. DNS can block, so keep it off the runtime.
+                            let host_address = tunnel.address.clone();
+                            let fallback = tunnel.address.clone();
+                            let public = tokio::task::spawn_blocking(move || {
+                                playit::ipv4_address(&host_address)
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .unwrap_or(fallback);
+                            let address = format!("[playit-address] {public}");
+                            match playit::tunnel_target_problem(tunnel, expected_port) {
+                                Some(problem) => {
+                                    let _ = tx.send(address);
+                                    format!("[playit-tunnel-problem] {problem}")
+                                }
+                                None => {
+                                    let _ = tx.send(address);
+                                    "[playit-tunnel-ok]".to_string()
+                                }
                             }
                         }
+                        None => "[playit-no-tunnel]".to_string(),
                     }
-                    None => "[playit-no-tunnel]".to_string(),
-                },
+                }
                 Ok(Err(error)) => format!("[playit-fetch-error] {error}"),
                 Err(_) => "[playit-fetch-error] playit did not answer".to_string(),
             };
@@ -1334,6 +1339,7 @@ impl ServerBoxApp {
         self.playit_claim = None;
         self.playit_address = None;
         self.playit_tunnel_problem = None;
+        self.playit_plan = None;
         self.playit_key_edit.clear();
         self.playit_fetch_error.clear();
         self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
@@ -1575,6 +1581,10 @@ impl ServerBoxApp {
             if let Some(error) = claim_payload(&message, "[playit-error] ", &self.profile.id) {
                 self.playit_claim = None;
                 self.status = format!("Error: playit setup failed: {error}");
+                continue;
+            }
+            if let Some(plan) = message.strip_prefix("[playit-plan] ") {
+                self.playit_plan = Some(plan.trim() == "premium");
                 continue;
             }
             if let Some(address) = message.strip_prefix("[playit-address] ") {
@@ -2940,62 +2950,19 @@ impl ServerBoxApp {
                                 .wrap(),
                         );
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("LAN").small().color(MUTED));
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(&lan_address)
-                                    .monospace()
-                                    .size(15.0)
-                                    .strong(),
+                        ui.scope(|ui| {
+                            // Keep the ping column next to the addresses instead
+                            // of stretching it under the action buttons.
+                            ui.set_max_width(380.0);
+                            address_grid(
+                                ui,
+                                &lan_address,
+                                self.snapshot.lan_ping_ms,
+                                playit_address
+                                    .as_deref()
+                                    .map(|address| (address, self.snapshot.playit_ping_ms)),
                             );
-                            if ui.small_button("Copy").clicked() {
-                                self.copy_to_clipboard(ui, &lan_address);
-                            }
-                            if let Some(ping) = self.snapshot.lan_ping_ms {
-                                ui.add_space(6.0);
-                                let tint = if ping > 30 { WARNING } else { SUCCESS };
-                                ui.label(
-                                    egui::RichText::new(format!("{ping} ms"))
-                                        .small()
-                                        .color(tint),
-                                )
-                                .on_hover_text(
-                                    "A2S round trip to the LAN address. On the same PC the network part is tiny, so this is mostly server tick time.",
-                                );
-                            }
                         });
-                        if let Some(playit) = playit_address.as_deref() {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("playit.gg").small().color(SUCCESS))
-                                    .on_hover_text(format!(
-                                        "On playit.gg use the same local port as the server: {}.",
-                                        self.profile.port
-                                    ));
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(playit)
-                                        .monospace()
-                                        .size(15.0)
-                                        .strong(),
-                                );
-                                if ui.small_button("Copy").clicked() {
-                                    self.copy_to_clipboard(ui, playit);
-                                }
-                                if let Some(ping) = self.snapshot.playit_ping_ms {
-                                    ui.add_space(6.0);
-                                    let tint = if ping > 150 { WARNING } else { SUCCESS };
-                                    ui.label(
-                                        egui::RichText::new(format!("{ping} ms"))
-                                            .small()
-                                            .color(tint),
-                                    )
-                                    .on_hover_text(
-                                        "A2S round trip through the playit relay. A friend's real ping also includes their own last mile.",
-                                    );
-                                }
-                            });
-                        }
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -3007,13 +2974,6 @@ impl ServerBoxApp {
                             {
                                 self.port_popup = true;
                                 self.port_edit = self.profile.port.to_string();
-                            }
-                            if self
-                                .copy_toast
-                                .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
-                            {
-                                ui.add_space(6.0);
-                                ui.colored_label(SUCCESS, "Copied");
                             }
                         });
                     });
@@ -3657,40 +3617,43 @@ impl ServerBoxApp {
             page_header(
                 ui,
                 "Internet access",
-                "Publish the server without router port forwarding.",
+                "Let friends connect using the playit.gg address.",
             );
             self.playit_setup_card(ui);
             ui.add_space(12.0);
             card(ui, |ui| {
                 section_label(ui, "How it works");
                 ui.add_space(6.0);
-                ui.columns(3, |columns| {
-                    for (index, column) in columns.iter_mut().enumerate() {
-                        let (title, body) = match index {
-                            0 => (
-                                "1. Connect playit.gg",
-                                "Approve the agent in your browser. The app stores only the agent key, never your password.",
-                            ),
-                            1 => (
-                                "2. Create a tunnel",
-                                "On playit.gg: Left 4 Dead 2, UDP, local port 27016 (the same port as the Server tab), local address localhost.",
-                            ),
-                            _ => (
-                                "3. Start the server",
-                                "The relay starts with it. Copy the public address and send it to friends.",
-                            ),
-                        };
-                        column.label(egui::RichText::new(title).strong().size(12.5));
-                        column.add(
-                            egui::Label::new(egui::RichText::new(body).size(11.0).color(MUTED))
-                                .wrap(),
-                        );
-                    }
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 64.0;
+                    ui.columns(3, |columns| {
+                        for (index, column) in columns.iter_mut().enumerate() {
+                            let (title, body) = match index {
+                                0 => (
+                                    "1. Connect playit.gg",
+                                    "Approve the agent in your browser. The app stores only the agent key, never your password.",
+                                ),
+                                1 => (
+                                    "2. Create a tunnel",
+                                    "On playit.gg: Left 4 Dead 2, UDP, use the same local port as the Server tab, local address localhost.",
+                                ),
+                                _ => (
+                                    "3. Start the server",
+                                    "The relay starts with it. Copy the public address and send it to friends.",
+                                ),
+                            };
+                            column.label(egui::RichText::new(title).strong().size(12.5));
+                            column.add(
+                                egui::Label::new(egui::RichText::new(body).size(11.0).color(MUTED))
+                                    .wrap(),
+                            );
+                        }
+                    });
                 });
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "No port forwarding and no public IP needed. Works behind CGNAT and with a dynamic IP; the playit address does not change.",
+                        "Works behind CGNAT and with a dynamic IP; the playit address does not change.",
                     )
                     .size(11.5)
                     .color(SUCCESS),
@@ -3767,12 +3730,9 @@ impl ServerBoxApp {
                 ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!(
-                            "On playit.gg use the same local port as this server: {}.",
-                            self.profile.port
-                        ))
-                        .size(10.5)
-                        .color(MUTED),
+                        egui::RichText::new("On playit.gg use the same local port as this server.")
+                            .size(10.5)
+                            .color(MUTED),
                     )
                     .wrap(),
                 );
@@ -3801,8 +3761,6 @@ impl ServerBoxApp {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_label(ui, "playit.gg");
-                ui.add_space(6.0);
-                badge(ui, "no port forwarding", SCRIPT);
                 right_aligned(ui, |ui| {
                     external_link(self, ui, "Create a tunnel", playit::DASHBOARD_URL);
                 });
@@ -3811,7 +3769,7 @@ impl ServerBoxApp {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Publish the server without router port forwarding. playit.gg relays the game through its own network, so friends only need the address below.",
+                        "This service lets friends connect using the address shown below. In the game console, type connect and then that address.",
                     )
                     .size(11.5)
                     .color(MUTED),
@@ -3897,10 +3855,9 @@ impl ServerBoxApp {
                     ui.add_space(6.0);
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!(
-                                "After approval, create a Left 4 Dead 2 tunnel in playit.gg with the same port as this server ({}), local address localhost.",
-                                self.profile.port
-                            ))
+                            egui::RichText::new(
+                                "After approval, create a Left 4 Dead 2 tunnel in playit.gg with the same local port as this server, local address localhost.",
+                            )
                             .size(11.0)
                             .color(MUTED),
                         )
@@ -3968,10 +3925,9 @@ impl ServerBoxApp {
             } else if agent_running {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!(
-                            "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {} (the same as the server), local address localhost. The public address will appear here automatically.",
-                            self.profile.port
-                        ))
+                        egui::RichText::new(
+                            "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: use the same local port as the server, local address localhost. The public address will appear here automatically.",
+                        )
                         .size(11.5)
                         .color(MUTED),
                     )
@@ -3980,10 +3936,9 @@ impl ServerBoxApp {
             } else {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!(
-                            "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, the same as the server, local address localhost), then start the server. The public address appears here automatically.",
-                            self.profile.port
-                        ))
+                        egui::RichText::new(
+                            "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, use the same local port as the server, local address localhost), then start the server. The public address appears here automatically.",
+                        )
                         .size(11.5)
                         .color(MUTED),
                     )
@@ -4041,15 +3996,24 @@ impl ServerBoxApp {
                             self.playit_disconnect();
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Agent key: {}",
-                            mask_secret(&self.profile.playit_secret)
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Agent key: {}",
+                                mask_secret(&self.profile.playit_secret)
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(16.0);
+                        let plan = plan_label(connected, self.playit_plan);
+                        ui.label(
+                            egui::RichText::new(format!("Plan: {plan}"))
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
                 });
         });
     }
@@ -5569,6 +5533,83 @@ fn copy_endpoint(ip: &str, port: u16) -> String {
     format!("{ip}:{port}")
 }
 
+/// Green up to 120 ms, yellow up to 230 ms, red above that.
+fn ping_color(ms: u32) -> egui::Color32 {
+    if ms <= 120 {
+        SUCCESS
+    } else if ms <= 230 {
+        WARNING
+    } else {
+        DANGER
+    }
+}
+
+/// The playit plan shown next to the masked agent key. The agent answers with
+/// `has_premium`; until that reply arrives there is no reliable plan to show.
+fn plan_label(connected: bool, plan: Option<bool>) -> &'static str {
+    if !connected {
+        return "—";
+    }
+    match plan {
+        Some(true) => "Premium",
+        Some(false) => "Free",
+        None => "—",
+    }
+}
+
+/// One aligned address line: [badge]  address  ping. The caller lays the rows
+/// out in a grid so both columns line up.
+fn address_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: egui::Color32,
+    address: &str,
+    ping: Option<u32>,
+) {
+    badge(ui, label, color);
+    ui.label(egui::RichText::new(address).monospace().size(15.0).strong());
+    ui.with_layout(
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| match ping {
+            Some(ms) => {
+                ui.label(
+                    egui::RichText::new(format!("{ms} ms"))
+                        .small()
+                        .color(ping_color(ms)),
+                )
+                .on_hover_text(
+                    "A2S round trip. LAN is mostly server tick; playit includes the relay path.",
+                );
+            }
+            None => {
+                ui.label(egui::RichText::new("—").small().color(MUTED))
+                    .on_hover_text("Waiting for an A2S reply.");
+            }
+        },
+    );
+}
+
+/// LAN and playit rows in one grid, so the addresses start in the same column
+/// and the pings line up under each other.
+fn address_grid(
+    ui: &mut egui::Ui,
+    lan_address: &str,
+    lan_ping: Option<u32>,
+    playit: Option<(&str, Option<u32>)>,
+) {
+    egui::Grid::new("overview_addresses")
+        .num_columns(3)
+        .spacing([16.0, 6.0])
+        .show(ui, |ui| {
+            address_row(ui, "LAN", SUCCESS, lan_address, lan_ping);
+            ui.end_row();
+            if let Some((address, ping)) = playit {
+                address_row(ui, "playit.gg", SCRIPT, address, ping);
+                ui.end_row();
+            }
+        });
+}
+
 /// Statistics are only refreshed while the utility window is actually in front
 /// of the user. A fullscreen game or a minimized window pauses all polling.
 fn window_active(focused: bool, minimized: bool, occluded: bool) -> bool {
@@ -6074,13 +6115,14 @@ impl eframe::App for ServerBoxApp {
             self.last_snapshot = Instant::now() - Duration::from_secs(10);
             self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
         }
-        let active = ui.ctx().input(|input| {
-            window_active(
-                input.focused,
-                input.viewport().minimized.unwrap_or(false),
-                input.viewport().occluded.unwrap_or(false),
-            )
-        });
+        let active = std::env::var("SERVERBOX_FORCE_ACTIVE").is_ok()
+            || ui.ctx().input(|input| {
+                window_active(
+                    input.focused,
+                    input.viewport().minimized.unwrap_or(false),
+                    input.viewport().occluded.unwrap_or(false),
+                )
+            });
         // Pick up addons that appeared while a title batch was running, and
         // honour the retry backoff after a failed Steam request.
         if active
@@ -7029,6 +7071,23 @@ mod tests {
     #[test]
     fn copy_endpoint_includes_ip_and_port() {
         assert_eq!(copy_endpoint("10.81.135.230", 27015), "10.81.135.230:27015");
+    }
+
+    #[test]
+    fn playit_plan_label_uses_the_agent_flag() {
+        assert_eq!(plan_label(true, Some(true)), "Premium");
+        assert_eq!(plan_label(true, Some(false)), "Free");
+        assert_eq!(plan_label(true, None), "—");
+        assert_eq!(plan_label(false, Some(true)), "—");
+    }
+
+    #[test]
+    fn ping_colors_follow_the_green_yellow_red_thresholds() {
+        assert_eq!(ping_color(0), SUCCESS);
+        assert_eq!(ping_color(120), SUCCESS);
+        assert_eq!(ping_color(121), WARNING);
+        assert_eq!(ping_color(230), WARNING);
+        assert_eq!(ping_color(231), DANGER);
     }
 
     #[test]
