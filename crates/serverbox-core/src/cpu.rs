@@ -119,13 +119,19 @@ pub fn manual_cpuset(set: &str, cores: u32, entries: &[CpuCore]) -> Option<Strin
     Some(normalized)
 }
 
-/// Normalize Docker's CPU percent (100 % per host thread) to the share of the
-/// threads this server is allowed to use.
-pub fn normalize_cpu_percent(raw: f32, host_threads: u32, allowed_threads: u32) -> f32 {
-    if host_threads == 0 || allowed_threads == 0 {
-        return raw;
+/// Convert Docker's CPU percent to the share of the threads allocated to this
+/// server.
+///
+/// Docker reports 100 % per core, so its maximum is `host_threads * 100`
+/// (for example 1600 % on a 16-thread PC). A reading of 60 % therefore means
+/// 0.6 of one core; with 4 allocated threads that is `60 / 4 = 15 %` of the
+/// server's CPU allowance. Dividing by the host thread count and multiplying
+/// by the allowance only happens to work when `allowed^2 == host`.
+pub fn normalize_cpu_percent(raw: f32, limit_threads: u32) -> f32 {
+    if limit_threads == 0 {
+        return 0.0;
     }
-    raw / host_threads as f32 * allowed_threads as f32
+    (raw / limit_threads as f32).clamp(0.0, 100.0)
 }
 
 /// Logical threads the profile may use (manual cpuset or automatic cores).
@@ -561,11 +567,20 @@ mod tests {
     }
 
     #[test]
-    fn cpu_percent_is_normalized_to_the_allowed_threads() {
-        assert_eq!(normalize_cpu_percent(160.0, 16, 4), 40.0);
-        assert_eq!(normalize_cpu_percent(40.0, 16, 4), 10.0);
-        assert_eq!(normalize_cpu_percent(100.0, 8, 8), 100.0);
-        assert_eq!(normalize_cpu_percent(50.0, 0, 4), 50.0);
+    fn cpu_percent_is_normalized_to_the_allocated_threads() {
+        // Docker's 60 % means 0.6 of one core. With 4 allocated threads that
+        // is 15 % of the allowance; with 8 it is 7.5 %.
+        assert_eq!(normalize_cpu_percent(60.0, 4), 15.0);
+        assert_eq!(normalize_cpu_percent(60.0, 8), 7.5);
+        assert_eq!(normalize_cpu_percent(160.0, 4), 40.0);
+        assert_eq!(normalize_cpu_percent(40.0, 4), 10.0);
+        assert_eq!(normalize_cpu_percent(100.0, 8), 12.5);
+        assert_eq!(
+            normalize_cpu_percent(500.0, 4),
+            100.0,
+            "a burst over the quota must not show more than 100 %"
+        );
+        assert_eq!(normalize_cpu_percent(50.0, 0), 0.0);
     }
 
     #[test]

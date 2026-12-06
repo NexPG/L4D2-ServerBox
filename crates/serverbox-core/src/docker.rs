@@ -829,9 +829,32 @@ impl DockerClient {
         self.remove_if_exists(&name).await
     }
 
+    /// CPU threads the container is actually allowed to use.
+    ///
+    /// Reads the real Docker limit instead of trusting the saved profile: a
+    /// profile edited without a recreate must not distort the CPU percentage.
+    pub async fn cpu_limit_threads(&self, name: &str) -> Result<Option<u32>> {
+        let info = self.inner.inspect_container(name, None).await?;
+        let Some(host) = info.host_config else {
+            return Ok(None);
+        };
+        if let Some(nano) = host.nano_cpus
+            && nano > 0
+        {
+            let threads = (nano as u64).div_ceil(1_000_000_000).max(1) as u32;
+            return Ok(Some(threads));
+        }
+        if let Some(set) = host.cpuset_cpus
+            && !set.trim().is_empty()
+        {
+            return Ok(Some(set.split(',').count() as u32));
+        }
+        Ok(None)
+    }
+
     /// One-shot resource sample. CPU is an approximation based on the Docker
     /// cumulative counters; it is intentionally displayed as approximate.
-    pub async fn resource_stats(&self, name: &str, allowed_threads: u32) -> Result<ResourceStats> {
+    pub async fn resource_stats(&self, name: &str, limit_threads: u32) -> Result<ResourceStats> {
         let options = StatsOptionsBuilder::default()
             .stream(false)
             .one_shot(true)
@@ -873,11 +896,7 @@ impl DockerClient {
             let cpu_delta = total_now.checked_sub(total_before)?;
             let cores = current.online_cpus.unwrap_or(1) as f64;
             let raw = ((cpu_delta as f64 / system_delta as f64) * cores * 100.0) as f32;
-            Some(crate::cpu::normalize_cpu_percent(
-                raw,
-                num_cpus::get() as u32,
-                allowed_threads,
-            ))
+            Some(crate::cpu::normalize_cpu_percent(raw, limit_threads))
         })();
 
         Ok(ResourceStats {

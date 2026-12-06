@@ -68,8 +68,10 @@ struct Snapshot {
     install: Option<(u64, u64)>,
     published_port: Option<u16>,
     crash: bool,
-    /// A2S round trip to the local server, in milliseconds.
-    ping_ms: Option<u32>,
+    /// A2S round trip to the LAN address, in milliseconds.
+    lan_ping_ms: Option<u32>,
+    /// A2S round trip through the playit relay, when the tunnel is live.
+    playit_ping_ms: Option<u32>,
     /// `sv_tickrate` reported by the running server.
     tickrate: Option<u8>,
     /// `mp_gamemode` reported by the running server.
@@ -217,6 +219,8 @@ struct ServerBoxApp {
     snapshot: Snapshot,
     snapshot_ready: bool,
     last_snapshot: Instant,
+    /// Last tab whose statistics were shown; a tab switch forces a refresh.
+    last_tab: Tab,
     /// Guards against overlapping Docker/RCON snapshot jobs when the UI asks
     /// for a fresh sample faster than the previous one can finish.
     snapshot_in_flight: Arc<AtomicBool>,
@@ -403,6 +407,7 @@ impl ServerBoxApp {
             snapshot: Snapshot::default(),
             snapshot_ready: false,
             last_snapshot: Instant::now() - Duration::from_secs(5),
+            last_tab: Tab::Dashboard,
             snapshot_in_flight: Arc::new(AtomicBool::new(false)),
         };
         app.players_edit = app.profile.max_players.to_string();
@@ -477,7 +482,7 @@ impl ServerBoxApp {
             && self.playit_tunnel_problem.is_none()
     }
 
-    fn refresh_snapshot(&mut self) {
+    fn refresh_snapshot(&mut self, full: bool) {
         let stx = self.stx.clone();
         let repaint = self.repaint.clone();
         if !self.docker_ok {
@@ -497,6 +502,11 @@ impl ServerBoxApp {
         let rcon_password = self.profile.rcon_password.clone();
         let allowed_threads = serverbox_core::cpu::allowed_threads_for(&self.profile);
         let playit_profile = self.profile.clone();
+        let playit_enabled = self.profile.playit_enabled;
+        let playit_address = self.playit_address.clone();
+        let lan_ip = self.ip.clone();
+        let previous = self.snapshot.clone();
+        let fallback = previous.clone();
         let in_flight = self.snapshot_in_flight.clone();
         self.runtime.spawn(async move {
             let snapshot = tokio::time::timeout(Duration::from_secs(8), async {
@@ -512,10 +522,54 @@ impl ServerBoxApp {
                 } else {
                     "not created".to_string()
                 };
+                let playit_state = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    docker.playit_state(&playit_profile),
+                )
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .unwrap_or_else(|| "unknown".to_string());
+
+                // The Server and Internet pages only need the container state.
+                // Skipping CPU, A2S and RCON there keeps the app quiet when the
+                // user is not looking at the Overview statistics.
+                if !full {
+                    let running = state == "running";
+                    let mut snapshot = previous;
+                    snapshot.created = created;
+                    snapshot.state = state;
+                    snapshot.playit_state = playit_state;
+                    snapshot.scan_ok = true;
+                    if !running {
+                        snapshot.resources = ResourceStats::default();
+                        snapshot.query = QueryStatus::default();
+                        snapshot.install = None;
+                        snapshot.crash = false;
+                        snapshot.lan_ping_ms = None;
+                        snapshot.playit_ping_ms = None;
+                        snapshot.tickrate = None;
+                        snapshot.live_mode = None;
+                        snapshot.live_difficulty = None;
+                        snapshot.steam_stall = false;
+                    }
+                    return snapshot;
+                }
+
+                let cpu_limit = if created {
+                    tokio::time::timeout(Duration::from_secs(2), docker.cpu_limit_threads(&name))
+                        .await
+                        .ok()
+                        .and_then(|result| result.ok())
+                        .flatten()
+                } else {
+                    None
+                };
+                let limit_threads = cpu_limit.unwrap_or(allowed_threads);
                 let resources = if created {
                     tokio::time::timeout(
                         Duration::from_secs(3),
-                        docker.resource_stats(&name, allowed_threads),
+                        docker.resource_stats(&name, limit_threads),
                     )
                     .await
                     .ok()
@@ -524,18 +578,52 @@ impl ServerBoxApp {
                 } else {
                     ResourceStats::default()
                 };
-                let mut ping_ms: Option<u32> = None;
-                let query = match format!("127.0.0.1:{port}").parse() {
-                    Ok(address) => {
-                        let query =
-                            tokio::time::timeout(Duration::from_secs(4), status::query(address))
-                                .await
-                                .unwrap_or_default();
-                        ping_ms = query.ping_ms;
-                        query
+
+                let local_addr = format!("127.0.0.1:{port}").parse().ok();
+                let lan_addr = format!("{lan_ip}:{port}").parse().ok();
+                let playit_addr =
+                    if playit_enabled && state == "running" && playit_state == "running" {
+                        playit_address
+                            .as_deref()
+                            .and_then(|value| value.parse().ok())
+                    } else {
+                        None
+                    };
+                let (query, lan_ping_ms, playit_ping_ms) = tokio::join!(
+                    async {
+                        match local_addr {
+                            Some(address) => {
+                                tokio::time::timeout(Duration::from_secs(4), status::query(address))
+                                    .await
+                                    .unwrap_or_default()
+                            }
+                            None => QueryStatus::default(),
+                        }
+                    },
+                    async {
+                        match lan_addr {
+                            Some(address) => {
+                                tokio::time::timeout(Duration::from_secs(1), status::query(address))
+                                    .await
+                                    .ok()
+                                    .and_then(|query| query.ping_ms)
+                            }
+                            None => None,
+                        }
+                    },
+                    async {
+                        match playit_addr {
+                            Some(address) => {
+                                tokio::time::timeout(Duration::from_secs(1), status::query(address))
+                                    .await
+                                    .ok()
+                                    .and_then(|query| query.ping_ms)
+                            }
+                            None => None,
+                        }
                     }
-                    Err(_) => QueryStatus::default(),
-                };
+                );
+
                 // Logs are only needed while the map is not up (Steam stall /
                 // install progress). Fetching them for a busy server slows the
                 // whole snapshot and makes the Overview go stale.
@@ -593,14 +681,6 @@ impl ServerBoxApp {
                 } else {
                     None
                 };
-                let playit_state = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    docker.playit_state(&playit_profile),
-                )
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-                .unwrap_or_else(|| "unknown".to_string());
                 Snapshot {
                     state,
                     created,
@@ -609,7 +689,8 @@ impl ServerBoxApp {
                     install,
                     published_port,
                     crash,
-                    ping_ms,
+                    lan_ping_ms,
+                    playit_ping_ms,
                     tickrate,
                     live_mode,
                     live_difficulty,
@@ -619,7 +700,7 @@ impl ServerBoxApp {
                 }
             })
             .await
-            .unwrap_or_default();
+            .unwrap_or(fallback);
             let _ = stx.send(snapshot);
             in_flight.store(false, Ordering::SeqCst);
             if let Some(ctx) = repaint {
@@ -1563,6 +1644,10 @@ impl ServerBoxApp {
                 && self.pending_action.as_deref() == Some(label)
             {
                 self.pending_action = None;
+                // Refresh the state once the action finishes, even on a page
+                // without periodic statistics.
+                self.last_snapshot = Instant::now() - Duration::from_secs(10);
+                self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
                 if matches!(label, "start" | "restart" | "create" | "recreate")
                     && !message.contains("Error:")
                 {
@@ -2867,6 +2952,18 @@ impl ServerBoxApp {
                             if ui.small_button("Copy").clicked() {
                                 self.copy_to_clipboard(ui, &lan_address);
                             }
+                            if let Some(ping) = self.snapshot.lan_ping_ms {
+                                ui.add_space(6.0);
+                                let tint = if ping > 30 { WARNING } else { SUCCESS };
+                                ui.label(
+                                    egui::RichText::new(format!("{ping} ms"))
+                                        .small()
+                                        .color(tint),
+                                )
+                                .on_hover_text(
+                                    "A2S round trip to the LAN address. On the same PC the network part is tiny, so this is mostly server tick time.",
+                                );
+                            }
                         });
                         if let Some(playit) = playit_address.as_deref() {
                             ui.horizontal(|ui| {
@@ -2885,6 +2982,18 @@ impl ServerBoxApp {
                                 if ui.small_button("Copy").clicked() {
                                     self.copy_to_clipboard(ui, playit);
                                 }
+                                if let Some(ping) = self.snapshot.playit_ping_ms {
+                                    ui.add_space(6.0);
+                                    let tint = if ping > 150 { WARNING } else { SUCCESS };
+                                    ui.label(
+                                        egui::RichText::new(format!("{ping} ms"))
+                                            .small()
+                                            .color(tint),
+                                    )
+                                    .on_hover_text(
+                                        "A2S round trip through the playit relay. A friend's real ping also includes their own last mile.",
+                                    );
+                                }
                             });
                         }
                         ui.add_space(4.0);
@@ -2898,18 +3007,6 @@ impl ServerBoxApp {
                             {
                                 self.port_popup = true;
                                 self.port_edit = self.profile.port.to_string();
-                            }
-                            if let Some(ping) = self.snapshot.ping_ms {
-                                ui.add_space(8.0);
-                                let (text, tint) = if ping > 5 {
-                                    (format!("response {ping} ms"), WARNING)
-                                } else {
-                                    (format!("response {ping} ms"), SUCCESS)
-                                };
-                                ui.label(egui::RichText::new(text).small().color(tint))
-                                    .on_hover_text(
-                                        "A2S round trip: two network trips plus the server's own frame time. Locally the network part is under 1 ms, so this is mostly server tick time.",
-                                    );
                             }
                             if self
                                 .copy_toast
@@ -3113,7 +3210,7 @@ impl ServerBoxApp {
                 "The tickrate the server runs with (sv_tickrate). The client's net_graph can show 101-105 because it measures timing jitter, not a different tickrate.",
             );
             stat_tile(ui, width, "CPU", &cpu, MUTED).on_hover_text(
-                "Share of the CPU threads allowed for this server (the cpuset), not of the whole PC.",
+                "Share of the CPU threads allocated to this server. 100% means every allocated thread is busy; one full thread out of four shows 25%.",
             );
             stat_tile(ui, width, "RAM", &ram, MUTED);
         });
@@ -5471,6 +5568,12 @@ fn copy_endpoint(ip: &str, port: u16) -> String {
     format!("{ip}:{port}")
 }
 
+/// Statistics are only refreshed while the utility window is actually in front
+/// of the user. A fullscreen game or a minimized window pauses all polling.
+fn window_active(focused: bool, minimized: bool, occluded: bool) -> bool {
+    focused && !minimized && !occluded
+}
+
 /// The Overview always shows the LAN address and adds the playit address only
 /// while the optional tunnel is actually live. playit can hand out a different
 /// address between sessions, so a cached address must not be shown early.
@@ -5951,16 +6054,31 @@ impl eframe::App for ServerBoxApp {
                 )));
         }
         self.drain_messages();
+        // A tab switch always refreshes the state once, even when the periodic
+        // statistics are paused on that page.
+        if self.tab != self.last_tab {
+            self.last_tab = self.tab;
+            self.last_snapshot = Instant::now() - Duration::from_secs(10);
+            self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
+        }
+        let active = ui.ctx().input(|input| {
+            window_active(
+                input.focused,
+                input.viewport().minimized.unwrap_or(false),
+                input.viewport().occluded.unwrap_or(false),
+            )
+        });
         // Pick up addons that appeared while a title batch was running, and
         // honour the retry backoff after a failed Steam request.
-        if !self.titles_loading
+        if active
+            && !self.titles_loading
             && Instant::now() >= self.title_retry_after
             && self.last_title_check.elapsed() >= Duration::from_secs(5)
         {
             self.last_title_check = Instant::now();
             self.load_addon_titles();
         }
-        if self.last_docker_check.elapsed() > Duration::from_secs(15) {
+        if active && self.last_docker_check.elapsed() > Duration::from_secs(15) {
             self.last_docker_check = Instant::now();
             let tx = self.tx.clone();
             let repaint = ui.ctx().clone();
@@ -5979,12 +6097,25 @@ impl eframe::App for ServerBoxApp {
                 repaint.request_repaint();
             });
         }
-        if self.last_snapshot.elapsed() > Duration::from_secs(2) {
-            self.refresh_snapshot();
+        if active {
+            let full = self.tab == Tab::Dashboard;
+            let interval = if full {
+                Some(Duration::from_secs(2))
+            } else if matches!(self.tab, Tab::Containers | Tab::Internet) {
+                Some(Duration::from_secs(5))
+            } else {
+                None
+            };
+            if let Some(interval) = interval
+                && self.last_snapshot.elapsed() > interval
+            {
+                self.refresh_snapshot(full);
+            }
         }
         // The public tunnel address changes only when the user edits the
         // tunnel, so a slow refresh is enough. Do not poll while no key exists.
-        if self.last_playit_fetch.elapsed() > Duration::from_secs(20)
+        if active
+            && self.last_playit_fetch.elapsed() > Duration::from_secs(20)
             && playit::secret_looks_valid(&self.profile.playit_secret)
             && (self.snapshot.state == "running"
                 || matches!(self.tab, Tab::Containers | Tab::Internet)
@@ -6885,6 +7016,17 @@ mod tests {
     #[test]
     fn copy_endpoint_includes_ip_and_port() {
         assert_eq!(copy_endpoint("10.81.135.230", 27015), "10.81.135.230:27015");
+    }
+
+    #[test]
+    fn stats_pause_when_the_window_is_not_in_front() {
+        assert!(window_active(true, false, false));
+        assert!(
+            !window_active(false, false, false),
+            "an unfocused window (fullscreen game, alt-tab) must pause polling"
+        );
+        assert!(!window_active(true, true, false), "minimized window");
+        assert!(!window_active(true, false, true), "fully occluded window");
     }
 
     #[test]

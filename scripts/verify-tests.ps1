@@ -211,10 +211,17 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/cpu.rs'
-        Find = 'raw / host_threads as f32 * allowed_threads as f32'
+        Find = 'raw / limit_threads as f32'
         Replace = 'raw'
-        Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allowed_threads'
-        Why = 'Docker CPU percent must be scaled to the server thread count'
+        Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allocated_threads'
+        Why = 'Docker CPU percent must be divided by the allocated thread count'
+    },
+    @{
+        File = 'crates/serverbox-core/src/cpu.rs'
+        Find = '.clamp(0.0, 100.0)'
+        Replace = '.clamp(0.0, 200.0)'
+        Test = 'cpu::tests::cpu_percent_is_normalized_to_the_allocated_threads'
+        Why = 'CPU usage of the allocated threads must be capped at 100 percent'
     },
     @{
         File = 'apps/desktop/src/main.rs'
@@ -595,6 +602,13 @@ $cases = @(
         Replace = '&secret[..2]'
         Test = 'tests::playit_secret_is_masked'
         Why = 'the masked agent key must keep exactly the first and last four characters'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'focused && !minimized && !occluded'
+        Replace = 'focused'
+        Test = 'tests::stats_pause_when_the_window_is_not_in_front'
+        Why = 'minimized and fully occluded windows must pause statistics polling'
     },
     @{
         File = 'apps/desktop/src/main.rs'
