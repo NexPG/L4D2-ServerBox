@@ -2861,7 +2861,11 @@ impl ServerBoxApp {
                         });
                         if let Some(playit) = playit_address.as_deref() {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("playit.gg").small().color(SUCCESS));
+                                ui.label(egui::RichText::new("playit.gg").small().color(SUCCESS))
+                                    .on_hover_text(format!(
+                                        "On playit.gg use the same local port as the server: {}.",
+                                        self.profile.port
+                                    ));
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(playit)
@@ -3579,7 +3583,7 @@ impl ServerBoxApp {
                             ),
                             1 => (
                                 "2. Create a tunnel",
-                                "On playit.gg: Left 4 Dead 2, UDP, local port 27016, local address localhost.",
+                                "On playit.gg: Left 4 Dead 2, UDP, local port 27016 (the same port as the Server tab), local address localhost.",
                             ),
                             _ => (
                                 "3. Start the server",
@@ -3669,6 +3673,20 @@ impl ServerBoxApp {
                     ui.label(egui::RichText::new(format!("connect {address}")).monospace());
                 }
             });
+            if connected {
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "On playit.gg use the same local port as this server: {}.",
+                            self.profile.port
+                        ))
+                        .size(10.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            }
             if !connected {
                 ui.add_space(6.0);
                 if ui.add(primary_button("Connect playit.gg")).clicked() {
@@ -3790,7 +3808,7 @@ impl ServerBoxApp {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(format!(
-                                "After approval, create a Left 4 Dead 2 tunnel once in playit.gg: local port {}, local address localhost.",
+                                "After approval, create a Left 4 Dead 2 tunnel in playit.gg with the same port as this server ({}), local address localhost.",
                                 self.profile.port
                             ))
                             .size(11.0)
@@ -3860,7 +3878,7 @@ impl ServerBoxApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {}, local address localhost. The public address will appear here automatically.",
+                            "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {} (the same as the server), local address localhost. The public address will appear here automatically.",
                             self.profile.port
                         ))
                         .size(11.5)
@@ -3872,7 +3890,7 @@ impl ServerBoxApp {
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(format!(
-                            "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, local address localhost), then start the server. The public address appears here automatically.",
+                            "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, the same as the server, local address localhost), then start the server. The public address appears here automatically.",
                             self.profile.port
                         ))
                         .size(11.5)
