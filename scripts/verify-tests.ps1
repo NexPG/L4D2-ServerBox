@@ -612,6 +612,20 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = 'PollAction::Wait(interval - elapsed)'
+        Replace = 'PollAction::Wait(Duration::ZERO)'
+        Test = 'tests::stats_poll_runs_at_a_steady_interval'
+        Why = 'the poll must schedule a wakeup instead of sleeping until the next input event'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'format!("{value:.1}%")'
+        Replace = 'format!("{value:.0}%")'
+        Test = 'tests::cpu_tile_keeps_one_decimal'
+        Why = 'the CPU tile must show a changing decimal on an idle server'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = 'Some(true) => "Premium"'
         Replace = 'Some(true) => "Free"'
         Test = 'tests::playit_plan_label_uses_the_agent_flag'

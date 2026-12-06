@@ -2950,19 +2950,14 @@ impl ServerBoxApp {
                                 .wrap(),
                         );
                         ui.add_space(8.0);
-                        ui.scope(|ui| {
-                            // Keep the ping column next to the addresses instead
-                            // of stretching it under the action buttons.
-                            ui.set_max_width(380.0);
-                            address_grid(
-                                ui,
-                                &lan_address,
-                                self.snapshot.lan_ping_ms,
-                                playit_address
-                                    .as_deref()
-                                    .map(|address| (address, self.snapshot.playit_ping_ms)),
-                            );
-                        });
+                        address_grid(
+                            ui,
+                            &lan_address,
+                            self.snapshot.lan_ping_ms,
+                            playit_address
+                                .as_deref()
+                                .map(|address| (address, self.snapshot.playit_ping_ms)),
+                        );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             if ui
@@ -3152,12 +3147,7 @@ impl ServerBoxApp {
             .tickrate
             .unwrap_or(self.profile.tickrate)
             .to_string();
-        let cpu = self
-            .snapshot
-            .resources
-            .cpu_percent
-            .map(|v| format!("{v:.0}%"))
-            .unwrap_or_else(|| "n/a".to_string());
+        let cpu = cpu_label(self.snapshot.resources.cpu_percent);
         let ram = memory_label(
             self.snapshot.resources.memory_mb,
             self.snapshot.resources.memory_limit_mb,
@@ -5568,25 +5558,22 @@ fn address_row(
 ) {
     badge(ui, label, color);
     ui.label(egui::RichText::new(address).monospace().size(15.0).strong());
-    ui.with_layout(
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| match ping {
-            Some(ms) => {
-                ui.label(
-                    egui::RichText::new(format!("{ms} ms"))
-                        .small()
-                        .color(ping_color(ms)),
-                )
-                .on_hover_text(
-                    "A2S round trip. LAN is mostly server tick; playit includes the relay path.",
-                );
-            }
-            None => {
-                ui.label(egui::RichText::new("—").small().color(MUTED))
-                    .on_hover_text("Waiting for an A2S reply.");
-            }
-        },
-    );
+    match ping {
+        Some(ms) => {
+            ui.label(
+                egui::RichText::new(format!("{ms} ms"))
+                    .small()
+                    .color(ping_color(ms)),
+            )
+            .on_hover_text(
+                "A2S round trip. LAN is mostly server tick; playit includes the relay path.",
+            );
+        }
+        None => {
+            ui.label(egui::RichText::new("—").small().color(MUTED))
+                .on_hover_text("Waiting for an A2S reply.");
+        }
+    }
 }
 
 /// LAN and playit rows in one grid, so the addresses start in the same column
@@ -5610,6 +5597,40 @@ fn address_grid(
         });
 }
 
+/// One interval for every statistic on a page. Overview polls faster than the
+/// state-only Server/Internet pages; other tabs do not poll at all.
+fn poll_interval(tab: Tab) -> Option<Duration> {
+    match tab {
+        Tab::Dashboard => Some(Duration::from_secs(2)),
+        Tab::Containers | Tab::Internet => Some(Duration::from_secs(5)),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PollAction {
+    Refresh,
+    Wait(Duration),
+    Idle,
+}
+
+/// What the snapshot poll should do now. `Wait` is important: without a
+/// scheduled repaint egui sleeps and the statistics only update on the next
+/// mouse or keyboard event, which looks like frozen CPU/RAM/ping values.
+fn poll_action(active: bool, tab: Tab, elapsed: Duration) -> PollAction {
+    if !active {
+        return PollAction::Idle;
+    }
+    let Some(interval) = poll_interval(tab) else {
+        return PollAction::Idle;
+    };
+    if elapsed >= interval {
+        PollAction::Refresh
+    } else {
+        PollAction::Wait(interval - elapsed)
+    }
+}
+
 /// Statistics are only refreshed while the utility window is actually in front
 /// of the user. A fullscreen game or a minimized window pauses all polling.
 fn window_active(focused: bool, minimized: bool, occluded: bool) -> bool {
@@ -5628,6 +5649,14 @@ fn overview_addresses(
     let lan = copy_endpoint(lan_ip, port);
     let playit = playit_address.filter(|_| show_playit).map(str::to_string);
     (lan, playit)
+}
+
+/// One decimal so an idle server still shows that the sample changes; the
+/// value is a share of the allocated threads, not the whole PC.
+fn cpu_label(percent: Option<f32>) -> String {
+    percent
+        .map(|value| format!("{value:.1}%"))
+        .unwrap_or_else(|| "n/a".to_string())
 }
 
 /// "used / allocated MB" for the RAM tile. A missing or unlimited Docker limit
@@ -6154,17 +6183,10 @@ impl eframe::App for ServerBoxApp {
         }
         if active {
             let full = self.tab == Tab::Dashboard;
-            let interval = if full {
-                Some(Duration::from_secs(2))
-            } else if matches!(self.tab, Tab::Containers | Tab::Internet) {
-                Some(Duration::from_secs(5))
-            } else {
-                None
-            };
-            if let Some(interval) = interval
-                && self.last_snapshot.elapsed() > interval
-            {
-                self.refresh_snapshot(full);
+            match poll_action(active, self.tab, self.last_snapshot.elapsed()) {
+                PollAction::Refresh => self.refresh_snapshot(full),
+                PollAction::Wait(delay) => ui.ctx().request_repaint_after(delay),
+                PollAction::Idle => {}
             }
         }
         // The public tunnel address changes only when the user edits the
@@ -7107,6 +7129,43 @@ mod tests {
             "a missing Docker limit falls back to the profile"
         );
         assert_eq!(memory_label(None, Some(4608.0), 4608), "n/a");
+    }
+
+    #[test]
+    fn stats_poll_runs_at_a_steady_interval() {
+        assert_eq!(
+            poll_action(false, Tab::Dashboard, Duration::from_secs(9)),
+            PollAction::Idle,
+            "an unfocused window must not poll"
+        );
+        assert_eq!(
+            poll_action(true, Tab::Dashboard, Duration::from_millis(500)),
+            PollAction::Wait(Duration::from_millis(1500)),
+            "the UI must wake itself up for the rest of the interval"
+        );
+        assert_eq!(
+            poll_action(true, Tab::Dashboard, Duration::from_secs(2)),
+            PollAction::Refresh
+        );
+        assert_eq!(
+            poll_action(true, Tab::Containers, Duration::from_secs(3)),
+            PollAction::Wait(Duration::from_secs(2))
+        );
+        assert_eq!(
+            poll_action(true, Tab::Internet, Duration::from_secs(5)),
+            PollAction::Refresh
+        );
+        assert_eq!(
+            poll_action(true, Tab::Addons, Duration::from_secs(60)),
+            PollAction::Idle
+        );
+    }
+
+    #[test]
+    fn cpu_tile_keeps_one_decimal() {
+        assert_eq!(cpu_label(Some(1.26)), "1.3%");
+        assert_eq!(cpu_label(Some(100.0)), "100.0%");
+        assert_eq!(cpu_label(None), "n/a");
     }
 
     #[test]
