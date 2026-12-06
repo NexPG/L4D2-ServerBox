@@ -598,6 +598,13 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = '.filter(|_| playit_enabled)'
+        Replace = '.filter(|_| true)'
+        Test = 'tests::overview_keeps_lan_and_adds_playit_only_when_enabled'
+        Why = 'the Overview must hide the playit address while the internet mode is off'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = '"playit-start" =>'
         Replace = '"playit-start-x" =>'
         Test = 'tests::action_status_names_the_new_actions'

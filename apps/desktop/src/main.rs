@@ -866,6 +866,14 @@ impl ServerBoxApp {
         });
     }
 
+    fn copy_to_clipboard(&mut self, ui: &egui::Ui, address: &str) {
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(address.to_string());
+        }
+        ui.ctx().copy_text(address.to_string());
+        self.copy_toast = Some(Instant::now());
+    }
+
     /// Persist only the playit fields: this must never recreate the container
     /// or touch the game config.
     fn save_playit_settings(&mut self) -> Result<()> {
@@ -1003,6 +1011,36 @@ impl ServerBoxApp {
             docker.remove_playit(&profile).await?;
             Ok("internet tunnel stopped".to_string())
         });
+    }
+
+    /// Toggle the optional playit mode. The key is kept when it is turned off,
+    /// so the user can re-enable it without another browser approval.
+    fn set_playit_enabled(&mut self, enabled: bool) {
+        if self.profile.playit_enabled == enabled {
+            return;
+        }
+        if enabled && !playit::secret_looks_valid(&self.profile.playit_secret) {
+            self.tab = Tab::Internet;
+            self.status = "Connect playit.gg before enabling it".to_string();
+            return;
+        }
+        self.profile.playit_enabled = enabled;
+        if let Err(error) = self.save_playit_settings() {
+            self.status = format!("Error: {error}");
+            return;
+        }
+        if enabled {
+            if self.snapshot.state == "running" {
+                self.playit_start();
+            } else {
+                self.playit_refresh();
+            }
+        } else {
+            self.playit_tunnel_problem = None;
+            if self.pending_action.is_none() {
+                self.playit_stop();
+            }
+        }
     }
 
     fn playit_disconnect(&mut self) {
@@ -2736,14 +2774,15 @@ impl ServerBoxApp {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
         let busy_label = self.pending_action.as_deref().map(action_status);
-        let public_address = self.playit_address.clone().filter(|_| {
-            self.snapshot.playit_state == "running"
-                && self.snapshot.state == "running"
-                && self.playit_tunnel_problem.is_none()
-        });
-        let endpoint = public_address
-            .clone()
-            .unwrap_or_else(|| copy_endpoint(&self.ip, self.profile.port));
+        let (lan_address, playit_address) = overview_addresses(
+            &self.ip,
+            self.profile.port,
+            self.profile.playit_enabled,
+            self.playit_address.as_deref(),
+        );
+        let playit_live = self.snapshot.playit_state == "running"
+            && self.snapshot.state == "running"
+            && self.playit_tunnel_problem.is_none();
         let (title, subtitle, color) = if let Some(label) = busy_label {
             (
                 label.to_string(),
@@ -2808,28 +2847,52 @@ impl ServerBoxApp {
                         );
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("LAN").small().color(MUTED));
+                            ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new(&endpoint)
+                                egui::RichText::new(&lan_address)
                                     .monospace()
-                                    .size(16.0)
+                                    .size(15.0)
                                     .strong(),
                             );
-                            if public_address.is_some() {
-                                badge(ui, "public via playit.gg", SUCCESS);
+                            if ui.small_button("Copy").clicked() {
+                                self.copy_to_clipboard(ui, &lan_address);
                             }
-                            if ui.button("Copy address").clicked() {
-                                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                    let _ = clipboard.set_text(endpoint.clone());
+                        });
+                        if let Some(playit) = playit_address.as_deref() {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("playit.gg").small().color(SUCCESS));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(playit)
+                                        .monospace()
+                                        .size(15.0)
+                                        .strong(),
+                                );
+                                if ui.small_button("Copy").clicked() {
+                                    self.copy_to_clipboard(ui, playit);
                                 }
-                                ui.ctx().copy_text(endpoint.clone());
-                                self.copy_toast = Some(Instant::now());
-                            }
-                            if self
-                                .copy_toast
-                                .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
-                            {
-                                ui.colored_label(SUCCESS, "Copied");
-                            }
+                                if !playit_live {
+                                    let (label, tint) = if self.playit_tunnel_problem.is_some() {
+                                        ("check tunnel", WARNING)
+                                    } else {
+                                        ("tunnel stopped", MUTED)
+                                    };
+                                    ui.label(egui::RichText::new(label).small().color(tint));
+                                }
+                            });
+                        } else if self.profile.playit_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("playit.gg").small().color(MUTED));
+                                ui.label(
+                                    egui::RichText::new("no address yet — open the Internet page")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                            });
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(!self.busy(), egui::Button::new("Change port"))
                                 .on_hover_text(
@@ -2851,6 +2914,13 @@ impl ServerBoxApp {
                                     .on_hover_text(
                                         "A2S round trip: two network trips plus the server's own frame time. Locally the network part is under 1 ms, so this is mostly server tick time.",
                                     );
+                            }
+                            if self
+                                .copy_toast
+                                .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                            {
+                                ui.add_space(6.0);
+                                ui.colored_label(SUCCESS, "Copied");
                             }
                         });
                     });
@@ -3246,92 +3316,88 @@ impl ServerBoxApp {
                 });
             });
 
-            ui.add_space(12.0);
             self.playit_summary_card(ui);
-            ui.add_space(12.0);
 
             card(ui, |ui| {
                 section_label(ui, "Container resources");
                 ui.add_space(8.0);
-                field_row(ui, "RAM", |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
-                                .step_by(512.0)
-                                .suffix(" MB"),
-                        )
-                        .changed()
-                    {
-                        self.dirty.insert("resources".to_string());
-                    }
-                    help(
-                        ui,
-                        "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
-                    );
-                });
-                field_row(ui, "CPU cores", |ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
-                        .changed()
-                    {
-                        // A manual affinity may span more cores than the new
-                        // limit allows; fall back to automatic instead.
-                        self.profile.cpu_set.clear();
-                        self.dirty.insert("resources".to_string());
-                    }
-                    help(
-                        ui,
-                        "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones. On Intel hybrid CPUs the last performance cores are used, not the E-cores.",
-                    );
-                });
-                field_row(ui, "CPU affinity", |ui| {
-                    let label = if self.profile.cpu_set.trim().is_empty() {
-                        "Auto — last performance cores".to_string()
-                    } else {
-                        format!("Manual: {}", self.profile.cpu_set)
-                    };
-                    ui.label(egui::RichText::new(label).size(12.0).color(MUTED));
-                    if ui.button("Choose cores…").clicked() {
-                        self.cpu_picker_cores = serverbox_core::cpu::available_cores();
-                        let source = if self.profile.cpu_set.trim().is_empty() {
-                            serverbox_core::cpu::server_cpuset(self.profile.cpu_cores).0
-                        } else {
-                            self.profile.cpu_set.clone()
-                        };
-                        self.cpu_picker_selected = serverbox_core::cpu::normalize_cpuset(&source)
-                            .map(|set| {
-                                set.split(',')
-                                    .filter_map(|id| id.parse::<u32>().ok())
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        self.cpu_picker_open = true;
-                    }
-                    if !self.profile.cpu_set.trim().is_empty() && ui.small_button("Auto").clicked()
-                    {
-                        self.profile.cpu_set.clear();
-                        self.dirty.insert("resources".to_string());
-                    }
-                    help(
-                        ui,
-                        "Automatic picks the last performance cores. Choose cores… opens a list where you can pin the server to any cores.",
-                    );
-                });
-                field_row(ui, "Disk", |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
-                                .step_by(5.0)
-                                .suffix(" GB"),
-                        )
-                        .changed()
-                    {
-                        self.dirty.insert("resources".to_string());
-                    }
-                    help(
-                        ui,
-                        "Disk space for the Docker writable layer. 30 GB is the default; game files live in the image and do not use it.",
-                    );
+                ui.columns(2, |columns| {
+                    field_row(&mut columns[0], "RAM", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
+                                    .step_by(512.0)
+                                    .suffix(" MB"),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
+                        );
+                    });
+                    field_row(&mut columns[1], "CPU cores", |ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
+                            .changed()
+                        {
+                            // A manual affinity may span more cores than the new
+                            // limit allows; fall back to automatic instead.
+                            self.profile.cpu_set.clear();
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones.",
+                        );
+                    });
+                    field_row(&mut columns[0], "Disk", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
+                                    .step_by(5.0)
+                                    .suffix(" GB"),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Docker writable layer. Game files live in the image and do not use it.",
+                        );
+                    });
+                    field_row(&mut columns[1], "CPU affinity", |ui| {
+                        if ui.button("Choose cores…").clicked() {
+                            self.cpu_picker_cores = serverbox_core::cpu::available_cores();
+                            let source = if self.profile.cpu_set.trim().is_empty() {
+                                serverbox_core::cpu::server_cpuset(self.profile.cpu_cores).0
+                            } else {
+                                self.profile.cpu_set.clone()
+                            };
+                            self.cpu_picker_selected =
+                                serverbox_core::cpu::normalize_cpuset(&source)
+                                    .map(|set| {
+                                        set.split(',')
+                                            .filter_map(|id| id.parse::<u32>().ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            self.cpu_picker_open = true;
+                        }
+                        if !self.profile.cpu_set.trim().is_empty()
+                            && ui.small_button("Auto").clicked()
+                        {
+                            self.profile.cpu_set.clear();
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Automatic picks the last performance cores. Choose cores… pins the server to any cores.",
+                        );
+                    });
                 });
                 ui.add_space(10.0);
                 right_aligned(ui, |ui| {
@@ -3403,29 +3469,6 @@ impl ServerBoxApp {
                         "https://steamcommunity.com/dev/managegameservers",
                     );
                 });
-                ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "Direct connection needs your public IP and a UDP/TCP {} forward on the router. Without a forward, open the Internet page — it publishes the server through playit.gg and shows the address friends type.",
-                            self.profile.port
-                        ))
-                        .size(11.5)
-                        .color(MUTED),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(6.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "Kicked with \"No Steam logon\"? Fully restart L4D2 on that PC, then connect again. It is a client Steam-ticket bug, not a server setting.",
-                        )
-                        .size(11.5)
-                        .color(MUTED),
-                    )
-                    .wrap(),
-                );
                 ui.add_space(8.0);
                 right_aligned(ui, |ui| {
                     self.saved_check(ui, "servers");
@@ -3573,6 +3616,7 @@ impl ServerBoxApp {
         } else {
             playit_status_text(
                 connected,
+                self.profile.playit_enabled,
                 self.playit_claim.is_some(),
                 agent_running,
                 server_running,
@@ -3590,6 +3634,20 @@ impl ServerBoxApp {
                 section_label(ui, "Internet access");
                 ui.add_space(6.0);
                 badge(ui, "playit.gg", SCRIPT);
+                if connected {
+                    ui.add_space(10.0);
+                    let mut enabled = self.profile.playit_enabled;
+                    if ui
+                        .add_enabled(!self.busy(), egui::Checkbox::new(&mut enabled, "playit.gg"))
+                        .changed()
+                    {
+                        self.set_playit_enabled(enabled);
+                    }
+                    help(
+                        ui,
+                        "Off keeps the server on the LAN only. On starts the relay with the server and shows the playit address on the Overview.",
+                    );
+                }
                 right_aligned(ui, |ui| {
                     if ui
                         .add_enabled(!self.busy(), egui::Button::new("Open Internet page"))
@@ -3604,34 +3662,25 @@ impl ServerBoxApp {
                 status_dot(ui, color, 9.0);
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(text).strong().color(color));
-                if connected {
-                    if let Some(address) = &self.playit_address {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new(format!("connect {address}")).monospace());
-                    }
-                } else {
+                if self.profile.playit_enabled
+                    && let Some(address) = &self.playit_address
+                {
                     ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "No router setup: friends join through a playit.gg address.",
-                        )
-                        .size(11.5)
-                        .color(MUTED),
-                    );
+                    ui.label(egui::RichText::new(format!("connect {address}")).monospace());
                 }
             });
+            if !connected {
+                ui.add_space(6.0);
+                if ui.add(primary_button("Connect playit.gg")).clicked() {
+                    self.tab = Tab::Internet;
+                    self.playit_connect();
+                }
+            }
             if let Some(problem) = &self.playit_tunnel_problem {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(egui::RichText::new(problem).size(11.0).color(WARNING)).wrap(),
                 );
-            }
-            if !connected {
-                ui.add_space(8.0);
-                if ui.add(primary_button("Connect playit.gg")).clicked() {
-                    self.tab = Tab::Internet;
-                    self.playit_connect();
-                }
             }
         });
     }
@@ -3669,6 +3718,7 @@ impl ServerBoxApp {
                 } else {
                     playit_status_text(
                         connected,
+                        self.profile.playit_enabled,
                         self.playit_claim.is_some(),
                         agent_running,
                         server_running,
@@ -3772,70 +3822,77 @@ impl ServerBoxApp {
                         );
                     });
                 }
-            } else {
-                if let Some(address) = self.playit_address.clone() {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("connect {address}"))
-                                .monospace()
-                                .size(15.0)
-                                .strong(),
-                        );
-                        if ui.button("Copy address").clicked() {
-                            let endpoint = format!("connect {address}");
-                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                let _ = clipboard.set_text(endpoint.clone());
-                            }
-                            ui.ctx().copy_text(endpoint);
-                            self.copy_toast = Some(Instant::now());
-                        }
-                        if self
-                            .copy_toast
-                            .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
-                        {
-                            ui.colored_label(SUCCESS, "Copied");
-                        }
-                    });
-                } else if agent_running {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {}, local address localhost. The public address will appear here automatically.",
-                                self.profile.port
-                            ))
-                            .size(11.5)
-                            .color(MUTED),
+            } else if !self.profile.playit_enabled {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "playit.gg is off. Turn it on below to publish the server; the LAN address keeps working.",
                         )
-                        .wrap(),
-                    );
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, local address localhost), then start the server. The public address appears here automatically.",
-                                self.profile.port
-                            ))
-                            .size(11.5)
-                            .color(MUTED),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.add_space(8.0);
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            } else if let Some(address) = self.playit_address.clone() {
                 ui.horizontal(|ui| {
-                    let mut auto = self.profile.playit_enabled;
-                    if ui
-                        .add_enabled(
-                            !self.busy(),
-                            egui::Checkbox::new(&mut auto, "Start with the server"),
-                        )
-                        .changed()
-                    {
-                        self.profile.playit_enabled = auto;
-                        if let Err(error) = self.save_playit_settings() {
-                            self.status = format!("Error: {error}");
+                    ui.label(
+                        egui::RichText::new(format!("connect {address}"))
+                            .monospace()
+                            .size(15.0)
+                            .strong(),
+                    );
+                    if ui.button("Copy address").clicked() {
+                        let endpoint = format!("connect {address}");
+                        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                            let _ = clipboard.set_text(endpoint.clone());
                         }
+                        ui.ctx().copy_text(endpoint);
+                        self.copy_toast = Some(Instant::now());
                     }
+                    if self
+                        .copy_toast
+                        .is_some_and(|when| when.elapsed() < Duration::from_secs(2))
+                    {
+                        ui.colored_label(SUCCESS, "Copied");
+                    }
+                });
+            } else if agent_running {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "The relay is online. Create a Left 4 Dead 2 tunnel in playit.gg once: local port {}, local address localhost. The public address will appear here automatically.",
+                            self.profile.port
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "Create a Left 4 Dead 2 tunnel in playit.gg once (UDP, local port {}, local address localhost), then start the server. The public address appears here automatically.",
+                            self.profile.port
+                        ))
+                        .size(11.5)
+                        .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let mut auto = self.profile.playit_enabled;
+                if ui
+                    .add_enabled(
+                        !self.busy(),
+                        egui::Checkbox::new(&mut auto, "Publish via playit.gg"),
+                    )
+                    .changed()
+                {
+                    self.set_playit_enabled(auto);
+                }
                     help(
                         ui,
                         "When on, starting the server also brings the tunnel online. Stopping the server stops the tunnel.",
@@ -3856,8 +3913,8 @@ impl ServerBoxApp {
                         self.playit_start();
                     }
                 });
-                ui.add_space(6.0);
-                ui.collapsing("Advanced", |ui| {
+            ui.add_space(6.0);
+            ui.collapsing("Advanced", |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(!self.busy(), egui::Button::new("Open playit dashboard"))
@@ -3885,7 +3942,6 @@ impl ServerBoxApp {
                         .color(MUTED),
                     );
                 });
-            }
         });
     }
 
@@ -5404,6 +5460,21 @@ fn copy_endpoint(ip: &str, port: u16) -> String {
     format!("{ip}:{port}")
 }
 
+/// The Overview always shows the LAN address and adds the playit address only
+/// when the user turned the optional internet mode on.
+fn overview_addresses(
+    lan_ip: &str,
+    port: u16,
+    playit_enabled: bool,
+    playit_address: Option<&str>,
+) -> (String, Option<String>) {
+    let lan = copy_endpoint(lan_ip, port);
+    let playit = playit_address
+        .filter(|_| playit_enabled)
+        .map(str::to_string);
+    (lan, playit)
+}
+
 /// Show that a key exists without copying the whole secret into a screenshot.
 fn mask_secret(secret: &str) -> String {
     let secret = secret.trim();
@@ -5426,6 +5497,7 @@ fn claim_payload<'a>(message: &'a str, prefix: &str, profile_id: &str) -> Option
 /// One-line state for the Internet access card.
 fn playit_status_text(
     connected: bool,
+    enabled: bool,
     claiming: bool,
     agent_running: bool,
     server_running: bool,
@@ -5434,6 +5506,8 @@ fn playit_status_text(
         "Waiting for browser approval…"
     } else if !connected {
         "Not connected"
+    } else if !enabled {
+        "playit.gg disabled"
     } else if !server_running {
         // The relay shares the game container's network namespace, so a
         // stopped server means there is nothing to publish.
@@ -5903,7 +5977,8 @@ impl eframe::App for ServerBoxApp {
         if self.last_playit_fetch.elapsed() > Duration::from_secs(20)
             && playit::secret_looks_valid(&self.profile.playit_secret)
             && (self.snapshot.state == "running"
-                || matches!(self.tab, Tab::Containers | Tab::Internet))
+                || matches!(self.tab, Tab::Containers | Tab::Internet)
+                || self.profile.playit_enabled)
         {
             self.playit_refresh();
         }
@@ -6689,28 +6764,33 @@ mod tests {
     #[test]
     fn playit_card_explains_every_state() {
         assert_eq!(
-            playit_status_text(false, false, false, false),
+            playit_status_text(false, false, false, false, false),
             "Not connected"
         );
         assert_eq!(
-            playit_status_text(true, false, false, false),
+            playit_status_text(true, false, false, false, false),
+            "playit.gg disabled",
+            "a saved key with the internet mode off must stay LAN only"
+        );
+        assert_eq!(
+            playit_status_text(true, true, false, false, false),
             "Tunnel starts with the server"
         );
         assert_eq!(
-            playit_status_text(true, false, false, true),
+            playit_status_text(true, true, false, false, true),
             "Tunnel stopped"
         );
         assert_eq!(
-            playit_status_text(true, false, true, true),
+            playit_status_text(true, true, false, true, true),
             "Tunnel running"
         );
         assert_eq!(
-            playit_status_text(true, false, true, false),
+            playit_status_text(true, true, false, true, false),
             "Tunnel starts with the server",
             "a stopped server has no loopback to publish, even if the relay is still up"
         );
         assert_eq!(
-            playit_status_text(false, true, false, false),
+            playit_status_text(false, true, true, false, false),
             "Waiting for browser approval…",
             "an active browser approval wins over the missing key"
         );
@@ -6807,6 +6887,25 @@ mod tests {
     #[test]
     fn copy_endpoint_includes_ip_and_port() {
         assert_eq!(copy_endpoint("10.81.135.230", 27015), "10.81.135.230:27015");
+    }
+
+    #[test]
+    fn overview_keeps_lan_and_adds_playit_only_when_enabled() {
+        let (lan, playit) =
+            overview_addresses("192.168.1.90", 27016, false, Some("147.185.221.220:11353"));
+        assert_eq!(lan, "192.168.1.90:27016");
+        assert_eq!(
+            playit, None,
+            "the playit address must be hidden while the internet mode is off"
+        );
+
+        let (lan, playit) =
+            overview_addresses("192.168.1.90", 27016, true, Some("147.185.221.220:11353"));
+        assert_eq!(lan, "192.168.1.90:27016", "LAN stays visible");
+        assert_eq!(playit.as_deref(), Some("147.185.221.220:11353"));
+
+        let (_, playit) = overview_addresses("192.168.1.90", 27016, true, None);
+        assert_eq!(playit, None);
     }
 
     #[test]
