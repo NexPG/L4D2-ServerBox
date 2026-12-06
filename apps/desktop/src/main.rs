@@ -466,6 +466,17 @@ impl ServerBoxApp {
         self.pending_action.is_some() || self.install_100tick_active
     }
 
+    /// True only while the optional playit tunnel is actually forwarding
+    /// traffic. The public address is hidden before that: playit can assign a
+    /// different address between sessions, so a cached one must not be shown
+    /// as if it were usable.
+    fn playit_live(&self) -> bool {
+        self.profile.playit_enabled
+            && self.snapshot.state == "running"
+            && self.snapshot.playit_state == "running"
+            && self.playit_tunnel_problem.is_none()
+    }
+
     fn refresh_snapshot(&mut self) {
         let stx = self.stx.clone();
         let repaint = self.repaint.clone();
@@ -2774,15 +2785,13 @@ impl ServerBoxApp {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
         let busy_label = self.pending_action.as_deref().map(action_status);
+        let playit_live = self.playit_live();
         let (lan_address, playit_address) = overview_addresses(
             &self.ip,
             self.profile.port,
-            self.profile.playit_enabled,
+            playit_live,
             self.playit_address.as_deref(),
         );
-        let playit_live = self.snapshot.playit_state == "running"
-            && self.snapshot.state == "running"
-            && self.playit_tunnel_problem.is_none();
         let (title, subtitle, color) = if let Some(label) = busy_label {
             (
                 label.to_string(),
@@ -2876,23 +2885,6 @@ impl ServerBoxApp {
                                 if ui.small_button("Copy").clicked() {
                                     self.copy_to_clipboard(ui, playit);
                                 }
-                                if !playit_live {
-                                    let (label, tint) = if self.playit_tunnel_problem.is_some() {
-                                        ("check tunnel", WARNING)
-                                    } else {
-                                        ("tunnel stopped", MUTED)
-                                    };
-                                    ui.label(egui::RichText::new(label).small().color(tint));
-                                }
-                            });
-                        } else if self.profile.playit_enabled {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("playit.gg").small().color(MUTED));
-                                ui.label(
-                                    egui::RichText::new("no address yet — open the Internet page")
-                                        .small()
-                                        .color(MUTED),
-                                );
                             });
                         }
                         ui.add_space(4.0);
@@ -3666,7 +3658,7 @@ impl ServerBoxApp {
                 status_dot(ui, color, 9.0);
                 ui.add_space(4.0);
                 ui.label(egui::RichText::new(text).strong().color(color));
-                if self.profile.playit_enabled
+                if self.playit_live()
                     && let Some(address) = &self.playit_address
                 {
                     ui.add_space(8.0);
@@ -3851,7 +3843,8 @@ impl ServerBoxApp {
                     )
                     .wrap(),
                 );
-            } else if let Some(address) = self.playit_address.clone() {
+            } else if let Some(address) = self.playit_address.clone().filter(|_| self.playit_live())
+            {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("connect {address}"))
@@ -5479,17 +5472,16 @@ fn copy_endpoint(ip: &str, port: u16) -> String {
 }
 
 /// The Overview always shows the LAN address and adds the playit address only
-/// when the user turned the optional internet mode on.
+/// while the optional tunnel is actually live. playit can hand out a different
+/// address between sessions, so a cached address must not be shown early.
 fn overview_addresses(
     lan_ip: &str,
     port: u16,
-    playit_enabled: bool,
+    show_playit: bool,
     playit_address: Option<&str>,
 ) -> (String, Option<String>) {
     let lan = copy_endpoint(lan_ip, port);
-    let playit = playit_address
-        .filter(|_| playit_enabled)
-        .map(str::to_string);
+    let playit = playit_address.filter(|_| show_playit).map(str::to_string);
     (lan, playit)
 }
 
@@ -6171,19 +6163,7 @@ impl eframe::App for ServerBoxApp {
                 Tab::Info => self.info_tab(&mut content),
                 Tab::Dashboard => self.dashboard(&mut content),
                 Tab::Internet => self.internet_tab(&mut content),
-                Tab::Containers => {
-                    // `SERVERBOX_SCROLL` is a screenshot/debug hook, like
-                    // `SERVERBOX_TAB`; normal runs start at the top.
-                    let offset = std::env::var("SERVERBOX_SCROLL")
-                        .ok()
-                        .and_then(|value| value.parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("server_page_scroll")
-                        .auto_shrink([false, false])
-                        .vertical_scroll_offset(offset)
-                        .show(&mut content, |ui| self.containers_tab(ui));
-                }
+                Tab::Containers => self.containers_tab(&mut content),
                 Tab::Config => self.config_tab(&mut content),
                 Tab::Motd => self.motd_tab(&mut content),
             }
@@ -6908,13 +6888,13 @@ mod tests {
     }
 
     #[test]
-    fn overview_keeps_lan_and_adds_playit_only_when_enabled() {
+    fn overview_keeps_lan_and_adds_playit_only_when_the_tunnel_is_live() {
         let (lan, playit) =
             overview_addresses("192.168.1.90", 27016, false, Some("147.185.221.220:11353"));
         assert_eq!(lan, "192.168.1.90:27016");
         assert_eq!(
             playit, None,
-            "the playit address must be hidden while the internet mode is off"
+            "a cached playit address must stay hidden until the tunnel is live"
         );
 
         let (lan, playit) =

@@ -598,10 +598,10 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
-        Find = '.filter(|_| playit_enabled)'
+        Find = '.filter(|_| show_playit)'
         Replace = '.filter(|_| true)'
-        Test = 'tests::overview_keeps_lan_and_adds_playit_only_when_enabled'
-        Why = 'the Overview must hide the playit address while the internet mode is off'
+        Test = 'tests::overview_keeps_lan_and_adds_playit_only_when_the_tunnel_is_live'
+        Why = 'the Overview must hide the playit address until the tunnel is live'
     },
     @{
         File = 'apps/desktop/src/main.rs'
