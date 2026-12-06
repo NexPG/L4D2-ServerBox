@@ -444,8 +444,8 @@ async fn main() -> Result<()> {
                 query.max_players
             );
             println!(
-                "cpu: {:?}%, ram: {:?} MB",
-                resources.cpu_percent, resources.memory_mb
+                "cpu: {:?}%, ram: {:?} / {:?} MB",
+                resources.cpu_percent, resources.memory_mb, resources.memory_limit_mb
             );
         }
         Commands::Addons { steam, restart } => {

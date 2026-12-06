@@ -3198,12 +3198,11 @@ impl ServerBoxApp {
             .cpu_percent
             .map(|v| format!("{v:.0}%"))
             .unwrap_or_else(|| "n/a".to_string());
-        let ram = self
-            .snapshot
-            .resources
-            .memory_mb
-            .map(|v| format!("{v:.0} MB"))
-            .unwrap_or_else(|| "n/a".to_string());
+        let ram = memory_label(
+            self.snapshot.resources.memory_mb,
+            self.snapshot.resources.memory_limit_mb,
+            self.profile.memory_mb,
+        );
         ui.horizontal(|ui| {
             stat_tile(ui, width, "Players", &players, SUCCESS);
             stat_tile(ui, width, "Tickrate", &tickrate, ACCENT).on_hover_text(
@@ -3212,7 +3211,9 @@ impl ServerBoxApp {
             stat_tile(ui, width, "CPU", &cpu, MUTED).on_hover_text(
                 "Share of the CPU threads allocated to this server. 100% means every allocated thread is busy; one full thread out of four shows 25%.",
             );
-            stat_tile(ui, width, "RAM", &ram, MUTED);
+            stat_tile(ui, width, "RAM", &ram, MUTED).on_hover_text(
+                "Memory used by the container, excluding reclaimable page cache, out of the allocated limit.",
+            );
         });
     }
 
@@ -5588,6 +5589,18 @@ fn overview_addresses(
     (lan, playit)
 }
 
+/// "used / allocated MB" for the RAM tile. A missing or unlimited Docker limit
+/// falls back to the profile value the app actually requested.
+fn memory_label(used_mb: Option<f64>, limit_mb: Option<f64>, fallback_limit_mb: u32) -> String {
+    let Some(used) = used_mb else {
+        return "n/a".to_string();
+    };
+    let limit = limit_mb
+        .filter(|limit| *limit > 0.0 && *limit < 1_000_000.0)
+        .unwrap_or(fallback_limit_mb as f64);
+    format!("{used:.0} / {limit:.0} MB")
+}
+
 /// Show that a key exists without copying the whole secret into a screenshot.
 fn mask_secret(secret: &str) -> String {
     let secret = secret.trim();
@@ -7016,6 +7029,25 @@ mod tests {
     #[test]
     fn copy_endpoint_includes_ip_and_port() {
         assert_eq!(copy_endpoint("10.81.135.230", 27015), "10.81.135.230:27015");
+    }
+
+    #[test]
+    fn memory_tile_shows_used_out_of_the_allocated_limit() {
+        assert_eq!(
+            memory_label(Some(397.2), Some(4608.0), 4608),
+            "397 / 4608 MB"
+        );
+        assert_eq!(
+            memory_label(Some(397.2), Some(0.0), 4608),
+            "397 / 4608 MB",
+            "an unlimited/zero Docker limit falls back to the profile"
+        );
+        assert_eq!(
+            memory_label(Some(397.2), None, 4608),
+            "397 / 4608 MB",
+            "a missing Docker limit falls back to the profile"
+        );
+        assert_eq!(memory_label(None, Some(4608.0), 4608), "n/a");
     }
 
     #[test]

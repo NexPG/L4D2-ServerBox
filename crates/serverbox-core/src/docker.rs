@@ -121,12 +121,35 @@ impl std::fmt::Display for ContainerBrief {
 
 #[derive(Debug, Clone, Default)]
 pub struct ResourceStats {
+    /// Memory used by the container, excluding reclaimable page cache.
     pub memory_mb: Option<f64>,
+    /// The container's Docker memory limit.
+    pub memory_limit_mb: Option<f64>,
     pub cpu_percent: Option<f32>,
 }
 
 fn command_matches_profile(cmd: &[String], profile: &ServerProfile) -> bool {
     cmd == srcds_args(profile)
+}
+
+/// Memory actually used by the container, excluding reclaimable page cache.
+///
+/// Docker's `usage` includes the page cache, which makes the game look much
+/// larger than it is. The CLI subtracts `total_inactive_file` on cgroups v1
+/// and `inactive_file` on cgroups v2; use the same rule.
+fn docker_memory_used_mb(stats: &bollard::models::ContainerMemoryStats) -> Option<f64> {
+    let usage = stats.usage?;
+    let inactive = stats
+        .stats
+        .as_ref()
+        .and_then(|values| {
+            values
+                .get("total_inactive_file")
+                .or_else(|| values.get("inactive_file"))
+        })
+        .copied()
+        .unwrap_or(0);
+    Some(usage.saturating_sub(inactive) as f64 / (1024.0 * 1024.0))
 }
 
 #[derive(Clone)]
@@ -864,11 +887,16 @@ impl DockerClient {
             return Ok(ResourceStats::default());
         };
         let first = first_result?;
-        let memory_mb = first
+        let (memory_mb, memory_limit_mb) = first
             .memory_stats
             .as_ref()
-            .and_then(|stats| stats.usage)
-            .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+            .map(|stats| {
+                (
+                    docker_memory_used_mb(stats),
+                    stats.limit.map(|limit| limit as f64 / (1024.0 * 1024.0)),
+                )
+            })
+            .unwrap_or((None, None));
 
         // A one-shot sample usually has identical cpu/precpu counters, so take
         // a second sample shortly afterwards to get a real delta.
@@ -877,6 +905,7 @@ impl DockerClient {
         let Some(second_result) = second_stream.next().await else {
             return Ok(ResourceStats {
                 memory_mb,
+                memory_limit_mb,
                 cpu_percent: None,
             });
         };
@@ -901,6 +930,7 @@ impl DockerClient {
 
         Ok(ResourceStats {
             memory_mb,
+            memory_limit_mb,
             cpu_percent,
         })
     }
@@ -1377,6 +1407,46 @@ pub fn cfg_sync_script() -> &'static str {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn docker_memory_excludes_reclaimable_page_cache() {
+        let mib = 1024 * 1024;
+        let mut stats = bollard::models::ContainerMemoryStats {
+            usage: Some(800 * mib),
+            ..Default::default()
+        };
+        assert_eq!(docker_memory_used_mb(&stats), Some(800.0));
+
+        stats.stats = Some(HashMap::from([("inactive_file".to_string(), 200 * mib)]));
+        assert_eq!(
+            docker_memory_used_mb(&stats),
+            Some(600.0),
+            "cgroup v2 page cache must be removed like docker stats does"
+        );
+
+        stats.stats = Some(HashMap::from([
+            ("total_inactive_file".to_string(), 300 * mib),
+            ("inactive_file".to_string(), 200 * mib),
+        ]));
+        assert_eq!(
+            docker_memory_used_mb(&stats),
+            Some(500.0),
+            "cgroup v1 total_inactive_file has priority"
+        );
+
+        stats.usage = Some(100 * mib);
+        stats.stats = Some(HashMap::from([("inactive_file".to_string(), 200 * mib)]));
+        assert_eq!(
+            docker_memory_used_mb(&stats),
+            Some(0.0),
+            "a cache larger than usage must not underflow"
+        );
+
+        assert_eq!(
+            docker_memory_used_mb(&bollard::models::ContainerMemoryStats::default()),
+            None
+        );
+    }
 
     #[test]
     fn parses_steamcmd_progress() {

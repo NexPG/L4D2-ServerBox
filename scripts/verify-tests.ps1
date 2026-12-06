@@ -605,6 +605,20 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
+        Find = 'format!("{used:.0} / {limit:.0} MB")'
+        Replace = 'format!("{used:.0} MB")'
+        Test = 'tests::memory_tile_shows_used_out_of_the_allocated_limit'
+        Why = 'the RAM tile must show used memory out of the allocated limit'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'usage.saturating_sub(inactive) as f64'
+        Replace = 'usage as f64'
+        Test = 'docker::tests::docker_memory_excludes_reclaimable_page_cache'
+        Why = 'Docker memory usage includes page cache and must be corrected'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
         Find = 'focused && !minimized && !occluded'
         Replace = 'focused'
         Test = 'tests::stats_pause_when_the_window_is_not_in_front'
