@@ -1,5 +1,11 @@
 # Repository Agent Rules
 
+## Releases (mandatory)
+
+- Never create a tag, GitHub release, or upload release assets unless the user explicitly asks for a release in the current turn.
+- A request to bump the version, build an artifact, or prepare release notes is not permission to publish.
+- If the user has not said "publish" or "release", stop and ask.
+
 ## Testing (mandatory)
 
 - Everything in this project must be covered by autotests.
@@ -14,7 +20,7 @@
 ## Project rules
 
 - Follow `CONTRIBUTING.md` (English, Conventional Commits, GPL-3.0-only).
-- Do not bump version or publish a release unless explicitly requested.
+- Do not bump the version or publish a release, tag, or release asset unless explicitly requested.
 - Keep `.dev-diary/` local and gitignored.
 - While an action is in progress (stop/start/restart/create/remove/install/sync), every action button must be disabled. Never show a "Create container" prompt from a transient Docker snapshot during that action. Reuse the app's busy state (`pending_action`, install/sync flags) for every new button.
 - Changing a preset stages the config for the Save buttons and shows a restart prompt on the Overview; it must not recreate or restart the container automatically.

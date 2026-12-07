@@ -81,8 +81,6 @@ Live RCON console with command history (↑/↓), Enter to send and colored comm
 
 Download the latest executable from the [Releases page](https://github.com/NexPG/L4D2-ServerBox/releases) and run it — no installer or manual build needed. Put a file named `portable` next to the exe to store all data in the exe folder; otherwise data goes to `%APPDATA%\L4D2ServerBox`.
 
-The Windows beta is unsigned. If Microsoft Defender flags it as `Trojan:Win32/Bearfoos.A!ml`, that is a machine-learning false positive; read [docs/WINDOWS_DEFENDER.md](docs/WINDOWS_DEFENDER.md) for recovery and the release SHA-256.
-
 CLI reference: [docs/CLI.md](docs/CLI.md). Resource sizing and sources: [docs/RESOURCES.md](docs/RESOURCES.md).
 
 ## How it works

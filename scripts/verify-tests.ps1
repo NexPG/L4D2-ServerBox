@@ -696,8 +696,8 @@ $cases = @(
     }
 )
 
-# Antivirus and the Rust toolchain can briefly hold a source file open on
-# Windows. Retry instead of aborting a whole red/green run with a locked file.
+# The Rust toolchain and other processes can briefly hold a source file open
+# on Windows. Retry instead of aborting a whole red/green run with a locked file.
 function Write-AllTextWithRetry([string]$path, [string]$text) {
     for ($attempt = 0; $attempt -lt 20; $attempt++) {
         try {

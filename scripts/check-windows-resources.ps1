@@ -1,9 +1,8 @@
 # Copyright (C) 2026 NexPG
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Guard the Windows metadata that keeps Defender's ML heuristic from treating
-# the unsigned beta as Trojan:Win32/Bearfoos.A!ml. Losing the version resource
-# or the asInvoker manifest brings the false positive back.
+# Guard the Windows version resource and manifest so packaged binaries keep
+# a proper publisher identity.
 
 param(
     [string]$File = "target/release/L4D2ServerBox.exe"
