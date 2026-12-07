@@ -688,6 +688,57 @@ $cases = @(
         Why = 'VScript addons must still be detected as server-compatible content'
     },
     @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = "    !matches!(
+        command,"
+        Replace = "    matches!(
+        command,"
+        Test = 'tests::profile_less_commands_do_not_require_a_profile'
+        Why = 'commands that work without a selected profile must not require one'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if catalog::modes().contains(&value.as_str())'
+        Replace = 'if true'
+        Test = 'tests::mode_and_difficulty_validation_is_case_insensitive'
+        Why = 'the CLI must reject unknown game modes'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if catalog::difficulties().contains(&value.as_str())'
+        Replace = 'if true'
+        Test = 'tests::mode_and_difficulty_validation_is_case_insensitive'
+        Why = 'the CLI must reject unknown difficulties'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = ".all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))"
+        Replace = '.all(|_| true)'
+        Test = 'tests::container_names_follow_docker_rules'
+        Why = 'container names must not contain spaces or other Docker-invalid characters'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if (1..=31).contains(&value)'
+        Replace = 'if true'
+        Test = 'tests::max_players_stays_in_the_server_range'
+        Why = 'max players must stay between 1 and 31'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if value.eq_ignore_ascii_case("auto")'
+        Replace = 'if false'
+        Test = 'tests::cpuset_auto_clears_and_garbage_is_rejected'
+        Why = 'the CLI must treat auto as clearing the manual CPU set'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = '(Some(before), Some(after)) if before != after'
+        Replace = '(Some(before), Some(after)) if before == after'
+        Test = 'tests::image_check_explains_whether_a_recreate_is_needed'
+        Why = 'image-check must tell an updated image apart from an unchanged one'
+    },
+    @{
         File = 'crates/serverbox-core/src/catalog.rs'
         Find = 'digits.to_string()'
         Replace = '"1".to_string()'
@@ -713,11 +764,13 @@ function Write-AllTextWithRetry([string]$path, [string]$text) {
 function Invoke-CargoTest([string]$name, [string]$file) {
     # Mutating serverbox-core used to rebuild the GUI and CLI too, which made
     # every proof take tens of seconds. Test only the crate that owns the test.
-    $package = if ($file -like 'apps/desktop/*') { 'l4d2-serverbox' } else { 'serverbox-core' }
+    $package = if ($file -like 'apps/desktop/*') { 'l4d2-serverbox' } elseif ($file -like 'crates/serverbox-cli/*') { 'serverbox-cli' } else { 'serverbox-core' }
     Push-Location $root
     try {
         if ($package -eq 'serverbox-core') {
             & cmd /c "cargo test -p serverbox-core --lib $name -- --exact >nul 2>&1"
+        } elseif ($package -eq 'serverbox-cli') {
+            & cmd /c "cargo test -p serverbox-cli --bins $name -- --exact >nul 2>&1"
         } else {
             & cmd /c "cargo test -p l4d2-serverbox --bins $name -- --exact >nul 2>&1"
         }
@@ -733,6 +786,8 @@ function Invoke-GreenForCases([object[]]$cases) {
             ForEach-Object {
                 if ($_.File -like 'apps/desktop/*') {
                     'l4d2-serverbox'
+                } elseif ($_.File -like 'crates/serverbox-cli/*') {
+                    'serverbox-cli'
                 } else {
                     'serverbox-core'
                 }
@@ -744,6 +799,8 @@ function Invoke-GreenForCases([object[]]$cases) {
         foreach ($package in $packages) {
             if ($package -eq 'serverbox-core') {
                 & cmd /c "cargo test -p serverbox-core --lib >nul 2>&1"
+            } elseif ($package -eq 'serverbox-cli') {
+                & cmd /c "cargo test -p serverbox-cli --bins >nul 2>&1"
             } else {
                 & cmd /c "cargo test -p l4d2-serverbox --bins >nul 2>&1"
             }

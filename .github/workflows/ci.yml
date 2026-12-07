@@ -36,6 +36,11 @@ jobs:
       - name: Check Windows resources
         shell: pwsh
         run: ./scripts/check-windows-resources.ps1 -File target/release/L4D2ServerBox.exe
+      - name: Build CLI
+        run: cargo build --release -p serverbox-cli
+      - name: Check CLI docs
+        shell: pwsh
+        run: ./scripts/check-cli-docs.ps1 -Cli target/release/serverbox-cli.exe
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:

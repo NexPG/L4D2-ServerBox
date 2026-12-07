@@ -2,9 +2,11 @@
 
 ## Releases (mandatory)
 
+- Publish a release only when the user directly and explicitly asks to publish one. Do not infer permission from a version bump, build request, or release-notes request.
 - Never create a tag, GitHub release, or upload release assets unless the user explicitly asks for a release in the current turn.
 - A request to bump the version, build an artifact, or prepare release notes is not permission to publish.
 - If the user has not said "publish" or "release", stop and ask.
+- Immediately after publishing a release, bump the patch number in `Cargo.toml` and `Cargo.lock` by one (`x.x.N` -> `x.x.N+1`), commit it and push it. The release tag must stay on the pre-bump commit.
 
 ## Changelogs and release notes
 
@@ -26,6 +28,7 @@
 ## Project rules
 
 - Follow `CONTRIBUTING.md` (English, Conventional Commits, GPL-3.0-only).
+- Every user-visible feature of the utility must also be available through `serverbox-cli`, and `docs/CLI.md` must document it. GUI-only visual helpers are allowed only when they do not change server state.
 - Do not bump the version or publish a release, tag, or release asset unless explicitly requested.
 - Keep `.dev-diary/` local and gitignored.
 - While an action is in progress (stop/start/restart/create/remove/install/sync), every action button must be disabled. Never show a "Create container" prompt from a transient Docker snapshot during that action. Reuse the app's busy state (`pending_action`, install/sync flags) for every new button.
