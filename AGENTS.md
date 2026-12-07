@@ -34,4 +34,5 @@
 - While an action is in progress (stop/start/restart/create/remove/install/sync), every action button must be disabled. Never show a "Create container" prompt from a transient Docker snapshot during that action. Reuse the app's busy state (`pending_action`, install/sync flags) for every new button.
 - When no container exists, the primary server action must create and start it in one click. Never require a separate Create then Start step.
 - Before create/start/restart, a missing saved map must be reported in the UI; do not create a container that cannot start.
+- The map picker must list only campaigns installed on the server. Refresh it on startup and after any addon sync, install, copy or delete; never synthesize a campaign for a missing saved map.
 - Changing a preset stages the config for the Save buttons and shows a restart prompt on the Overview; it must not recreate or restart the container automatically.

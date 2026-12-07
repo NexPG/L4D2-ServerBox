@@ -298,30 +298,20 @@ pub fn campaigns_from_game(game_root: Option<&Path>) -> Vec<Campaign> {
     result
 }
 
-/// Make sure `campaigns` contains `map`, so the UI can show the map the user
-/// actually saved. Custom campaign VPKs are often incomplete (they may expose
-/// only one chapter), and dropping the saved map silently is worse than
-/// showing a synthetic chapter for it.
-pub fn ensure_campaign_for_map(campaigns: &mut Vec<Campaign>, map: &str) -> String {
-    let id = campaign_id(map);
-    if let Some(campaign) = campaigns.iter_mut().find(|campaign| campaign.id == id) {
-        if !campaign.chapters.iter().any(|chapter| chapter.map == map) {
-            campaign.chapters.push(Chapter {
-                map: map.to_string(),
-                label: map.to_string(),
-            });
-        }
-    } else {
-        campaigns.push(Campaign {
-            id: id.clone(),
-            title: map.to_string(),
-            chapters: vec![Chapter {
-                map: map.to_string(),
-                label: map.to_string(),
-            }],
-        });
-    }
-    id
+/// Find the installed campaign and chapter that contain `map`. Unknown maps
+/// return `None`; the UI must never invent a campaign for a map that is not
+/// actually installed on the server.
+pub fn campaign_chapter_for_map(campaigns: &[Campaign], map: &str) -> Option<(usize, usize)> {
+    campaigns
+        .iter()
+        .enumerate()
+        .find_map(|(campaign_index, campaign)| {
+            campaign
+                .chapters
+                .iter()
+                .position(|chapter| chapter.map == map)
+                .map(|chapter_index| (campaign_index, chapter_index))
+        })
 }
 
 /// Filter campaigns for the selected game mode. L4D2 runs survival and
@@ -689,37 +679,18 @@ mod tests {
     }
 
     #[test]
-    fn ensure_campaign_keeps_an_unknown_map_visible() {
-        let mut list = campaigns();
-        let id = ensure_campaign_for_map(&mut list, "wow_map1");
-        assert_eq!(id, "wow");
-        let campaign = list
-            .iter()
-            .find(|campaign| campaign.id == "wow")
-            .expect("an unknown map must get its own campaign entry");
-        assert!(
-            campaign
-                .chapters
-                .iter()
-                .any(|chapter| chapter.map == "wow_map1"),
-            "the saved map must stay selectable"
+    fn map_lookup_uses_only_installed_campaigns() {
+        let list = campaigns();
+        let (campaign_index, chapter_index) =
+            campaign_chapter_for_map(&list, "c1m1_hotel").expect("official chapter");
+        assert_eq!(
+            list[campaign_index].chapters[chapter_index].map,
+            "c1m1_hotel"
         );
-    }
-
-    #[test]
-    fn ensure_campaign_adds_a_missing_chapter_to_a_known_campaign() {
-        let mut list = campaigns();
-        ensure_campaign_for_map(&mut list, "c1m9_custom");
-        let campaign = list
-            .iter()
-            .find(|campaign| campaign.id == "c1")
-            .expect("official campaign c1");
-        assert!(
-            campaign
-                .chapters
-                .iter()
-                .any(|chapter| chapter.map == "c1m9_custom"),
-            "a map from a known campaign must be appended instead of replaced"
+        assert_eq!(
+            campaign_chapter_for_map(&list, "wow_map1"),
+            None,
+            "a missing map must not appear as an installed campaign"
         );
     }
 

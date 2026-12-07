@@ -365,17 +365,10 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-core/src/catalog.rs'
-        Find = 'let id = campaign_id(map);'
-        Replace = 'let id = campaigns.first().map(|c| c.id.clone()).unwrap_or_default();'
-        Test = 'catalog::tests::ensure_campaign_keeps_an_unknown_map_visible'
-        Why = 'an unknown map must keep its own campaign instead of falling back to the first one'
-    },
-    @{
-        File = 'crates/serverbox-core/src/catalog.rs'
-        Find = 'if !campaign.chapters.iter().any(|chapter| chapter.map == map) {'
-        Replace = 'if false {'
-        Test = 'catalog::tests::ensure_campaign_adds_a_missing_chapter_to_a_known_campaign'
-        Why = 'a map missing from a known campaign must be appended, not lost'
+        Find = '.position(|chapter| chapter.map == map)'
+        Replace = '.position(|chapter| chapter.map != map)'
+        Test = 'catalog::tests::map_lookup_uses_only_installed_campaigns'
+        Why = 'a missing map must not be shown as an installed campaign'
     },
     @{
         File = 'crates/serverbox-core/src/catalog.rs'

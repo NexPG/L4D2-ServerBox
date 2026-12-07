@@ -265,15 +265,8 @@ impl ServerBoxApp {
         };
 
         let campaigns = catalog::campaigns();
-        let campaign_id = catalog::campaign_for_map(&profile.map);
-        let campaign_index = campaigns
-            .iter()
-            .position(|campaign| campaign.id == campaign_id)
-            .unwrap_or(0);
-        let chapter_index = campaigns
-            .get(campaign_index)
-            .and_then(|campaign| campaign.chapters.iter().position(|c| c.map == profile.map))
-            .unwrap_or(0);
+        let (campaign_index, chapter_index) =
+            catalog::campaign_chapter_for_map(&campaigns, &profile.map).unwrap_or((NO_CAMPAIGN, 0));
 
         let mut app = Self {
             docker_ok: false,
@@ -1382,17 +1375,7 @@ impl ServerBoxApp {
         self.profile = profile.clone();
         self.saved_profile = profile;
         self.port_edit = self.profile.port.to_string();
-        let campaign_id = catalog::campaign_for_map(&self.profile.map);
-        self.campaign_index = self
-            .campaigns
-            .iter()
-            .position(|c| c.id == campaign_id)
-            .unwrap_or(0);
-        self.chapter_index = self
-            .campaigns
-            .get(self.campaign_index)
-            .and_then(|c| c.chapters.iter().position(|ch| ch.map == self.profile.map))
-            .unwrap_or(0);
+        self.sync_campaign_indices();
         self.snapshot = Snapshot::default();
         self.refresh_config_files();
         self.sync_profile_from_cfg();
@@ -1858,6 +1841,7 @@ impl ServerBoxApp {
         }
         if refresh {
             self.refresh_server_addons();
+            self.refresh_campaigns();
         }
     }
 
@@ -2008,20 +1992,12 @@ impl ServerBoxApp {
     /// Keep the campaign/chapter selectors in sync with the profile's map.
     fn sync_campaign_indices(&mut self) {
         let map = self.profile.map.clone();
-        // The async VPK scan can miss a map (for example when a custom
-        // campaign VPK only exposes one chapter). Never silently fall back to
-        // the first official campaign: show the map that is actually saved.
-        let campaign_id = catalog::ensure_campaign_for_map(&mut self.campaigns, &map);
-        self.campaign_index = self
-            .campaigns
-            .iter()
-            .position(|campaign| campaign.id == campaign_id)
-            .unwrap_or(0);
-        self.chapter_index = self
-            .campaigns
-            .get(self.campaign_index)
-            .and_then(|campaign| campaign.chapters.iter().position(|c| c.map == map))
-            .unwrap_or(0);
+        // Only installed campaigns count. A saved map that is no longer in the
+        // server addons must not be invented as a selectable campaign.
+        let (campaign_index, chapter_index) =
+            catalog::campaign_chapter_for_map(&self.campaigns, &map).unwrap_or((NO_CAMPAIGN, 0));
+        self.campaign_index = campaign_index;
+        self.chapter_index = chapter_index;
     }
 
     fn refresh_local_addons(&mut self) {
@@ -2679,7 +2655,9 @@ impl ServerBoxApp {
         let (r, g, b) = color_for(map);
         painter.rect_filled(rect, 8.0, egui::Color32::from_rgb(r, g, b));
         let font = ui.style().text_styles[&egui::TextStyle::Small].clone();
-        let name = if map.chars().count() > 14 {
+        let name = if map.is_empty() {
+            "No installed map".to_string()
+        } else if map.chars().count() > 14 {
             format!("{}…", map.chars().take(13).collect::<String>())
         } else {
             map.to_string()
@@ -2749,7 +2727,13 @@ impl ServerBoxApp {
             let selected = campaigns
                 .get(self.campaign_index)
                 .map(|c| c.1.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if campaigns.is_empty() {
+                        "No installed maps".to_string()
+                    } else {
+                        "Select an installed map".to_string()
+                    }
+                });
             labeled_field(&mut columns[0], "Campaign", |ui| {
                 egui::ComboBox::from_id_salt("campaign")
                     .width(ui.available_width())
@@ -2786,7 +2770,13 @@ impl ServerBoxApp {
             let selected = chapters
                 .get(self.chapter_index)
                 .map(|c| c.2.clone())
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if chapters.is_empty() {
+                        "No chapters".to_string()
+                    } else {
+                        "Select a chapter".to_string()
+                    }
+                });
             labeled_field(&mut columns[1], "Chapter", |ui| {
                 egui::ComboBox::from_id_salt("chapter")
                     .width(ui.available_width())
@@ -3293,6 +3283,13 @@ impl ServerBoxApp {
             } else {
                 self.profile.map.clone()
             };
+            let map =
+                if catalog::map_available_in_addons(&map, &self.paths.addons_dir(&self.profile.id))
+                {
+                    map
+                } else {
+                    String::new()
+                };
             ui.horizontal_top(|ui| {
                 self.map_preview(ui, &map);
                 ui.add_space(16.0);
@@ -4187,6 +4184,7 @@ impl ServerBoxApp {
                         if ui.button("Refresh").clicked() {
                             self.refresh_local_addons();
                             self.refresh_server_addons();
+                            self.refresh_campaigns();
                         }
                     });
                 });
@@ -4459,6 +4457,7 @@ impl ServerBoxApp {
             columns[1].horizontal(|ui| {
                 if ui.button("Refresh").clicked() {
                     self.refresh_server_addons();
+                    self.refresh_campaigns();
                 }
                 if ui.checkbox(&mut all, "Select all").changed() {
                     if all {
@@ -5213,6 +5212,7 @@ impl ServerBoxApp {
     }
 }
 
+const NO_CAMPAIGN: usize = usize::MAX;
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(217, 194, 160);
 const SUCCESS: egui::Color32 = egui::Color32::from_rgb(143, 203, 137);
 const SCRIPT: egui::Color32 = egui::Color32::from_rgb(127, 168, 217);
@@ -6832,6 +6832,7 @@ impl eframe::App for ServerBoxApp {
                         }
                         self.selected_server.clear();
                         self.refresh_server_addons();
+                        self.refresh_campaigns();
                         self.confirm_delete_selected_addons = false;
                     }
                 });
@@ -6863,6 +6864,7 @@ impl eframe::App for ServerBoxApp {
                         }
                         self.selected_server.clear();
                         self.refresh_server_addons();
+                        self.refresh_campaigns();
                         self.confirm_delete_all_addons = false;
                     }
                 });
