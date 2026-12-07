@@ -6,6 +6,12 @@
 - A request to bump the version, build an artifact, or prepare release notes is not permission to publish.
 - If the user has not said "publish" or "release", stop and ask.
 
+## Changelogs and release notes
+
+- Do not include commit hashes or commit numbers in changelogs or release notes.
+- Do not ask for feedback, stars, test reports, or "let us know" in changelogs or release notes.
+- Describe the changes only.
+
 ## Testing (mandatory)
 
 - Everything in this project must be covered by autotests.
