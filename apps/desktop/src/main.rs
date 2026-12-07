@@ -735,6 +735,13 @@ impl ServerBoxApp {
             self.status = "Another action is already running".to_string();
             return;
         }
+        if matches!(action, "start" | "restart")
+            && let Err(error) =
+                serverbox_core::docker::ensure_map_installed(&self.profile, &self.paths)
+        {
+            self.status = format!("Cannot start the server: {error}");
+            return;
+        }
         self.pending_action = Some(action.to_string());
         if matches!(action, "start" | "restart") {
             // A start/restart reloads the VPK list, so the hint is stale.
@@ -838,6 +845,11 @@ impl ServerBoxApp {
     fn create_docker_container(&mut self) {
         if self.pending_action.is_some() {
             self.status = "Another action is already running".to_string();
+            return;
+        }
+        if let Err(error) = serverbox_core::docker::ensure_map_installed(&self.profile, &self.paths)
+        {
+            self.status = format!("Cannot create the server: {error}");
             return;
         }
         self.pending_action = Some("create".to_string());
@@ -2879,6 +2891,10 @@ impl ServerBoxApp {
     fn connection_card(&mut self, ui: &mut egui::Ui) {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
+        let map_ready = catalog::map_available_in_addons(
+            &self.profile.map,
+            &self.paths.addons_dir(&self.profile.id),
+        );
         let busy_label = self.pending_action.as_deref().map(action_status);
         let playit_live = self.playit_live();
         let (lan_address, playit_address) = overview_addresses(
@@ -2992,14 +3008,26 @@ impl ServerBoxApp {
                         } else if !self.snapshot_ready || !self.snapshot.scan_ok {
                             ui.label(egui::RichText::new("Checking…").color(MUTED));
                         } else if !created {
-                            if ui.add(primary_button("Create server")).clicked() {
+                            if ui
+                                .add_enabled(map_ready, primary_button("Create and start"))
+                                .on_disabled_hover_text(
+                                    "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                )
+                                .clicked()
+                            {
                                 self.create_docker_container();
                             }
                         } else if running {
                             if ui.button("Stop").clicked() {
                                 self.docker_action("stop", "stop");
                             }
-                        } else if ui.add(primary_button("Start server")).clicked() {
+                        } else if ui
+                            .add_enabled(map_ready, primary_button("Start server"))
+                            .on_disabled_hover_text(
+                                "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                            )
+                            .clicked()
+                        {
                             self.docker_action("start", "start");
                         }
                     });
@@ -3015,6 +3043,27 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
+            let map_ready = catalog::map_available_in_addons(
+                &self.profile.map,
+                &self.paths.addons_dir(&self.profile.id),
+            );
+            if !map_ready {
+                notice_card(
+                    ui,
+                    WARNING,
+                    "Map is not installed",
+                    &format!(
+                        "The saved map '{}' is not in this server's addons. Pick an installed map in Quick settings or add the campaign in Addons.",
+                        self.profile.map
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Open Addons").clicked() {
+                        self.tab = Tab::Addons;
+                    }
+                });
+                ui.add_space(8.0);
+            }
             if restart_prompt_visible(
                 self.snapshot.created,
                 self.snapshot.state == "running",
@@ -3032,7 +3081,13 @@ impl ServerBoxApp {
                         );
                         right_aligned(ui, |ui| {
                             if ui
-                                .add_enabled(!self.busy(), primary_button("Restart server"))
+                                .add_enabled(
+                                    !self.busy() && map_ready,
+                                    primary_button("Restart server"),
+                                )
+                                .on_disabled_hover_text(
+                                    "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                )
                                 .clicked()
                             {
                                 self.docker_action("restart", "restart");
@@ -3538,6 +3593,10 @@ impl ServerBoxApp {
                         "Start Docker Desktop to manage the container.",
                     );
                 } else {
+                    let map_ready = catalog::map_available_in_addons(
+                        &self.profile.map,
+                        &self.paths.addons_dir(&self.profile.id),
+                    );
                     ui.horizontal(|ui| {
                         let busy = self.busy();
                         let (label, color) = if let Some(action) = &self.pending_action {
@@ -3574,7 +3633,13 @@ impl ServerBoxApp {
                             if self.snapshot.created {
                                 let running = self.snapshot.state == "running";
                                 if ui
-                                    .add_enabled(!busy && running, egui::Button::new("Restart"))
+                                    .add_enabled(
+                                        !busy && running && map_ready,
+                                        egui::Button::new("Restart"),
+                                    )
+                                    .on_disabled_hover_text(
+                                        "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                    )
                                     .clicked()
                                 {
                                     self.docker_action("restart", "restart");
@@ -3583,7 +3648,10 @@ impl ServerBoxApp {
                                 let toggle = if running {
                                     ui.add_enabled(!busy, egui::Button::new("Stop"))
                                 } else {
-                                    ui.add_enabled(!busy, primary_button("Start"))
+                                    ui.add_enabled(!busy && map_ready, primary_button("Start"))
+                                        .on_disabled_hover_text(
+                                            "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                        )
                                 };
                                 if toggle.clicked() {
                                     let action = if running { "stop" } else { "start" };
@@ -3591,7 +3659,12 @@ impl ServerBoxApp {
                                 }
                             } else if !busy
                                 && self.snapshot.scan_ok
-                                && ui.add(primary_button("Create container")).clicked()
+                                && ui
+                                    .add_enabled(map_ready, primary_button("Create and start"))
+                                    .on_disabled_hover_text(
+                                        "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                    )
+                                    .clicked()
                             {
                                 self.create_docker_container();
                             }
