@@ -139,14 +139,20 @@ accepts a map id; `start` verifies that the map is installed before launching.
 | `addon-list` | List installed addons with enabled/disabled state |
 | `addon-set --name <vpk> --enabled true\|false` | Toggle an addon |
 | `addon-copy --names <vpk> [<vpk> ...]` | Copy only selected addons from the game |
-| `addon-delete --names <vpk> ...` | Delete selected addons |
-| `addon-delete --all` | Delete all addons |
+| `addon-delete --names <vpk> ...` | Delete selected addons and remove them from the running server volume |
+| `addon-delete --all` | Delete all addons and empty the server addon volume |
 | `addon-titles [--local]` | Resolve Workshop titles; `--local` includes the game folder |
 | `sync-ems` | Replace the server `ems` folder with the local game copy (server stopped) |
 
 `addons --restart` also restarts (or recreates) the server and reinitializes
 RCON after the sync. Addon art and the local/server lists in the GUI are a
 visual view of the same files; CLI commands use and report the file names.
+
+`addon-delete` removes the VPKs from both the host addons folder and the Docker
+addons volume, so the server no longer shows deleted files even before a
+restart. A restart is still required to unload an addon that the running engine
+already mounted. `addon-install`, `addon-copy` and `addons` stage the host
+folder; the next start or restart mirrors it into the volume.
 
 ## Config files and MOTD
 

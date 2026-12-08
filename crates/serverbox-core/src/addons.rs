@@ -350,24 +350,38 @@ where
             continue;
         }
         let disabled = PathBuf::from(format!("{}.disabled", target.display()));
-        if disabled.is_file() {
-            fs::remove_file(disabled)?;
+        let (desired, opposite) = if entry.enabled {
+            (target, disabled)
+        } else {
+            (disabled, target)
+        };
+        if opposite.is_file() {
+            fs::remove_file(opposite)?;
         }
         let unchanged = fs::metadata(&source)
             .ok()
-            .zip(fs::metadata(&target).ok())
+            .zip(fs::metadata(&desired).ok())
             .is_some_and(|(a, b)| a.len() == b.len());
         if unchanged {
             report.skipped.push(entry.path.clone());
         } else {
-            fs::copy(&source, &target)?;
+            fs::copy(&source, &desired)?;
             copy_preview(&source, server_addons, &entry.path)?;
             report.copied.push(entry.path.clone());
         }
         progress(done, total);
     }
 
+    write_addon_list(server_addons)?;
     Ok(report)
+}
+
+/// Keep the engine-facing addon list in sync with the files that are actually
+/// present. A `.vpk.disabled` file stays disabled; every active VPK is enabled.
+pub fn write_addon_list(dir: &Path) -> Result<()> {
+    let entries = server_addons(dir)?;
+    fs::write(dir.join("addonlist.txt"), serialize_addonlist(&entries))?;
+    Ok(())
 }
 
 fn relative_for_source(source: &Path) -> String {
@@ -549,6 +563,57 @@ pub fn sync_all(
     Ok(report)
 }
 
+/// Physical file names that must exist in the engine's addons folder for this
+/// entry set. Disabled addons are stored with the `.disabled` suffix.
+pub fn addon_file_paths(entries: &[AddonEntry]) -> Vec<String> {
+    let mut paths: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            if entry.enabled {
+                entry.path.clone()
+            } else {
+                format!("{}.disabled", entry.path)
+            }
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Stable fingerprint of the server addon set. Used to decide whether the
+/// Docker volume still matches the host folder before a start. Includes the
+/// enabled/disabled state and file metadata, so adding, removing or replacing
+/// a VPK forces a full mirror instead of a top-up that leaves stale files.
+pub fn addons_signature(addons_dir: &Path) -> Result<String> {
+    let mut entries = server_addons(addons_dir)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut data = String::new();
+    for entry in entries {
+        let path = server_addon_file(addons_dir, &entry)?;
+        let metadata = fs::metadata(path).ok();
+        let len = metadata.as_ref().map(fs::Metadata::len).unwrap_or(0);
+        let modified = metadata
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        data.push_str(&format!(
+            "{}\t{}\t{}\t{}\n",
+            entry.path, entry.enabled, len, modified
+        ));
+    }
+    if let Ok(list) = fs::read(addons_dir.join("addonlist.txt")) {
+        data.push_str("addonlist\\n");
+        data.push_str(&String::from_utf8_lossy(&list));
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in data.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(format!("{hash:016x}"))
+}
+
 /// Inventory of VPK files currently installed on the server mount.
 ///
 /// `srcds` mounts every `*.vpk` under `addons/` and `addons/workshop/` and
@@ -646,6 +711,7 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     if disabled.is_file() {
         fs::remove_file(disabled)?;
     }
+    write_addon_list(server_addons)?;
     Ok(name)
 }
 
@@ -658,6 +724,7 @@ pub fn copy_selected_to_server_with_progress(
     mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
     let source = normalize_game_root(game_root).join("addons");
+    let local = local_addons(game_root)?;
     fs::create_dir_all(server_addons)?;
     let total = names.len();
     let mut copied = 0;
@@ -669,23 +736,34 @@ pub fn copy_selected_to_server_with_progress(
                 return Err(error);
             }
         };
-        let target_file = safe_target(server_addons, name)?;
         if !source_file.is_file() {
             progress(index + 1, total);
             continue;
         }
-        if let Some(parent) = target_file.parent() {
+        let enabled = local
+            .iter()
+            .find(|entry| entry.path.eq_ignore_ascii_case(name))
+            .map(|entry| entry.enabled)
+            .unwrap_or(true);
+        let target_file = safe_target(server_addons, name)?;
+        let disabled = PathBuf::from(format!("{}.disabled", target_file.display()));
+        let (desired, opposite) = if enabled {
+            (target_file, disabled)
+        } else {
+            (disabled, target_file)
+        };
+        if opposite.is_file() {
+            fs::remove_file(opposite)?;
+        }
+        if let Some(parent) = desired.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&source_file, &target_file)?;
+        fs::copy(&source_file, &desired)?;
         copy_preview(&source_file, server_addons, name)?;
-        let disabled = PathBuf::from(format!("{}.disabled", target_file.display()));
-        if disabled.is_file() {
-            fs::remove_file(disabled)?;
-        }
         copied += 1;
         progress(index + 1, total);
     }
+    write_addon_list(server_addons)?;
     Ok(copied)
 }
 
@@ -700,6 +778,18 @@ pub fn copy_selected_to_server(
 
 /// Delete selected (or all) addons from the server mount.
 pub fn remove_addons(server_addons: &Path, names: &[String], all: bool) -> Result<usize> {
+    Ok(remove_addons_with_report(server_addons, names, all)?.len())
+}
+
+/// Delete selected (or all) addons and return their logical paths.
+///
+/// The Docker addons volume is a separate copy, so the caller needs the exact
+/// list to remove the same files from the engine before the next start.
+pub fn remove_addons_with_report(
+    server_addons: &Path,
+    names: &[String],
+    all: bool,
+) -> Result<Vec<String>> {
     let current = self::server_addons(server_addons)?;
     let remove: Vec<AddonEntry> = if all {
         current.clone()
@@ -709,13 +799,16 @@ pub fn remove_addons(server_addons: &Path, names: &[String], all: bool) -> Resul
             .filter(|entry| names.contains(&entry.path))
             .collect()
     };
+    let mut removed = Vec::with_capacity(remove.len());
     for entry in &remove {
         let path = server_addon_file(server_addons, entry)?;
         if path.is_file() {
             fs::remove_file(path)?;
         }
+        removed.push(entry.path.clone());
     }
-    Ok(remove.len())
+    write_addon_list(server_addons)?;
+    Ok(removed)
 }
 
 /// Enable or disable one installed addon.
@@ -741,6 +834,7 @@ pub fn set_addon_enabled(server_addons: &Path, relative: &str, enabled: bool) ->
         fs::remove_file(to)?;
     }
     fs::rename(from, to)?;
+    write_addon_list(server_addons)?;
     Ok(())
 }
 
@@ -1055,6 +1149,114 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn expected_volume_files_keep_the_disabled_suffix() {
+        let entries = vec![
+            AddonEntry {
+                path: "santa_monica.vpk".to_string(),
+                enabled: true,
+            },
+            AddonEntry {
+                path: "workshop/123.vpk".to_string(),
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            addon_file_paths(&entries),
+            vec!["santa_monica.vpk", "workshop/123.vpk.disabled"],
+            "a disabled addon must be compared by its actual renamed file"
+        );
+    }
+
+    #[test]
+    fn addon_signature_changes_when_the_installed_set_or_state_changes() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-signature-{stamp}"));
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        fs::write(server.join("a.vpk"), b"a").unwrap();
+
+        let first = addons_signature(&server).unwrap();
+        assert_eq!(first, addons_signature(&server).unwrap());
+        fs::write(server.join("workshop/b.vpk"), b"b").unwrap();
+        let second = addons_signature(&server).unwrap();
+        assert_ne!(first, second, "adding a VPK must change the signature");
+        set_addon_enabled(&server, "a.vpk", false).unwrap();
+        let third = addons_signature(&server).unwrap();
+        assert_ne!(second, third, "disabling a VPK must change the signature");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_addons_reports_the_paths_that_must_leave_the_volume() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-remove-report-{stamp}"));
+        let server = dir.join("server");
+        fs::create_dir_all(server.join("workshop")).unwrap();
+        fs::write(server.join("keep.vpk"), b"keep").unwrap();
+        fs::write(server.join("drop.vpk"), b"drop").unwrap();
+        fs::write(server.join("workshop/off.vpk.disabled"), b"off").unwrap();
+        write_addon_list(&server).unwrap();
+
+        let removed = remove_addons_with_report(
+            &server,
+            &["drop.vpk".to_string(), "workshop/off.vpk".to_string()],
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(removed, vec!["drop.vpk", "workshop/off.vpk"]);
+        assert!(server.join("keep.vpk").is_file());
+        assert!(!server.join("drop.vpk").exists());
+        assert!(!server.join("workshop/off.vpk.disabled").exists());
+        let list = fs::read_to_string(server.join("addonlist.txt")).unwrap();
+        assert!(list.contains("keep.vpk"));
+        assert!(!list.contains("drop.vpk"));
+        assert!(!list.contains("off.vpk"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sync_preserves_disabled_state_and_writes_addonlist() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-sync-disabled-{stamp}"));
+        let game = dir.join("game");
+        let game_addons = game.join("left4dead2/addons");
+        let workshop = game_addons.join("workshop");
+        let server = dir.join("server");
+        let backups = dir.join("backups");
+        fs::create_dir_all(&workshop).unwrap();
+        fs::create_dir_all(&server).unwrap();
+        fs::write(workshop.join("123.vpk"), b"vpk").unwrap();
+        fs::write(
+            game.join("left4dead2/addonlist.txt"),
+            "\"workshop/123.vpk\" \"0\"\n",
+        )
+        .unwrap();
+
+        sync_to_server(&game, &server, &backups).unwrap();
+
+        assert!(!server.join("workshop/123.vpk").exists());
+        assert!(server.join("workshop/123.vpk.disabled").is_file());
+        let listed = fs::read_to_string(server.join("addonlist.txt")).unwrap();
+        assert!(listed.contains("\"workshop/123.vpk\" \"0\""));
+        let entries = server_addons(&server).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path == "workshop/123.vpk")
+            .unwrap();
+        assert!(!entry.enabled);
+        fs::remove_dir_all(dir).unwrap();
+    }
     fn test_entry() -> [u8; 18] {
         let mut entry = [0u8; 18];
         entry[6] = 0xFF;

@@ -742,10 +742,11 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Restart => {
             let docker = docker_client()?;
             docker.remove_playit(&profile).await?;
-            docker.sync_addons_for_profile(&profile, &paths).await?;
-            if !recreate_if_stale(&docker, &profile, &paths).await? {
-                docker.restart(&profile.container_name).await?;
+            let recreated = recreate_if_stale(&docker, &profile, &paths).await?;
+            if !recreated && docker.exists(&profile.container_name).await {
+                docker.stop(&profile.container_name).await?;
             }
+            docker.sync_addons_for_profile(&profile, &paths).await?;
             let report = docker
                 .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
                 .await?;
@@ -840,11 +841,14 @@ async fn run(cli: Cli) -> Result<()> {
             };
             println!("{report}");
             if restart {
-                docker
-                    .sync_full_addons_for_profile(&profile, &paths)
-                    .await?;
-                if !recreate_if_stale(&docker, &profile, &paths).await? {
-                    docker.restart(&profile.container_name).await?;
+                let recreated = recreate_if_stale(&docker, &profile, &paths).await?;
+                if !recreated && docker.exists(&profile.container_name).await {
+                    docker.stop(&profile.container_name).await?;
+                }
+                if !recreated {
+                    docker
+                        .sync_full_addons_for_profile(&profile, &paths)
+                        .await?;
                 }
                 let report = docker
                     .ensure_online(&profile, &paths, ONLINE_TIMEOUT, |msg| println!("{msg}"))
@@ -985,8 +989,26 @@ async fn run(cli: Cli) -> Result<()> {
             println!("copied {count} addons");
         }
         Commands::AddonDelete { names, all } => {
-            let count = addons::remove_addons(&paths.addons_dir(&profile.id), &names, all)?;
-            println!("deleted {count} addons");
+            let removed =
+                addons::remove_addons_with_report(&paths.addons_dir(&profile.id), &names, all)?;
+            println!("deleted {} addons", removed.len());
+            if !removed.is_empty() {
+                match docker_client() {
+                    Ok(docker) => {
+                        if docker.exists(&profile.container_name).await {
+                            docker
+                                .remove_addons_from_volume_for_profile(
+                                    &profile, &paths, &removed, all,
+                                )
+                                .await?;
+                            println!("removed them from the server volume");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Warning: could not clean the server volume: {error}");
+                    }
+                }
+            }
         }
         Commands::AddonTitles { local } => {
             let mut ids: Vec<u64> = addons::server_addons(&paths.addons_dir(&profile.id))?

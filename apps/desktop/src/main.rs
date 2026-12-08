@@ -61,6 +61,8 @@ struct PlayitClaim {
 
 #[derive(Clone, Default)]
 struct Snapshot {
+    /// Incremented when a snapshot must be discarded (focus/tab/profile change).
+    epoch: u64,
     state: String,
     created: bool,
     resources: ResourceStats,
@@ -219,6 +221,10 @@ struct ServerBoxApp {
     no_texture: HashSet<String>,
     snapshot: Snapshot,
     snapshot_ready: bool,
+    /// False while the window was inactive or a fresh snapshot is still loading.
+    snapshot_fresh: bool,
+    snapshot_epoch: u64,
+    was_active: bool,
     last_snapshot: Instant,
     /// Last tab whose statistics were shown; a tab switch forces a refresh.
     last_tab: Tab,
@@ -401,6 +407,9 @@ impl ServerBoxApp {
             no_texture: HashSet::new(),
             snapshot: Snapshot::default(),
             snapshot_ready: false,
+            snapshot_fresh: false,
+            snapshot_epoch: 0,
+            was_active: false,
             last_snapshot: Instant::now() - Duration::from_secs(5),
             last_tab: Tab::Dashboard,
             snapshot_in_flight: Arc::new(AtomicBool::new(false)),
@@ -491,6 +500,7 @@ impl ServerBoxApp {
         if self.snapshot_in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
+        let snapshot_epoch = self.snapshot_epoch;
         self.last_snapshot = Instant::now();
         let name = self.profile.container_name.clone();
         let port = self.profile.port;
@@ -678,6 +688,7 @@ impl ServerBoxApp {
                     None
                 };
                 Snapshot {
+                    epoch: snapshot_epoch,
                     state,
                     created,
                     resources,
@@ -759,7 +770,6 @@ impl ServerBoxApp {
         let max_players = self.profile.max_players;
         let profile = self.profile.clone();
         let paths = self.paths.clone();
-        let full_addons = self.addons_restart_notice;
         let tx = self.tx.clone();
         self.dispatch(label, async move {
             // The relay shares the game container's network namespace, so it
@@ -780,20 +790,15 @@ impl ServerBoxApp {
                 docker.create_server(&profile, &paths).await?;
                 recreated = true;
             }
-            if matches!(action, "start" | "restart") && !recreated {
-                if full_addons {
-                    docker
-                        .sync_full_addons_for_profile(&profile, &paths)
-                        .await?;
-                } else {
-                    docker.sync_addons_for_profile(&profile, &paths).await?;
-                }
+            if action == "start" && !recreated {
+                docker.sync_addons_for_profile(&profile, &paths).await?;
             }
             let mut note = String::new();
             match action {
                 "start" | "restart" => {
                     if action == "restart" && !recreated {
-                        docker.restart(&name).await?;
+                        docker.stop(&name).await?;
+                        docker.sync_addons_for_profile(&profile, &paths).await?;
                     }
                     let ptx = tx.clone();
                     let report = docker
@@ -1381,6 +1386,8 @@ impl ServerBoxApp {
         self.sync_profile_from_cfg();
         self.refresh_server_addons();
         self.refresh_campaigns();
+        self.snapshot_fresh = false;
+        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
         self.last_snapshot = Instant::now() - Duration::from_secs(5);
         self.status = format!("Switched to {}", self.profile.hostname);
     }
@@ -1803,8 +1810,12 @@ impl ServerBoxApp {
             self.sync_campaign_indices();
         }
         while let Ok(snapshot) = self.srx.try_recv() {
+            if snapshot.epoch != self.snapshot_epoch {
+                continue;
+            }
             self.snapshot = snapshot;
             self.snapshot_ready = true;
+            self.snapshot_fresh = true;
             if self.snapshot.created
                 && self.pending_action.is_none()
                 && !self.port_recreate_attempted
@@ -2521,6 +2532,30 @@ impl ServerBoxApp {
         }
     }
 
+    /// Deleting from the host folder is not enough: the engine mounts a
+    /// separate Docker volume, so the same files must leave it now. Otherwise
+    /// the GUI says "deleted" while the server still has the addon.
+    fn remove_addons_from_engine_volume(&mut self, names: Vec<String>, all: bool) {
+        if names.is_empty() || !self.docker_ok || !self.snapshot.created {
+            return;
+        }
+        if self.pending_action.is_some() {
+            // A start/stop is in flight; that flow re-mirrors the volume.
+            return;
+        }
+        self.pending_action = Some("remove-addons".to_string());
+        let count = names.len();
+        let profile = self.profile.clone();
+        let paths = self.paths.clone();
+        self.dispatch("remove-addons", async move {
+            let docker = DockerClient::connect()?;
+            docker
+                .remove_addons_from_volume_for_profile(&profile, &paths, &names, all)
+                .await?;
+            Ok(format!("removed {count} addons from the server"))
+        });
+    }
+
     fn install_paths(&mut self, paths: Vec<PathBuf>) {
         if !paths.is_empty() {
             self.addons_restart_notice = true;
@@ -2881,6 +2916,11 @@ impl ServerBoxApp {
     fn connection_card(&mut self, ui: &mut egui::Ui) {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
+        let loading = snapshot_loading(
+            self.docker_ok,
+            self.snapshot_fresh,
+            self.pending_action.is_some(),
+        );
         let map_ready = catalog::map_available_in_addons(
             &self.profile.map,
             &self.paths.addons_dir(&self.profile.id),
@@ -2893,7 +2933,13 @@ impl ServerBoxApp {
             playit_live,
             self.playit_address.as_deref(),
         );
-        let (title, subtitle, color) = if let Some(label) = busy_label {
+        let (title, subtitle, color) = if loading {
+            (
+                "Loading server state".to_string(),
+                "Waiting for a fresh snapshot after the window was in the background.".to_string(),
+                MUTED,
+            )
+        } else if let Some(label) = busy_label {
             (
                 label.to_string(),
                 "Waiting for Docker to finish. Other actions are disabled until then.".to_string(),
@@ -2955,28 +3001,30 @@ impl ServerBoxApp {
                             egui::Label::new(egui::RichText::new(subtitle).size(12.5).color(MUTED))
                                 .wrap(),
                         );
-                        ui.add_space(8.0);
-                        address_grid(
-                            ui,
-                            &lan_address,
-                            self.snapshot.lan_ping_ms,
-                            playit_address
-                                .as_deref()
-                                .map(|address| (address, self.snapshot.playit_ping_ms)),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.busy(), egui::Button::new("Change port"))
-                                .on_hover_text(
-                                    "Change the published game port. 27015 is reserved for the L4D2 client.",
-                                )
-                                .clicked()
-                            {
-                                self.port_popup = true;
-                                self.port_edit = self.profile.port.to_string();
-                            }
-                        });
+                        if !loading {
+                            ui.add_space(8.0);
+                            address_grid(
+                                ui,
+                                &lan_address,
+                                self.snapshot.lan_ping_ms,
+                                playit_address
+                                    .as_deref()
+                                    .map(|address| (address, self.snapshot.playit_ping_ms)),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(!self.busy(), egui::Button::new("Change port"))
+                                    .on_hover_text(
+                                        "Change the published game port. 27015 is reserved for the L4D2 client.",
+                                    )
+                                    .clicked()
+                                {
+                                    self.port_popup = true;
+                                    self.port_edit = self.profile.port.to_string();
+                                }
+                            });
+                        }
                     });
 
                     right_aligned(ui, |ui| {
@@ -2993,6 +3041,8 @@ impl ServerBoxApp {
                                     Err(error) => self.status = format!("Error: {error}"),
                                 }
                             }
+                        } else if loading {
+                            ui.label(egui::RichText::new("Loading…").color(MUTED));
                         } else if let Some(label) = busy_label {
                             ui.label(egui::RichText::new(label).color(WARNING));
                         } else if !self.snapshot_ready || !self.snapshot.scan_ok {
@@ -3033,6 +3083,11 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
+            let loading = snapshot_loading(
+                self.docker_ok,
+                self.snapshot_fresh,
+                self.pending_action.is_some(),
+            );
             let map_ready = catalog::map_available_in_addons(
                 &self.profile.map,
                 &self.paths.addons_dir(&self.profile.id),
@@ -3054,11 +3109,13 @@ impl ServerBoxApp {
                 });
                 ui.add_space(8.0);
             }
-            if restart_prompt_visible(
-                self.snapshot.created,
-                self.snapshot.state == "running",
-                self.restart_required,
-            ) {
+            if !loading
+                && restart_prompt_visible(
+                    self.snapshot.created,
+                    self.snapshot.state == "running",
+                    self.restart_required,
+                )
+            {
                 card(ui, |ui| {
                     ui.horizontal(|ui| {
                         status_dot(ui, WARNING, 10.0);
@@ -3087,7 +3144,8 @@ impl ServerBoxApp {
                 });
                 ui.add_space(8.0);
             }
-            if self.snapshot.state == "running"
+            if !loading
+                && self.snapshot.state == "running"
                 && self.snapshot.query.map.is_some()
                 && let Some(actual) = self.snapshot.tickrate
                 && actual != self.profile.tickrate
@@ -3144,7 +3202,8 @@ impl ServerBoxApp {
                     self.pull_speed
                 )));
             }
-            if let Some((current, total)) = self.snapshot.install
+            if !loading
+                && let Some((current, total)) = self.snapshot.install
                 && current < total
             {
                 ui.add_space(8.0);
@@ -3156,7 +3215,8 @@ impl ServerBoxApp {
                     )),
                 );
             }
-            if self.snapshot.state == "running"
+            if !loading
+                && self.snapshot.state == "running"
                 && self.snapshot.query.map.is_none()
                 && self.snapshot.steam_stall
             {
@@ -3179,25 +3239,45 @@ impl ServerBoxApp {
     fn metrics_row(&mut self, ui: &mut egui::Ui) {
         let gap = 8.0;
         let width = ((ui.available_width() - gap * 3.0) / 4.0).floor();
-        let players = format!(
-            "{}/{}",
-            self.snapshot.query.players.unwrap_or(0),
-            self.profile.max_players
+        let loading = snapshot_loading(
+            self.docker_ok,
+            self.snapshot_fresh,
+            self.pending_action.is_some(),
         );
+        let players = if loading {
+            "…".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                self.snapshot.query.players.unwrap_or(0),
+                self.profile.max_players
+            )
+        };
         // Show the cvar the server actually runs with. The value in the
         // client's net_graph can read 101-105 because it is measured with
         // timing jitter, not because the tickrate changed.
-        let tickrate = self
-            .snapshot
-            .tickrate
-            .unwrap_or(self.profile.tickrate)
-            .to_string();
-        let cpu = cpu_label(self.snapshot.resources.cpu_percent);
-        let ram = memory_label(
-            self.snapshot.resources.memory_mb,
-            self.snapshot.resources.memory_limit_mb,
-            self.profile.memory_mb,
-        );
+        let tickrate = if loading {
+            "…".to_string()
+        } else {
+            self.snapshot
+                .tickrate
+                .unwrap_or(self.profile.tickrate)
+                .to_string()
+        };
+        let cpu = if loading {
+            "…".to_string()
+        } else {
+            cpu_label(self.snapshot.resources.cpu_percent)
+        };
+        let ram = if loading {
+            "…".to_string()
+        } else {
+            memory_label(
+                self.snapshot.resources.memory_mb,
+                self.snapshot.resources.memory_limit_mb,
+                self.profile.memory_mb,
+            )
+        };
         ui.horizontal(|ui| {
             stat_tile(ui, width, "Players", &players, SUCCESS);
             stat_tile(ui, width, "Tickrate", &tickrate, ACCENT).on_hover_text(
@@ -3213,10 +3293,16 @@ impl ServerBoxApp {
     }
 
     fn quick_settings_card(&mut self, ui: &mut egui::Ui) {
+        let loading = snapshot_loading(
+            self.docker_ok,
+            self.snapshot_fresh,
+            self.pending_action.is_some(),
+        );
         card(ui, |ui| {
             section_label(ui, "Quick settings");
             ui.add_space(8.0);
-            if self.snapshot.state == "running"
+            if !loading
+                && self.snapshot.state == "running"
                 && let Some(live_map) = self.snapshot.query.map.clone()
             {
                 let live_mode = self.snapshot.live_mode.clone().unwrap_or_default();
@@ -3274,7 +3360,7 @@ impl ServerBoxApp {
                 });
                 ui.add_space(6.0);
             }
-            let map = if self.snapshot.state == "running" {
+            let map = if !loading && self.snapshot.state == "running" {
                 self.snapshot
                     .query
                     .map
@@ -3594,8 +3680,13 @@ impl ServerBoxApp {
                         &self.profile.map,
                         &self.paths.addons_dir(&self.profile.id),
                     );
+                    let loading = snapshot_loading(
+                        self.docker_ok,
+                        self.snapshot_fresh,
+                        self.pending_action.is_some(),
+                    );
                     ui.horizontal(|ui| {
-                        let busy = self.busy();
+                        let busy = self.busy() || loading;
                         let (label, color) = if let Some(action) = &self.pending_action {
                             let text = if action == "create" {
                                 "Creating container…"
@@ -3603,6 +3694,8 @@ impl ServerBoxApp {
                                 action_status(action)
                             };
                             (text, WARNING)
+                        } else if loading {
+                            ("Loading server state…", MUTED)
                         } else if !self.snapshot_ready || !self.snapshot.scan_ok {
                             ("Looking for an existing container…", MUTED)
                         } else if self.snapshot.state == "running" {
@@ -5710,6 +5803,30 @@ fn window_active(focused: bool, minimized: bool, occluded: bool) -> bool {
     focused && !minimized && !occluded
 }
 
+/// A stale snapshot must look like loading, not like a server that is stopped.
+/// An action in progress has its own status text and must not be hidden.
+fn snapshot_loading(docker_ok: bool, snapshot_fresh: bool, pending_action: bool) -> bool {
+    docker_ok && !snapshot_fresh && !pending_action
+}
+
+/// True only when the window was in the background and has just come back.
+fn focus_returned(active: bool, was_active: bool) -> bool {
+    active && !was_active
+}
+
+/// A snapshot older than this is stale even without a focus event. Minimized
+/// or occluded windows can skip the inactive frames that normally reset it.
+fn snapshot_expired(snapshot_fresh: bool, elapsed: Duration) -> bool {
+    snapshot_fresh && elapsed > Duration::from_secs(8)
+}
+
+/// A confirmation window stays open only while it is requested and its title
+/// bar was not used. An action clears the request first, so the `open` value
+/// captured at the start of the frame must not bring the window back.
+fn dialog_stays_open(requested: bool, window_open: bool) -> bool {
+    requested && window_open
+}
+
 /// The Overview always shows the LAN address and adds the playit address only
 /// while the optional tunnel is actually live. playit can hand out a different
 /// address between sessions, so a cached address must not be shown early.
@@ -6005,6 +6122,7 @@ fn action_status(action: &str) -> &'static str {
         "recreate" => "Recreating…",
         "remove" => "Removing…",
         "sync-ems" => "Syncing EMS…",
+        "remove-addons" => "Removing addons…",
         "image-update" => "Checking image updates…",
         "playit-start" => "Starting the internet tunnel…",
         "playit-stop" => "Stopping the internet tunnel…",
@@ -6214,6 +6332,8 @@ impl eframe::App for ServerBoxApp {
         // statistics are paused on that page.
         if self.tab != self.last_tab {
             self.last_tab = self.tab;
+            self.snapshot_fresh = false;
+            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
             self.last_snapshot = Instant::now() - Duration::from_secs(10);
             self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
         }
@@ -6254,12 +6374,34 @@ impl eframe::App for ServerBoxApp {
                 repaint.request_repaint();
             });
         }
+        if focus_returned(active, self.was_active) {
+            // Returning from the background: hide the old snapshot until a
+            // fresh one arrives instead of showing a Start button for a server
+            // that is already running.
+            self.snapshot_fresh = false;
+            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+            self.last_snapshot = Instant::now() - Duration::from_secs(10);
+        }
+        self.was_active = active;
+        if !active {
+            self.snapshot_fresh = false;
+        }
+        if snapshot_expired(self.snapshot_fresh, self.last_snapshot.elapsed()) {
+            // Safety net for a focus event that did not produce an inactive
+            // frame (minimized/occluded windows can skip redraws).
+            self.snapshot_fresh = false;
+            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+        }
         if active {
             let full = self.tab == Tab::Dashboard;
-            match poll_action(active, self.tab, self.last_snapshot.elapsed()) {
-                PollAction::Refresh => self.refresh_snapshot(full),
-                PollAction::Wait(delay) => ui.ctx().request_repaint_after(delay),
-                PollAction::Idle => {}
+            if !self.snapshot_fresh {
+                self.refresh_snapshot(full);
+            } else {
+                match poll_action(active, self.tab, self.last_snapshot.elapsed()) {
+                    PollAction::Refresh => self.refresh_snapshot(full),
+                    PollAction::Wait(delay) => ui.ctx().request_repaint_after(delay),
+                    PollAction::Idle => {}
+                }
             }
         }
         // The public tunnel address changes only when the user edits the
@@ -6779,7 +6921,7 @@ impl eframe::App for ServerBoxApp {
                     }
                 });
             });
-        self.confirm_delete = confirm_open;
+        self.confirm_delete = dialog_stays_open(self.confirm_delete, confirm_open);
 
         let mut remove_open = self.confirm_remove_container;
         egui::Window::new("Remove container?")
@@ -6803,7 +6945,8 @@ impl eframe::App for ServerBoxApp {
                     }
                 });
             });
-        self.confirm_remove_container = remove_open;
+        self.confirm_remove_container =
+            dialog_stays_open(self.confirm_remove_container, remove_open);
 
         let mut del_sel_open = self.confirm_delete_selected_addons;
         egui::Window::new("Delete selected addons?")
@@ -6821,12 +6964,15 @@ impl eframe::App for ServerBoxApp {
                     if ui.button("Delete").clicked() {
                         let server_dir = self.paths.addons_dir(&self.profile.id);
                         let selected: Vec<String> = self.selected_server.iter().cloned().collect();
-                        match addons::remove_addons(&server_dir, &selected, false) {
-                            Ok(count) => {
+                        let mut removed = Vec::new();
+                        match addons::remove_addons_with_report(&server_dir, &selected, false) {
+                            Ok(paths) => {
+                                let count = paths.len();
                                 self.status = format!("Deleted {count} addons");
                                 if count > 0 {
                                     self.addons_restart_notice = true;
                                 }
+                                removed = paths;
                             }
                             Err(error) => self.status = format!("Error: {error}"),
                         }
@@ -6834,10 +6980,12 @@ impl eframe::App for ServerBoxApp {
                         self.refresh_server_addons();
                         self.refresh_campaigns();
                         self.confirm_delete_selected_addons = false;
+                        self.remove_addons_from_engine_volume(removed, false);
                     }
                 });
             });
-        self.confirm_delete_selected_addons = del_sel_open;
+        self.confirm_delete_selected_addons =
+            dialog_stays_open(self.confirm_delete_selected_addons, del_sel_open);
 
         let mut del_all_open = self.confirm_delete_all_addons;
         egui::Window::new("Delete all addons?")
@@ -6853,12 +7001,15 @@ impl eframe::App for ServerBoxApp {
                     ui.add_space(8.0);
                     if ui.button("Delete all").clicked() {
                         let server_dir = self.paths.addons_dir(&self.profile.id);
-                        match addons::remove_addons(&server_dir, &[], true) {
-                            Ok(count) => {
+                        let mut removed = Vec::new();
+                        match addons::remove_addons_with_report(&server_dir, &[], true) {
+                            Ok(paths) => {
+                                let count = paths.len();
                                 self.status = format!("Deleted {count} addons");
                                 if count > 0 {
                                     self.addons_restart_notice = true;
                                 }
+                                removed = paths;
                             }
                             Err(error) => self.status = format!("Error: {error}"),
                         }
@@ -6866,10 +7017,12 @@ impl eframe::App for ServerBoxApp {
                         self.refresh_server_addons();
                         self.refresh_campaigns();
                         self.confirm_delete_all_addons = false;
+                        self.remove_addons_from_engine_volume(removed, true);
                     }
                 });
             });
-        self.confirm_delete_all_addons = del_all_open;
+        self.confirm_delete_all_addons =
+            dialog_stays_open(self.confirm_delete_all_addons, del_all_open);
 
         if let Some(name) = self.confirm_delete_motd_image.clone() {
             let mut open = true;
@@ -6923,7 +7076,7 @@ impl eframe::App for ServerBoxApp {
                     }
                 }
             });
-        self.port_popup = popup_open;
+        self.port_popup = dialog_stays_open(self.port_popup, popup_open);
     }
 }
 
@@ -7252,6 +7405,57 @@ mod tests {
         );
         assert!(!window_active(true, true, false), "minimized window");
         assert!(!window_active(true, false, true), "fully occluded window");
+    }
+
+    #[test]
+    fn stale_snapshot_shows_loading_instead_of_actions() {
+        assert!(snapshot_loading(true, false, false));
+        assert!(
+            !snapshot_loading(true, true, false),
+            "a fresh snapshot must show the real Start/Stop state"
+        );
+        assert!(
+            !snapshot_loading(true, false, true),
+            "an action in progress has its own status text"
+        );
+        assert!(
+            !snapshot_loading(false, false, false),
+            "without Docker the scan state is more useful than a loading label"
+        );
+    }
+
+    #[test]
+    fn returning_from_the_background_invalidates_the_snapshot_once() {
+        assert!(focus_returned(true, false));
+        assert!(
+            !focus_returned(true, true),
+            "an already active window must not reload on every frame"
+        );
+        assert!(!focus_returned(false, true));
+    }
+
+    #[test]
+    fn an_old_snapshot_expires_even_without_a_focus_event() {
+        assert!(snapshot_expired(true, Duration::from_secs(9)));
+        assert!(!snapshot_expired(true, Duration::from_secs(8)));
+        assert!(!snapshot_expired(true, Duration::from_secs(1)));
+        assert!(
+            !snapshot_expired(false, Duration::from_secs(60)),
+            "an already stale snapshot needs no second expiry"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_dialog_closes_even_while_egui_still_reports_it_open() {
+        assert!(dialog_stays_open(true, true));
+        assert!(
+            !dialog_stays_open(false, true),
+            "an action clears the request; the stale open flag must not reopen the dialog"
+        );
+        assert!(
+            !dialog_stays_open(true, false),
+            "the title-bar X closes the dialog"
+        );
     }
 
     #[test]

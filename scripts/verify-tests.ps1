@@ -153,13 +153,7 @@ $cases = @(
         Test = 'addons::tests::ems_dir_accepts_the_game_root_or_left4dead2'
         Why = 'ems settings live in left4dead2/ems, not an old path'
     },
-    @{
-        File = 'crates/serverbox-core/src/docker.rs'
-        Find = 'cp -a -n /src/. /dst/'
-        Replace = 'true'
-        Test = 'docker::tests::addon_top_up_adds_files_without_wiping_the_volume'
-        Why = 'a campaign added on the host must reach the volume the engine mounts'
-    },
+
     @{
         File = 'crates/serverbox-core/src/docker.rs'
         Find = 'cp -a -n /cfg/. /dst/'
@@ -362,6 +356,48 @@ $cases = @(
         Replace = '&& true'
         Test = 'docker::tests::detects_a_steam_initialization_stall'
         Why = 'a server that reached VAC/map is not in a Steam stall'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'hash = hash.wrapping_mul(0x0000_0100_0000_01b3);'
+        Replace = 'hash = 0x1234;'
+        Test = 'addons::tests::addon_signature_changes_when_the_installed_set_or_state_changes'
+        Why = 'the volume mirror must notice added, removed or disabled addons'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'let (desired, opposite) = if entry.enabled {'
+        Replace = 'let (desired, opposite) = if true {'
+        Test = 'addons::tests::sync_preserves_disabled_state_and_writes_addonlist'
+        Why = 'a disabled client addon must stay disabled on the server'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'removed.push(entry.path.clone());'
+        Replace = 'let _ = entry;'
+        Test = 'addons::tests::removing_addons_reports_the_paths_that_must_leave_the_volume'
+        Why = 'deleting an addon must return its path so the same file leaves the docker volume'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'format!("{}.disabled", entry.path)'
+        Replace = 'entry.path.clone()'
+        Test = 'addons::tests::expected_volume_files_keep_the_disabled_suffix'
+        Why = 'the volume check must compare a disabled addon by its renamed file'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '\"/dst/$name.disabled\"'
+        Replace = '\"/dst/$name\"'
+        Test = 'docker::tests::addon_removal_script_deletes_enabled_and_disabled_vpks'
+        Why = 'deleting a disabled addon must remove the renamed .vpk.disabled file too'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'find /dst -type f'
+        Replace = 'true'
+        Test = 'docker::tests::addon_mirror_script_removes_hidden_stale_vpks_before_copying'
+        Why = 'a hidden stale VPK must be deleted before the host folder is copied'
     },
     @{
         File = 'crates/serverbox-core/src/catalog.rs'
@@ -665,6 +701,34 @@ $cases = @(
         Replace = '"playit-start-x" =>'
         Test = 'tests::action_status_names_the_new_actions'
         Why = 'the busy status must name the tunnel action, not the generic one'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'docker_ok && !snapshot_fresh && !pending_action'
+        Replace = 'docker_ok && !snapshot_fresh'
+        Test = 'tests::stale_snapshot_shows_loading_instead_of_actions'
+        Why = 'a stale snapshot must show loading, while a running action keeps its own label'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'active && !was_active'
+        Replace = 'active'
+        Test = 'tests::returning_from_the_background_invalidates_the_snapshot_once'
+        Why = 'only the transition back from the background may discard the old snapshot'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'snapshot_fresh && elapsed > Duration::from_secs(8)'
+        Replace = 'elapsed > Duration::from_secs(8)'
+        Test = 'tests::an_old_snapshot_expires_even_without_a_focus_event'
+        Why = 'a stale snapshot must not stay fresh when no focus event arrives'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'requested && window_open'
+        Replace = 'requested || window_open'
+        Test = 'tests::a_confirmed_dialog_closes_even_while_egui_still_reports_it_open'
+        Why = 'a confirmation must close after its action instead of waiting for the X'
     },
     @{
         File = 'crates/serverbox-core/src/catalog.rs'

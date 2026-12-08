@@ -361,7 +361,7 @@ impl DockerClient {
                 &format!("{volume}:/dst"),
                 image,
                 "-c",
-                "rm -rf /dst/* && cp -a /src/. /dst/ && chown -R louis:louis /dst",
+                addons_mirror_script(),
             ])
             .output()
             .await
@@ -375,43 +375,205 @@ impl DockerClient {
         Ok(())
     }
 
-    /// Copy addons that exist on the host but are missing from the volume,
-    /// leaving the rest untouched. Called before every start so a campaign the
-    /// map picker offers is always visible to the engine as well.
-    pub async fn sync_missing_addons_volume(
+    /// Signature stored inside the addons volume after the last successful
+    /// mirror. Reading it from the volume (not from the host) also detects a
+    /// deleted or replaced volume.
+    pub async fn addons_volume_signature(
+        &self,
+        profile: &ServerProfile,
+        image: &str,
+    ) -> Result<Option<String>> {
+        let volume = addons_volume_name(&profile.id);
+        let output = quiet(tokio::process::Command::new("docker"))
+            .args([
+                "run",
+                "--rm",
+                "-v",
+                &format!("{volume}:/dst"),
+                "--entrypoint",
+                "sh",
+                image,
+                "-c",
+                "cat /dst/.serverbox-addons-signature 2>/dev/null || true",
+            ])
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker addon signature: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not read the addons volume signature: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        Ok((!value.is_empty()).then_some(value))
+    }
+
+    /// VPK files that currently exist in the engine volume, relative to its
+    /// root. The marker alone cannot notice a stray file added outside the
+    /// app, so this list proves that the volume really mirrors the host.
+    pub async fn addons_volume_files(
+        &self,
+        profile: &ServerProfile,
+        image: &str,
+    ) -> Result<Vec<String>> {
+        let volume = addons_volume_name(&profile.id);
+        let output = quiet(tokio::process::Command::new("docker"))
+            .args([
+                "run",
+                "--rm",
+                "-v",
+                &format!("{volume}:/dst"),
+                "--entrypoint",
+                "find",
+                image,
+                "/dst",
+                "-type",
+                "f",
+                "(",
+                "-name",
+                "*.vpk",
+                "-o",
+                "-name",
+                "*.vpk.disabled",
+                ")",
+            ])
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker addon listing: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not list the addons volume: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.strip_prefix("/dst/"))
+            .map(str::to_string)
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    async fn write_addons_volume_signature(
+        &self,
+        profile: &ServerProfile,
+        image: &str,
+        signature: &str,
+    ) -> Result<()> {
+        let volume = addons_volume_name(&profile.id);
+        let output = quiet(tokio::process::Command::new("docker"))
+            .args([
+                "run",
+                "--rm",
+                "-v",
+                &format!("{volume}:/dst"),
+                "-e",
+                &format!("SIGNATURE={signature}"),
+                "--entrypoint",
+                "sh",
+                image,
+                "-c",
+                "printf '%s' \"$SIGNATURE\" > /dst/.serverbox-addons-signature",
+            ])
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker addon signature write: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not write the addons volume signature: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mirror the host addons exactly when their fingerprint changed. The
+    /// volume is the engine's real addons folder; a top-up alone leaves deleted
+    /// VPKs behind forever, which is how a server ends up with more addons than
+    /// the GUI lists.
+    pub async fn ensure_addons_volume(
         &self,
         profile: &ServerProfile,
         paths: &AppPaths,
         image: &str,
     ) -> Result<()> {
+        let addons_dir = paths.addons_dir(&profile.id);
+        crate::addons::write_addon_list(&addons_dir)?;
+        let wanted = crate::addons::addons_signature(&addons_dir)?;
+        let current = self.addons_volume_signature(profile, image).await?;
+        if current.as_deref() == Some(wanted.as_str()) {
+            let expected =
+                crate::addons::addon_file_paths(&crate::addons::server_addons(&addons_dir)?);
+            if self.addons_volume_files(profile, image).await? == expected {
+                return Ok(());
+            }
+        }
+        self.sync_addons_volume(profile, paths, image).await?;
+        self.write_addons_volume_signature(profile, image, &wanted)
+            .await
+    }
+
+    /// Remove deleted addons from the engine volume right away.
+    ///
+    /// Without this, deleting in the GUI only changes the host folder and the
+    /// server keeps mounting the old VPK until its next start. The new marker
+    /// also prevents the next start from doing a pointless full mirror.
+    pub async fn remove_addons_from_volume_for_profile(
+        &self,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+        names: &[String],
+        all: bool,
+    ) -> Result<()> {
+        let base = profile_image(profile, paths)?;
+        let image = self.ensure_runtime_image(&base, paths).await?;
         let volume = addons_volume_name(&profile.id);
         let host = crate::config::docker_host_path(&paths.addons_dir(&profile.id));
-        let output = quiet(tokio::process::Command::new("docker"))
-            .args([
-                "run",
-                "--rm",
-                "--user",
-                "0",
-                "--entrypoint",
-                "sh",
-                "-v",
-                &format!("{host}:/src:ro"),
-                "-v",
-                &format!("{volume}:/dst"),
-                image,
-                "-c",
-                addons_add_script(),
-            ])
+        let mut command = tokio::process::Command::new("docker");
+        command
+            .arg("run")
+            .arg("--rm")
+            .arg("--user")
+            .arg("0")
+            .arg("--entrypoint")
+            .arg("sh")
+            .arg("-v")
+            .arg(format!("{host}:/src:ro"))
+            .arg("-v")
+            .arg(format!("{volume}:/dst"))
+            .arg(&image)
+            .arg("-c")
+            .arg(addon_removal_script(all))
+            .arg("sh");
+        if !all {
+            for name in names {
+                command.arg(name);
+            }
+        }
+        let output = quiet(command)
             .output()
             .await
-            .map_err(|e| Error::Other(format!("docker addon top-up: {e}")))?;
+            .map_err(|error| Error::Other(format!("docker addon removal: {error}")))?;
         if !output.status.success() {
             return Err(Error::Other(format!(
-                "could not add new addons to the Docker volume: {}",
+                "could not remove addons from the Docker volume: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             )));
         }
-        Ok(())
+        let addons_dir = paths.addons_dir(&profile.id);
+        let expected = crate::addons::addon_file_paths(&crate::addons::server_addons(&addons_dir)?);
+        let actual = self.addons_volume_files(profile, &image).await?;
+        if actual != expected {
+            // Legacy extra VPKs are still in the volume. Leave the old marker
+            // in place so the next start performs the full mirror and removes
+            // them; writing the new marker here would hide them forever.
+            return Ok(());
+        }
+        let signature = crate::addons::addons_signature(&addons_dir)?;
+        self.write_addons_volume_signature(profile, &image, &signature)
+            .await
     }
 
     /// True when the container was created with the `ems` volume mounted.
@@ -594,7 +756,12 @@ impl DockerClient {
     ) -> Result<()> {
         let base = profile_image(profile, paths)?;
         let image = self.ensure_runtime_image(&base, paths).await?;
+        let addons_dir = paths.addons_dir(&profile.id);
+        crate::addons::write_addon_list(&addons_dir)?;
         self.sync_addons_volume(profile, paths, &image).await?;
+        let signature = crate::addons::addons_signature(&addons_dir)?;
+        self.write_addons_volume_signature(profile, &image, &signature)
+            .await?;
         self.sync_cfg_volume(profile, paths, &image).await
     }
 
@@ -682,10 +849,7 @@ impl DockerClient {
 
         let base_image = profile_image(profile, paths)?;
         let image = self.ensure_runtime_image(&base_image, paths).await?;
-        self.ensure_core_addons_volume(profile, paths, &image)
-            .await?;
-        self.sync_missing_addons_volume(profile, paths, &image)
-            .await?;
+        self.ensure_addons_volume(profile, paths, &image).await?;
         self.sync_cfg_volume(profile, paths, &image).await?;
         let volume = addons_volume_name(&profile.id);
         let cfg_volume = cfg_volume_name(&profile.id);
@@ -988,9 +1152,8 @@ impl DockerClient {
             let image = self
                 .ensure_runtime_image(&profile_image(profile, paths)?, paths)
                 .await?;
-            progress("syncing new addons".to_string());
-            self.sync_missing_addons_volume(profile, paths, &image)
-                .await?;
+            progress("syncing addons".to_string());
+            self.ensure_addons_volume(profile, paths, &image).await?;
             progress("starting the container".to_string());
             self.start(name).await?;
         }
@@ -1368,18 +1531,34 @@ pub fn ensure_map_installed(profile: &ServerProfile, paths: &AppPaths) -> Result
     )))
 }
 
-/// Script that copies addons present on the host but missing from the engine
-/// volume. The map list is built from the host folder while srcds only sees
-/// the volume, so a stale volume hides newly added campaigns: the map stays
-/// selectable but the server hangs on `+map`. Adding files is cheap when the
-/// volume is already in sync and never touches existing addons.
-pub fn addons_add_script() -> &'static str {
-    "mkdir -p /dst && cp -a -n /src/. /dst/ && chown -R louis:louis /dst"
-}
-
 /// Script that replaces the engine `ems` volume with the client copy. The
 /// server writes its own settings there at runtime, so a sync is a deliberate
 /// full replace: back up the current volume first, then copy the client one.
+/// Script that makes the engine volume an exact copy of the host addons
+/// folder. `rm -rf /dst/*` misses dotfiles, so delete every VPK explicitly
+/// before the copy; the signature marker itself is not a VPK and stays.
+pub fn addons_mirror_script() -> &'static str {
+    "find /dst -type f \\( -name '*.vpk' -o -name '*.vpk.disabled' \\) -delete && \
+     rm -rf /dst/* && \
+     cp -a /src/. /dst/ && \
+     chown -R louis:louis /dst"
+}
+
+/// Script that removes deleted VPKs from the engine volume. The addon names
+/// arrive as positional arguments so spaces and nested `workshop/` paths stay
+/// intact; `all` removes every mounted or disabled VPK in one pass.
+pub fn addon_removal_script(all: bool) -> &'static str {
+    if all {
+        "find /dst -type f \\( -name '*.vpk' -o -name '*.vpk.disabled' \\) -delete && \
+         if [ -f /src/addonlist.txt ]; then cp -a /src/addonlist.txt /dst/addonlist.txt; fi && \
+         chown -R louis:louis /dst"
+    } else {
+        "for name in \"$@\"; do rm -f \"/dst/$name\" \"/dst/$name.disabled\"; done && \
+         if [ -f /src/addonlist.txt ]; then cp -a /src/addonlist.txt /dst/addonlist.txt; fi && \
+         chown -R louis:louis /dst"
+    }
+}
+
 pub fn ems_sync_script() -> &'static str {
     "mkdir -p /backup && cp -a /dst/. /backup/ 2>/dev/null || true; \
      rm -rf /dst/* && \
@@ -1686,20 +1865,6 @@ mod tests {
     }
 
     #[test]
-    fn addon_top_up_adds_files_without_wiping_the_volume() {
-        let script = addons_add_script();
-        assert!(
-            script.contains("cp -a -n /src/."),
-            "new host addons must be added to the volume before start"
-        );
-        assert!(
-            !script.contains("rm -rf"),
-            "a top-up must never delete addons the container already has"
-        );
-        assert!(script.contains("chown -R louis:louis /dst"));
-    }
-
-    #[test]
     fn cfg_sync_keeps_the_image_default_configs() {
         let script = cfg_sync_script();
         assert!(
@@ -1884,5 +2049,52 @@ mod tests {
             "the client ems must become the new content"
         );
         assert!(script.contains("chown -R louis:louis /dst"));
+    }
+
+    #[test]
+    fn addon_mirror_script_removes_hidden_stale_vpks_before_copying() {
+        let script = addons_mirror_script();
+        // Build the marker from parts so a mutation of the script does not
+        // also rewrite this assertion.
+        let find_command = format!("find {} -type f", "/dst");
+        assert!(
+            script.contains(&find_command),
+            "a hidden or nested stale VPK must not survive the full mirror"
+        );
+        assert!(
+            script.contains("-name '*.vpk'") && script.contains("-name '*.vpk.disabled'"),
+            "both enabled and disabled VPKs must be deleted"
+        );
+        assert!(
+            script.contains("rm -rf /dst/*"),
+            "the mirror must still remove every visible detail of the old volume"
+        );
+        assert!(
+            script.contains("cp -a /src/. /dst/"),
+            "the host folder must become the new volume content"
+        );
+    }
+
+    #[test]
+    fn addon_removal_script_deletes_enabled_and_disabled_vpks() {
+        let selected = addon_removal_script(false);
+        assert!(
+            selected.contains("/dst/$name.disabled"),
+            "deleting a disabled addon must remove its renamed file too"
+        );
+        assert!(
+            selected.contains("cp -a /src/addonlist.txt /dst/addonlist.txt"),
+            "the engine list must match the remaining files immediately"
+        );
+
+        let all = addon_removal_script(true);
+        assert!(
+            all.contains("-name '*.vpk'") && all.contains("-name '*.vpk.disabled'"),
+            "delete all must remove both enabled and disabled VPKs"
+        );
+        assert!(
+            all.contains("cp -a /src/addonlist.txt /dst/addonlist.txt"),
+            "delete all must also clear the engine addon list"
+        );
     }
 }
