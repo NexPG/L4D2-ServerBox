@@ -3709,54 +3709,62 @@ impl ServerBoxApp {
                         ui.add_space(4.0);
                         ui.label(egui::RichText::new(label).strong().color(color));
                         right_aligned(ui, |ui| {
-                            let remove = ui.add_enabled(
-                                self.snapshot.created && !busy,
-                                egui::Button::new("Remove"),
-                            );
-                            if remove
-                                .on_hover_text("Delete the container. Host cfg/addons are kept.")
-                                .clicked()
-                            {
-                                self.confirm_remove_container = true;
-                            }
-                            ui.add_space(6.0);
-                            if self.snapshot.created {
-                                let running = self.snapshot.state == "running";
-                                if ui
-                                    .add_enabled(
-                                        !busy && running && map_ready,
-                                        egui::Button::new("Restart"),
-                                    )
-                                    .on_disabled_hover_text(
-                                        "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                            if loading {
+                                // Never show a Start/Stop button from the old
+                                // snapshot while the fresh one is loading.
+                                ui.label(egui::RichText::new("Loading…").color(MUTED));
+                            } else {
+                                let remove = ui.add_enabled(
+                                    self.snapshot.created && !busy,
+                                    egui::Button::new("Remove"),
+                                );
+                                if remove
+                                    .on_hover_text(
+                                        "Delete the container. Host cfg/addons are kept.",
                                     )
                                     .clicked()
                                 {
-                                    self.docker_action("restart", "restart");
+                                    self.confirm_remove_container = true;
                                 }
                                 ui.add_space(6.0);
-                                let toggle = if running {
-                                    ui.add_enabled(!busy, egui::Button::new("Stop"))
-                                } else {
-                                    ui.add_enabled(!busy && map_ready, primary_button("Start"))
+                                if self.snapshot.created {
+                                    let running = self.snapshot.state == "running";
+                                    if ui
+                                        .add_enabled(
+                                            !busy && running && map_ready,
+                                            egui::Button::new("Restart"),
+                                        )
                                         .on_disabled_hover_text(
                                             "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
                                         )
-                                };
-                                if toggle.clicked() {
-                                    let action = if running { "stop" } else { "start" };
-                                    self.docker_action(action, action);
+                                        .clicked()
+                                    {
+                                        self.docker_action("restart", "restart");
+                                    }
+                                    ui.add_space(6.0);
+                                    let toggle = if running {
+                                        ui.add_enabled(!busy, egui::Button::new("Stop"))
+                                    } else {
+                                        ui.add_enabled(!busy && map_ready, primary_button("Start"))
+                                            .on_disabled_hover_text(
+                                                "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                            )
+                                    };
+                                    if toggle.clicked() {
+                                        let action = if running { "stop" } else { "start" };
+                                        self.docker_action(action, action);
+                                    }
+                                } else if !busy
+                                    && self.snapshot.scan_ok
+                                    && ui
+                                        .add_enabled(map_ready, primary_button("Create and start"))
+                                        .on_disabled_hover_text(
+                                            "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
+                                        )
+                                        .clicked()
+                                {
+                                    self.create_docker_container();
                                 }
-                            } else if !busy
-                                && self.snapshot.scan_ok
-                                && ui
-                                    .add_enabled(map_ready, primary_button("Create and start"))
-                                    .on_disabled_hover_text(
-                                        "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
-                                    )
-                                    .clicked()
-                            {
-                                self.create_docker_container();
                             }
                         });
                     });
