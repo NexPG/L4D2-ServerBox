@@ -704,24 +704,45 @@ $cases = @(
     },
     @{
         File = 'apps/desktop/src/main.rs'
-        Find = 'docker_ok && !snapshot_fresh && !pending_action'
-        Replace = 'docker_ok && !snapshot_fresh'
-        Test = 'tests::stale_snapshot_shows_loading_instead_of_actions'
+        Find = 'docker_ok && !self.fresh && !pending_action'
+        Replace = 'docker_ok && !self.fresh'
+        Test = 'tests::snapshot_gate_ends_loading_after_a_fresh_snapshot_arrives'
         Why = 'a stale snapshot must show loading, while a running action keeps its own label'
     },
     @{
         File = 'apps/desktop/src/main.rs'
-        Find = 'active && !was_active'
-        Replace = 'active'
-        Test = 'tests::returning_from_the_background_invalidates_the_snapshot_once'
+        Find = 'if active && !self.was_active {'
+        Replace = 'if active {'
+        Test = 'tests::snapshot_gate_focus_return_invalidates_once_and_waits_for_a_new_epoch'
         Why = 'only the transition back from the background may discard the old snapshot'
     },
     @{
         File = 'apps/desktop/src/main.rs'
-        Find = 'snapshot_fresh && elapsed > Duration::from_secs(8)'
-        Replace = 'elapsed > Duration::from_secs(8)'
-        Test = 'tests::an_old_snapshot_expires_even_without_a_focus_event'
+        Find = 'self.fresh && now.saturating_duration_since(self.last_accepted) > limit'
+        Replace = 'now.saturating_duration_since(self.last_accepted) > limit'
+        Test = 'tests::snapshot_gate_expires_an_old_fresh_snapshot'
         Why = 'a stale snapshot must not stay fresh when no focus event arrives'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'previous.scan_ok = false;'
+        Replace = 'previous.scan_ok = true;'
+        Test = 'tests::a_timed_out_snapshot_is_incomplete_but_ends_loading'
+        Why = 'a timed-out scan must be marked incomplete so Start/Stop stays hidden'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '!self.fresh && now.saturating_duration_since(self.load_started) > limit'
+        Replace = 'false'
+        Test = 'tests::a_timed_out_snapshot_is_incomplete_but_ends_loading'
+        Why = 'a missing snapshot must eventually leave the endless Loading state'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'snapshot_ready && scan_ok'
+        Replace = 'snapshot_ready || scan_ok'
+        Test = 'tests::server_actions_need_a_completed_docker_scan'
+        Why = 'Start/Stop may only appear after a Docker scan actually completed'
     },
     @{
         File = 'apps/desktop/src/main.rs'

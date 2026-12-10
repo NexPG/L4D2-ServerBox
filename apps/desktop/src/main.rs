@@ -88,6 +88,83 @@ struct Snapshot {
     scan_ok: bool,
 }
 
+/// Freshness of the snapshot shown by the UI. Pulled out of `ServerBoxApp`
+/// so the whole focus/loading lifecycle is unit-testable without egui.
+#[derive(Debug, Clone)]
+struct SnapshotGate {
+    fresh: bool,
+    epoch: u64,
+    was_active: bool,
+    load_started: Instant,
+    last_accepted: Instant,
+}
+
+impl SnapshotGate {
+    fn new(now: Instant) -> Self {
+        Self {
+            fresh: false,
+            epoch: 0,
+            was_active: false,
+            load_started: now,
+            last_accepted: now,
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        self.fresh
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Discard the current snapshot and start a new loading window.
+    fn invalidate(&mut self, now: Instant) {
+        self.fresh = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.load_started = now;
+    }
+
+    /// A focus return hides the old snapshot immediately. Repeated active
+    /// frames must not invalidate in a loop or the UI stays on Loading.
+    fn on_focus(&mut self, active: bool, now: Instant) {
+        if active && !self.was_active {
+            self.invalidate(now);
+        }
+        self.was_active = active;
+        if !active {
+            self.fresh = false;
+        }
+    }
+
+    /// Accept a snapshot only when it belongs to the current epoch. Returns
+    /// false for a result that was started before the last invalidation.
+    fn accept(&mut self, epoch: u64, now: Instant) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        self.fresh = true;
+        self.last_accepted = now;
+        true
+    }
+
+    fn loading(&self, docker_ok: bool, pending_action: bool) -> bool {
+        docker_ok && !self.fresh && !pending_action
+    }
+
+    /// A fresh snapshot that is older than this must be reloaded even if no
+    /// focus event arrived (minimized/occluded windows can skip frames).
+    fn expired(&self, now: Instant, limit: Duration) -> bool {
+        self.fresh && now.saturating_duration_since(self.last_accepted) > limit
+    }
+
+    /// The app may show a "still loading" hint after this long. The caller
+    /// keeps actions hidden because no trustworthy state has arrived yet.
+    fn timed_out(&self, now: Instant, limit: Duration) -> bool {
+        !self.fresh && now.saturating_duration_since(self.load_started) > limit
+    }
+}
+
 struct ServerBoxApp {
     runtime: tokio::runtime::Runtime,
     paths: AppPaths,
@@ -221,10 +298,7 @@ struct ServerBoxApp {
     no_texture: HashSet<String>,
     snapshot: Snapshot,
     snapshot_ready: bool,
-    /// False while the window was inactive or a fresh snapshot is still loading.
-    snapshot_fresh: bool,
-    snapshot_epoch: u64,
-    was_active: bool,
+    snapshot_gate: SnapshotGate,
     last_snapshot: Instant,
     /// Last tab whose statistics were shown; a tab switch forces a refresh.
     last_tab: Tab,
@@ -407,9 +481,7 @@ impl ServerBoxApp {
             no_texture: HashSet::new(),
             snapshot: Snapshot::default(),
             snapshot_ready: false,
-            snapshot_fresh: false,
-            snapshot_epoch: 0,
-            was_active: false,
+            snapshot_gate: SnapshotGate::new(Instant::now()),
             last_snapshot: Instant::now() - Duration::from_secs(5),
             last_tab: Tab::Dashboard,
             snapshot_in_flight: Arc::new(AtomicBool::new(false)),
@@ -486,6 +558,21 @@ impl ServerBoxApp {
             && self.playit_tunnel_problem.is_none()
     }
 
+    /// A failed scan must hide old metrics and actions just like a pending
+    /// snapshot. `scan_ok` is only true after Docker actually answered.
+    fn snapshot_ui_loading(&self) -> bool {
+        self.snapshot_gate
+            .loading(self.docker_ok, self.pending_action.is_some())
+            || !server_state_known(self.snapshot_ready, self.snapshot.scan_ok)
+    }
+
+    /// Ask for a fresh snapshot after a failed/timed-out scan. Keeps the
+    /// actions hidden until the result is accepted by the gate.
+    fn retry_snapshot(&mut self) {
+        self.snapshot_gate.invalidate(Instant::now());
+        self.last_snapshot = Instant::now() - Duration::from_secs(10);
+    }
+
     fn refresh_snapshot(&mut self, full: bool) {
         let stx = self.stx.clone();
         let repaint = self.repaint.clone();
@@ -500,7 +587,7 @@ impl ServerBoxApp {
         if self.snapshot_in_flight.swap(true, Ordering::SeqCst) {
             return;
         }
-        let snapshot_epoch = self.snapshot_epoch;
+        let snapshot_epoch = self.snapshot_gate.epoch();
         self.last_snapshot = Instant::now();
         let name = self.profile.container_name.clone();
         let port = self.profile.port;
@@ -707,7 +794,7 @@ impl ServerBoxApp {
                 }
             })
             .await
-            .unwrap_or(fallback);
+            .unwrap_or_else(|_| timeout_snapshot(fallback, snapshot_epoch));
             let _ = stx.send(snapshot);
             in_flight.store(false, Ordering::SeqCst);
             if let Some(ctx) = repaint {
@@ -1386,8 +1473,7 @@ impl ServerBoxApp {
         self.sync_profile_from_cfg();
         self.refresh_server_addons();
         self.refresh_campaigns();
-        self.snapshot_fresh = false;
-        self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+        self.snapshot_gate.invalidate(Instant::now());
         self.last_snapshot = Instant::now() - Duration::from_secs(5);
         self.status = format!("Switched to {}", self.profile.hostname);
     }
@@ -1810,12 +1896,11 @@ impl ServerBoxApp {
             self.sync_campaign_indices();
         }
         while let Ok(snapshot) = self.srx.try_recv() {
-            if snapshot.epoch != self.snapshot_epoch {
+            if !self.snapshot_gate.accept(snapshot.epoch, Instant::now()) {
                 continue;
             }
             self.snapshot = snapshot;
             self.snapshot_ready = true;
-            self.snapshot_fresh = true;
             if self.snapshot.created
                 && self.pending_action.is_none()
                 && !self.port_recreate_attempted
@@ -2916,11 +3001,12 @@ impl ServerBoxApp {
     fn connection_card(&mut self, ui: &mut egui::Ui) {
         let running = self.snapshot.state == "running";
         let created = self.snapshot.created;
-        let loading = snapshot_loading(
-            self.docker_ok,
-            self.snapshot_fresh,
-            self.pending_action.is_some(),
-        );
+        let loading = self
+            .snapshot_gate
+            .loading(self.docker_ok, self.pending_action.is_some());
+        let slow_loading = self
+            .snapshot_gate
+            .timed_out(Instant::now(), Duration::from_secs(12));
         let map_ready = catalog::map_available_in_addons(
             &self.profile.map,
             &self.paths.addons_dir(&self.profile.id),
@@ -2936,7 +3022,12 @@ impl ServerBoxApp {
         let (title, subtitle, color) = if loading {
             (
                 "Loading server state".to_string(),
-                "Waiting for a fresh snapshot after the window was in the background.".to_string(),
+                if slow_loading {
+                    "Docker is taking longer than usual. Retry if this continues.".to_string()
+                } else {
+                    "Waiting for a fresh snapshot after the window was in the background."
+                        .to_string()
+                },
                 MUTED,
             )
         } else if let Some(label) = busy_label {
@@ -2951,11 +3042,17 @@ impl ServerBoxApp {
                 "Start Docker Desktop once. ServerBox keeps everything else ready.".to_string(),
                 DANGER,
             )
-        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
+        } else if !self.snapshot_ready {
             (
                 "Looking for an existing container…".to_string(),
                 "Docker is still starting up; checking what is already installed.".to_string(),
                 MUTED,
+            )
+        } else if !self.snapshot.scan_ok {
+            (
+                "Server state unavailable".to_string(),
+                "Docker did not answer in time. Retry to read the real server state.".to_string(),
+                WARNING,
             )
         } else if !created {
             (
@@ -3043,10 +3140,17 @@ impl ServerBoxApp {
                             }
                         } else if loading {
                             ui.label(egui::RichText::new("Loading…").color(MUTED));
+                            if slow_loading && ui.button("Retry").clicked() {
+                                self.retry_snapshot();
+                            }
                         } else if let Some(label) = busy_label {
                             ui.label(egui::RichText::new(label).color(WARNING));
-                        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
+                        } else if !self.snapshot_ready {
                             ui.label(egui::RichText::new("Checking…").color(MUTED));
+                        } else if !self.snapshot.scan_ok {
+                            if ui.button("Retry").clicked() {
+                                self.retry_snapshot();
+                            }
                         } else if !created {
                             if ui
                                 .add_enabled(map_ready, primary_button("Create and start"))
@@ -3083,11 +3187,7 @@ impl ServerBoxApp {
                 "Your Left 4 Dead 2 dedicated server at a glance.",
             );
             self.connection_card(ui);
-            let loading = snapshot_loading(
-                self.docker_ok,
-                self.snapshot_fresh,
-                self.pending_action.is_some(),
-            );
+            let loading = self.snapshot_ui_loading();
             let map_ready = catalog::map_available_in_addons(
                 &self.profile.map,
                 &self.paths.addons_dir(&self.profile.id),
@@ -3239,11 +3339,7 @@ impl ServerBoxApp {
     fn metrics_row(&mut self, ui: &mut egui::Ui) {
         let gap = 8.0;
         let width = ((ui.available_width() - gap * 3.0) / 4.0).floor();
-        let loading = snapshot_loading(
-            self.docker_ok,
-            self.snapshot_fresh,
-            self.pending_action.is_some(),
-        );
+        let loading = self.snapshot_ui_loading();
         let players = if loading {
             "…".to_string()
         } else {
@@ -3293,11 +3389,7 @@ impl ServerBoxApp {
     }
 
     fn quick_settings_card(&mut self, ui: &mut egui::Ui) {
-        let loading = snapshot_loading(
-            self.docker_ok,
-            self.snapshot_fresh,
-            self.pending_action.is_some(),
-        );
+        let loading = self.snapshot_ui_loading();
         card(ui, |ui| {
             section_label(ui, "Quick settings");
             ui.add_space(8.0);
@@ -3680,11 +3772,11 @@ impl ServerBoxApp {
                         &self.profile.map,
                         &self.paths.addons_dir(&self.profile.id),
                     );
-                    let loading = snapshot_loading(
-                        self.docker_ok,
-                        self.snapshot_fresh,
-                        self.pending_action.is_some(),
-                    );
+                    let loading = self
+                        .snapshot_gate
+                        .loading(self.docker_ok, self.pending_action.is_some());
+                    let state_known =
+                        server_state_known(self.snapshot_ready, self.snapshot.scan_ok);
                     ui.horizontal(|ui| {
                         let busy = self.busy() || loading;
                         let (label, color) = if let Some(action) = &self.pending_action {
@@ -3696,8 +3788,10 @@ impl ServerBoxApp {
                             (text, WARNING)
                         } else if loading {
                             ("Loading server state…", MUTED)
-                        } else if !self.snapshot_ready || !self.snapshot.scan_ok {
+                        } else if !self.snapshot_ready {
                             ("Looking for an existing container…", MUTED)
+                        } else if !state_known {
+                            ("Server state unavailable", WARNING)
                         } else if self.snapshot.state == "running" {
                             ("Container running", SUCCESS)
                         } else if self.snapshot.created {
@@ -3713,6 +3807,12 @@ impl ServerBoxApp {
                                 // Never show a Start/Stop button from the old
                                 // snapshot while the fresh one is loading.
                                 ui.label(egui::RichText::new("Loading…").color(MUTED));
+                            } else if !state_known {
+                                if self.pending_action.is_none()
+                                    && ui.button("Retry").clicked()
+                                {
+                                    self.retry_snapshot();
+                                }
                             } else {
                                 let remove = ui.add_enabled(
                                     self.snapshot.created && !busy,
@@ -5811,21 +5911,18 @@ fn window_active(focused: bool, minimized: bool, occluded: bool) -> bool {
     focused && !minimized && !occluded
 }
 
-/// A stale snapshot must look like loading, not like a server that is stopped.
-/// An action in progress has its own status text and must not be hidden.
-fn snapshot_loading(docker_ok: bool, snapshot_fresh: bool, pending_action: bool) -> bool {
-    docker_ok && !snapshot_fresh && !pending_action
+/// A timed-out snapshot is accepted by the gate so the UI can leave the
+/// endless Loading state. It carries the current epoch but is marked as
+/// incomplete, which keeps every Start/Stop action hidden.
+fn timeout_snapshot(mut previous: Snapshot, epoch: u64) -> Snapshot {
+    previous.epoch = epoch;
+    previous.scan_ok = false;
+    previous
 }
 
-/// True only when the window was in the background and has just come back.
-fn focus_returned(active: bool, was_active: bool) -> bool {
-    active && !was_active
-}
-
-/// A snapshot older than this is stale even without a focus event. Minimized
-/// or occluded windows can skip the inactive frames that normally reset it.
-fn snapshot_expired(snapshot_fresh: bool, elapsed: Duration) -> bool {
-    snapshot_fresh && elapsed > Duration::from_secs(8)
+/// The UI may act on the server only after a Docker scan actually completed.
+fn server_state_known(snapshot_ready: bool, scan_ok: bool) -> bool {
+    snapshot_ready && scan_ok
 }
 
 /// A confirmation window stays open only while it is requested and its title
@@ -6340,8 +6437,7 @@ impl eframe::App for ServerBoxApp {
         // statistics are paused on that page.
         if self.tab != self.last_tab {
             self.last_tab = self.tab;
-            self.snapshot_fresh = false;
-            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+            self.snapshot_gate.invalidate(Instant::now());
             self.last_snapshot = Instant::now() - Duration::from_secs(10);
             self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
         }
@@ -6382,27 +6478,16 @@ impl eframe::App for ServerBoxApp {
                 repaint.request_repaint();
             });
         }
-        if focus_returned(active, self.was_active) {
-            // Returning from the background: hide the old snapshot until a
-            // fresh one arrives instead of showing a Start button for a server
-            // that is already running.
-            self.snapshot_fresh = false;
-            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
-            self.last_snapshot = Instant::now() - Duration::from_secs(10);
-        }
-        self.was_active = active;
-        if !active {
-            self.snapshot_fresh = false;
-        }
-        if snapshot_expired(self.snapshot_fresh, self.last_snapshot.elapsed()) {
+        let now = Instant::now();
+        self.snapshot_gate.on_focus(active, now);
+        if self.snapshot_gate.expired(now, Duration::from_secs(8)) {
             // Safety net for a focus event that did not produce an inactive
             // frame (minimized/occluded windows can skip redraws).
-            self.snapshot_fresh = false;
-            self.snapshot_epoch = self.snapshot_epoch.wrapping_add(1);
+            self.snapshot_gate.invalidate(now);
         }
         if active {
             let full = self.tab == Tab::Dashboard;
-            if !self.snapshot_fresh {
+            if !self.snapshot_gate.fresh() {
                 self.refresh_snapshot(full);
             } else {
                 match poll_action(active, self.tab, self.last_snapshot.elapsed()) {
@@ -7416,41 +7501,102 @@ mod tests {
     }
 
     #[test]
-    fn stale_snapshot_shows_loading_instead_of_actions() {
-        assert!(snapshot_loading(true, false, false));
+    fn snapshot_gate_ends_loading_after_a_fresh_snapshot_arrives() {
+        let now = Instant::now();
+        let mut gate = SnapshotGate::new(now);
+        assert!(gate.loading(true, false));
         assert!(
-            !snapshot_loading(true, true, false),
-            "a fresh snapshot must show the real Start/Stop state"
+            !gate.accept(1, now),
+            "a snapshot from an old epoch must be ignored"
         );
+        assert!(gate.loading(true, false));
         assert!(
-            !snapshot_loading(true, false, true),
+            !gate.loading(true, true),
             "an action in progress has its own status text"
         );
         assert!(
-            !snapshot_loading(false, false, false),
+            !gate.loading(false, false),
             "without Docker the scan state is more useful than a loading label"
         );
+        assert!(gate.accept(0, now));
+        assert!(
+            !gate.loading(true, false),
+            "the UI must leave Loading after accepting the current snapshot"
+        );
     }
 
     #[test]
-    fn returning_from_the_background_invalidates_the_snapshot_once() {
-        assert!(focus_returned(true, false));
+    fn snapshot_gate_focus_return_invalidates_once_and_waits_for_a_new_epoch() {
+        let now = Instant::now();
+        let mut gate = SnapshotGate::new(now);
+        assert!(gate.accept(0, now));
+        gate.on_focus(false, now + Duration::from_secs(1));
         assert!(
-            !focus_returned(true, true),
-            "an already active window must not reload on every frame"
+            gate.loading(true, false),
+            "an unfocused window hides the snapshot"
         );
-        assert!(!focus_returned(false, true));
+        gate.on_focus(true, now + Duration::from_secs(2));
+        assert!(
+            gate.loading(true, false),
+            "focus return must wait for a new snapshot"
+        );
+        let epoch = gate.epoch();
+        assert!(!gate.accept(0, now + Duration::from_secs(3)));
+        assert!(gate.accept(epoch, now + Duration::from_secs(3)));
+        assert!(!gate.loading(true, false));
+        // Repeated active frames must not invalidate again, or the UI would
+        // reload forever.
+        gate.on_focus(true, now + Duration::from_secs(4));
+        assert!(!gate.loading(true, false));
+        assert_eq!(gate.epoch(), epoch);
     }
 
     #[test]
-    fn an_old_snapshot_expires_even_without_a_focus_event() {
-        assert!(snapshot_expired(true, Duration::from_secs(9)));
-        assert!(!snapshot_expired(true, Duration::from_secs(8)));
-        assert!(!snapshot_expired(true, Duration::from_secs(1)));
+    fn snapshot_gate_expires_an_old_fresh_snapshot() {
+        let now = Instant::now();
+        let mut gate = SnapshotGate::new(now);
+        assert!(gate.accept(0, now));
+        assert!(!gate.expired(now + Duration::from_secs(8), Duration::from_secs(8)));
+        assert!(gate.expired(now + Duration::from_secs(9), Duration::from_secs(8)));
+        gate.invalidate(now + Duration::from_secs(9));
         assert!(
-            !snapshot_expired(false, Duration::from_secs(60)),
-            "an already stale snapshot needs no second expiry"
+            !gate.expired(now + Duration::from_secs(60), Duration::from_secs(8)),
+            "an already invalidated snapshot needs no second expiry"
         );
+    }
+
+    #[test]
+    fn a_timed_out_snapshot_is_incomplete_but_ends_loading() {
+        let now = Instant::now();
+        let mut gate = SnapshotGate::new(now);
+        assert!(gate.timed_out(now + Duration::from_secs(12), Duration::from_secs(10)));
+        let mut previous = Snapshot {
+            state: "running".to_string(),
+            created: true,
+            scan_ok: true,
+            ..Snapshot::default()
+        };
+        previous.epoch = 0;
+        let snapshot = timeout_snapshot(previous, gate.epoch());
+        assert_eq!(snapshot.epoch, gate.epoch());
+        assert!(
+            !snapshot.scan_ok,
+            "a timeout must be marked incomplete so no stale Start/Stop is shown"
+        );
+        assert!(!server_state_known(true, snapshot.scan_ok));
+        assert!(gate.accept(snapshot.epoch, now));
+        assert!(
+            !gate.loading(true, false),
+            "a timed-out scan must leave the endless Loading state"
+        );
+    }
+
+    #[test]
+    fn server_actions_need_a_completed_docker_scan() {
+        assert!(server_state_known(true, true));
+        assert!(!server_state_known(true, false));
+        assert!(!server_state_known(false, true));
+        assert!(!server_state_known(false, false));
     }
 
     #[test]
