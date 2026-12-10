@@ -767,6 +767,83 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'part == ".."'
+        Replace = 'part == ""'
+        Test = 'tests::container_paths_stay_inside_the_game_mounts'
+        Why = 'fs paths must not escape the game/addons/cfg mounts'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if old.get(key) != new.get(key) {'
+        Replace = 'if false {'
+        Test = 'tests::snapshot_manifest_diff_lists_every_change'
+        Why = 'snapshot diff must report profile and addonlist changes'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'hash = hash.wrapping_mul(0x0000_0100_0000_01b3);'
+        Replace = 'hash = 0x1234;'
+        Test = 'tests::snapshot_hash_is_stable_and_content_sensitive'
+        Why = 'snapshot hashes must change when file contents change'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = '"on" | "1" | "true" | "yes" => Ok("1"),'
+        Replace = '"on" | "1" | "true" | "yes" => Ok("0"),'
+        Test = 'tests::session_cheats_accept_only_on_or_off'
+        Why = 'session --cheats on must enable sv_cheats'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = ".split_once('=')"
+        Replace = ".split_once(':')"
+        Test = 'tests::timeline_steps_are_sorted_and_validated'
+        Why = 'timeline steps use seconds=command, not a colon'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = '"==" => actual == value,'
+        Replace = '"==" => actual != value,'
+        Test = 'tests::wait_conditions_compare_numbers_and_text'
+        Why = 'wait --until must compare numbers with the requested operator'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if let Some(expr) = return_expr {'
+        Replace = 'if false && let Some(expr) = return_expr {'
+        Test = 'tests::script_source_preserves_quotes_and_adds_the_result_marker'
+        Why = 'script run --return must append the result marker'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'getroottable().printl <-'
+        Replace = 'getroottable().printl_x <-'
+        Test = 'tests::runtime_capture_wraps_printl_once_and_writes_to_ems'
+        Why = 'logs capture must override printl so runtime output reaches ems/serverbox.log'
+    },
+    @{
+        File = 'crates/serverbox-core/src/rcon.rs'
+        Find = 'if response_is_error(&response) {'
+        Replace = 'if false {'
+        Test = 'rcon::tests::strict_rcon_fails_on_engine_error_text'
+        Why = 'rcon must exit non-zero when the engine reports an error'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if name.eq_ignore_ascii_case(image) {'
+        Replace = 'if false {'
+        Test = 'tests::tasklist_csv_parses_the_game_pid'
+        Why = 'client status must find the running game PID'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '"-condebug".into(),'
+        Replace = '"-nocondebug".into(),'
+        Test = 'docker::tests::srcds_args_launch_the_map_and_the_profile_tickrate'
+        Why = 'the engine must write console.log so logs can include runtime output'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
         Find = "    !matches!(
         command,"
         Replace = "    matches!(

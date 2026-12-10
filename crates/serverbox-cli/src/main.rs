@@ -1,16 +1,24 @@
 // Copyright (C) 2026 NexPG
 // SPDX-License-Identifier: GPL-3.0-only
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use serverbox_core::config::{self, AppPaths, ServerProfile};
-use serverbox_core::docker::{DockerClient, ONLINE_TIMEOUT};
+use serverbox_core::docker::{
+    CONSOLE_LOG_PATH, DockerClient, GAME_ROOT, ONLINE_TIMEOUT, VSCRIPT_DIR, VSCRIPT_RUNTIME_LOG,
+};
+use serverbox_core::status::QueryStatus;
 use serverbox_core::{
     Error, Result, addons, catalog, cpu, net, playit, rcon, status, steam, tickrate,
 };
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
 #[command(name = "serverbox-cli", about = "L4D2 ServerBox core utility", version)]
@@ -25,6 +33,14 @@ struct Cli {
     command: Commands,
 }
 
+fn addon_kind_label(kind: addons::AddonKind) -> &'static str {
+    match kind {
+        addons::AddonKind::Map => "map",
+        addons::AddonKind::Script => "scripts",
+        addons::AddonKind::Cosmetic => "cosmetic",
+    }
+}
+
 fn addons_ids(vpks: &[PathBuf]) -> Vec<u64> {
     vpks.iter()
         .filter_map(|path| {
@@ -35,10 +51,236 @@ fn addons_ids(vpks: &[PathBuf]) -> Vec<u64> {
         .collect()
 }
 
+/// Resolve a user path inside the game container. Relative paths are rooted at
+/// the game directory; absolute paths must stay under a known mount.
+fn container_path(input: &str) -> Result<String> {
+    let normalized = input.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err(Error::InvalidInput("path must not be empty".into()));
+    }
+    if normalized.split('/').any(|part| part == "..") {
+        return Err(Error::InvalidInput(format!(
+            "path must not leave the game folder: {input}"
+        )));
+    }
+    let full = if normalized.starts_with('/') {
+        normalized
+    } else {
+        format!("{GAME_ROOT}/{normalized}")
+    };
+    let allowed = full == GAME_ROOT
+        || full.starts_with(&format!("{GAME_ROOT}/"))
+        || full == "/addons"
+        || full.starts_with("/addons/")
+        || full == "/cfg"
+        || full.starts_with("/cfg/");
+    if !allowed {
+        return Err(Error::InvalidInput(format!(
+            "path is outside the game/addons/cfg mounts: {input}"
+        )));
+    }
+    Ok(full)
+}
+
+fn console_log_file(paths: &AppPaths, profile: &ServerProfile) -> PathBuf {
+    paths.logs_dir().join(format!("console-{}.log", profile.id))
+}
+
+fn runtime_log_file(paths: &AppPaths, profile: &ServerProfile) -> PathBuf {
+    paths.logs_dir().join(format!("runtime-{}.log", profile.id))
+}
+
+async fn mirror_runtime_log(
+    docker: &DockerClient,
+    profile: &ServerProfile,
+    paths: &AppPaths,
+) -> Option<PathBuf> {
+    let host = runtime_log_file(paths, profile);
+    match docker
+        .copy_from_container(&profile.container_name, VSCRIPT_RUNTIME_LOG, &host)
+        .await
+    {
+        Ok(()) => Some(host),
+        Err(_) => None,
+    }
+}
+
+fn runtime_capture_code() -> String {
+    r#"if (!("SBCapture" in getroottable())) {
+    getroottable().SBCapture <- true;
+    local old_printl = getroottable().printl;
+    getroottable().SBLog <- function(msg) {
+        local old = "";
+        try { old = FileToString("serverbox.log"); } catch (e) { old = ""; }
+        StringToFile("serverbox.log", old + msg + "\n");
+    };
+    getroottable().printl <- function(msg) {
+        old_printl(msg);
+        getroottable().SBLog(msg);
+    };
+}
+"#
+    .to_string()
+}
+
+/// Keep the host mirror bounded: one old generation is enough for debugging.
+fn rotate_log_if_needed(path: &Path, limit: u64) -> std::io::Result<()> {
+    if let Ok(metadata) = std::fs::metadata(path)
+        && metadata.len() > limit
+    {
+        let backup = path.with_extension("log.1");
+        let _ = std::fs::remove_file(&backup);
+        std::fs::rename(path, backup)?;
+    }
+    Ok(())
+}
+
+async fn mirror_console(
+    docker: &DockerClient,
+    profile: &ServerProfile,
+    paths: &AppPaths,
+) -> Result<PathBuf> {
+    let host = console_log_file(paths, profile);
+    rotate_log_if_needed(&host, 16 * 1024 * 1024)?;
+    docker
+        .copy_from_container(&profile.container_name, CONSOLE_LOG_PATH, &host)
+        .await?;
+    Ok(host)
+}
+
+fn tail_lines(text: &str, count: usize) -> Vec<&str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(count);
+    lines[start..].to_vec()
+}
+
+fn decode_script_base64(encoded: &str) -> Result<String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| Error::InvalidInput(format!("invalid base64 script: {error}")))?;
+    String::from_utf8(bytes)
+        .map_err(|error| Error::InvalidInput(format!("script is not valid UTF-8: {error}")))
+}
+
+fn script_source(code: &str, return_expr: Option<&str>) -> String {
+    let mut source = code.to_string();
+    if !source.ends_with('\n') {
+        source.push('\n');
+    }
+    if let Some(expr) = return_expr {
+        source.push_str(&format!(
+            "printl(\"SERVERBOX_RESULT:\" + ({}));\n",
+            expr.trim()
+        ));
+    }
+    source
+}
+
+fn script_result(reply: &str) -> Option<String> {
+    reply.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("SERVERBOX_RESULT:")
+            .map(str::to_string)
+    })
+}
+
+fn parse_timeline(steps: &[String]) -> Result<Vec<(u64, String)>> {
+    let mut parsed = Vec::with_capacity(steps.len());
+    for step in steps {
+        let Some((at, command)) = step.split_once('=') else {
+            return Err(Error::InvalidInput(format!(
+                "timeline step must look like 30=status: {step}"
+            )));
+        };
+        let at: u64 = at.trim().parse().map_err(|_| {
+            Error::InvalidInput(format!("timeline seconds must be a number: {step}"))
+        })?;
+        let command = command.trim();
+        if command.is_empty() {
+            return Err(Error::InvalidInput(format!(
+                "timeline command must not be empty: {step}"
+            )));
+        }
+        parsed.push((at, command.to_string()));
+    }
+    parsed.sort_by_key(|(at, _)| *at);
+    Ok(parsed)
+}
+
+fn wait_condition_matches(
+    condition: &str,
+    query: &QueryStatus,
+    state: &str,
+    created: bool,
+) -> Result<bool> {
+    let (field, op, value) = split_condition(condition)?;
+    match field {
+        "players" => compare_number(query.players.map(u64::from), op, value),
+        "max_players" => compare_number(query.max_players.map(u64::from), op, value),
+        "map" => compare_text(query.map.as_deref(), op, value),
+        "state" => compare_text(Some(state), op, value),
+        "created" => compare_text(Some(if created { "true" } else { "false" }), op, value),
+        other => Err(Error::InvalidInput(format!(
+            "unknown wait field '{other}'; use players, max_players, map, state or created"
+        ))),
+    }
+}
+
+fn split_condition(condition: &str) -> Result<(&str, &str, &str)> {
+    for op in [">=", "<=", "==", "!=", ">", "<"] {
+        if let Some((field, value)) = condition.split_once(op) {
+            return Ok((field.trim(), op, value.trim()));
+        }
+    }
+    Err(Error::InvalidInput(format!(
+        "condition must use >=, <=, ==, !=, > or <: {condition}"
+    )))
+}
+
+fn compare_number(actual: Option<u64>, op: &str, value: &str) -> Result<bool> {
+    let value: u64 = value
+        .parse()
+        .map_err(|_| Error::InvalidInput(format!("expected a number, got '{value}'")))?;
+    let Some(actual) = actual else {
+        return Ok(false);
+    };
+    Ok(match op {
+        ">=" => actual >= value,
+        "<=" => actual <= value,
+        "==" => actual == value,
+        "!=" => actual != value,
+        ">" => actual > value,
+        "<" => actual < value,
+        _ => false,
+    })
+}
+
+fn compare_text(actual: Option<&str>, op: &str, value: &str) -> Result<bool> {
+    let Some(actual) = actual else {
+        return Ok(false);
+    };
+    Ok(match op {
+        "==" => actual.eq_ignore_ascii_case(value),
+        "!=" => !actual.eq_ignore_ascii_case(value),
+        _ => {
+            return Err(Error::InvalidInput(
+                "text conditions support only == and !=".into(),
+            ));
+        }
+    })
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Check Docker connectivity and managed containers.
-    Doctor,
+    Doctor {
+        /// Compare the current profile/addons/cfg with a saved snapshot.
+        #[arg(long)]
+        verify_clean: bool,
+        /// Snapshot used by --verify-clean.
+        #[arg(long, default_value = "clean")]
+        snapshot: String,
+    },
     /// List containers managed by ServerBox.
     List,
     /// Pull the configured server image.
@@ -64,6 +306,9 @@ enum Commands {
         /// Also query the LAN and live playit A2S pings.
         #[arg(long)]
         pings: bool,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// Show version, paths and Docker connectivity.
     Info,
@@ -82,7 +327,11 @@ enum Commands {
     /// Detect the local L4D2 game folder automatically.
     DetectGame,
     /// List selectable maps (official plus custom from the local game).
-    Maps,
+    Maps {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List selectable game modes.
     Modes,
     /// List campaigns with their chapters.
@@ -95,7 +344,11 @@ enum Commands {
         path: Vec<PathBuf>,
     },
     /// List addons installed on the server.
-    AddonList,
+    AddonList {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Enable or disable an installed addon.
     AddonSet {
         #[arg(long)]
@@ -173,7 +426,11 @@ enum Commands {
     )]
     Remove100TickComponents,
     /// Show the selected server profile.
-    Profile,
+    Profile {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// List all server profiles.
     ServerList,
     /// Create a new server profile.
@@ -284,6 +541,79 @@ enum Commands {
         #[arg(long)]
         clear: bool,
     },
+    /// Read the engine console, including VScript printl output.
+    Logs {
+        #[command(subcommand)]
+        command: LogsCommand,
+    },
+    /// Read, list or write files inside the running server container.
+    Fs {
+        #[command(subcommand)]
+        command: FsCommand,
+    },
+    /// Execute a VScript file or code block and optionally return a value.
+    ScriptRun {
+        /// Local .nut file to execute.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Inline VScript code. Quotes are preserved.
+        #[arg(long)]
+        code: Option<String>,
+        /// Base64-encoded VScript code. Use this when the shell strips quotes.
+        #[arg(long)]
+        code_base64: Option<String>,
+        /// Enable sv_cheats for the run and restore the previous value.
+        #[arg(long)]
+        cheats: bool,
+        /// Expression to evaluate after the script, printed as the result.
+        #[arg(long = "return")]
+        return_expr: Option<String>,
+    },
+    /// Wait until a live server condition or a console log pattern is true.
+    Wait {
+        /// Condition such as players>=1 or map==c8m1_apartment.
+        #[arg(long)]
+        until: Option<String>,
+        /// Wait until the engine console contains this text.
+        #[arg(long)]
+        until_log: Option<String>,
+        /// Total timeout in seconds.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+        /// Poll interval in seconds.
+        #[arg(long, default_value_t = 2)]
+        interval: u64,
+    },
+    /// Send every command from a file with a fixed interval.
+    RconScript {
+        #[arg(long)]
+        file: PathBuf,
+        /// Delay between commands, in milliseconds.
+        #[arg(long, default_value_t = 300)]
+        interval: u64,
+    },
+    /// Send RCON commands on a timeline: `0=director_start 30=status`.
+    RconAt {
+        #[arg(long, num_args = 1..)]
+        step: Vec<String>,
+    },
+    /// Re-mirror addons and reload the current map without a full restart.
+    AddonReload,
+    /// Save, compare or restore the profile, addonlist and cfg state.
+    Snapshot {
+        #[command(subcommand)]
+        command: SnapshotCommand,
+    },
+    /// Start a temporary test session and optionally restore it afterwards.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Control the local Left 4 Dead 2 client.
+    Client {
+        #[command(subcommand)]
+        command: ClientCommand,
+    },
     /// Send a RCON command to the server.
     Rcon {
         #[arg(long)]
@@ -310,6 +640,138 @@ enum Commands {
     PlayitDisconnect,
 }
 
+#[derive(Subcommand)]
+enum LogsCommand {
+    /// Print the last lines of the engine console.
+    Tail {
+        #[arg(long, default_value_t = 200)]
+        lines: usize,
+        /// Kept for interface parity; console.log has no timestamps.
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// Follow the engine console until Ctrl+C.
+    Follow,
+    /// Install the VScript printl mirror for the current map.
+    Capture,
+    /// Print console lines that contain a pattern.
+    Grep {
+        #[arg(long)]
+        pattern: String,
+        #[arg(long, default_value_t = 2000)]
+        tail: usize,
+        #[arg(long)]
+        ignore_case: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum FsCommand {
+    /// Print a file from the container.
+    Read {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        tail: Option<usize>,
+    },
+    /// List a directory inside the container.
+    Ls {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a host file into the container.
+    Write {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        from: PathBuf,
+    },
+    /// Copy a file out of the container.
+    Pull {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        to: PathBuf,
+    },
+    /// Copy a host file into the container.
+    Push {
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        to: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientCommand {
+    /// Launch Steam and connect the local game to this server.
+    Connect {
+        /// Wait until this many players are connected.
+        #[arg(long, default_value_t = 1)]
+        wait_players: u8,
+        /// Timeout for --wait-players, in seconds.
+        #[arg(long, default_value_t = 120)]
+        timeout: u64,
+    },
+    /// Show the local Steam/game process and the live server address.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close the local Left 4 Dead 2 client.
+    Disconnect {
+        /// Ask the game to close instead of force-killing it.
+        #[arg(long)]
+        graceful: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SnapshotCommand {
+    /// Save the current profile, addonlist, cfg and sv_cheats.
+    Save {
+        #[arg(long)]
+        name: String,
+    },
+    /// Print what changed since a snapshot.
+    Diff {
+        #[arg(long)]
+        name: String,
+    },
+    /// Restore a snapshot.
+    Restore {
+        #[arg(long)]
+        name: String,
+        /// Restore even when the current state differs.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Save a `session` snapshot, apply test settings and start the server.
+    Start {
+        #[arg(long)]
+        map: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        /// on/off (also accepts 1/0 and true/false).
+        #[arg(long)]
+        cheats: Option<String>,
+        /// Comma-separated local addon names to copy before starting.
+        #[arg(long)]
+        addons: Option<String>,
+    },
+    /// Stop the server and optionally restore the `session` snapshot.
+    Stop {
+        #[arg(long)]
+        restore: bool,
+    },
+}
+
 fn docker_client() -> Result<DockerClient> {
     DockerClient::connect().map_err(|error| {
         Error::InvalidInput(format!(
@@ -323,7 +785,7 @@ fn docker_client() -> Result<DockerClient> {
 fn command_needs_profile(command: &Commands) -> bool {
     !matches!(
         command,
-        Commands::Doctor
+        Commands::Doctor { .. }
             | Commands::List
             | Commands::Pull
             | Commands::ImageCheck
@@ -333,7 +795,7 @@ fn command_needs_profile(command: &Commands) -> bool {
             | Commands::ServerCreate { .. }
             | Commands::ServerDelete { .. }
             | Commands::DetectGame
-            | Commands::Maps
+            | Commands::Maps { .. }
             | Commands::Modes
             | Commands::Difficulties
             | Commands::ConfigShow
@@ -541,14 +1003,14 @@ async fn start_playit_if_enabled(docker: &DockerClient, profile: &ServerProfile)
 }
 
 fn main() {
-    let cli = Cli::parse();
-    // The command dispatcher is a large async state machine. Run it on a
-    // worker with a generous stack so debug builds do not overflow the default
-    // main-thread stack, and keep help/version on the fast path.
+    // Clap's command tree and the dispatcher state machine are both large.
+    // Parse and dispatch on a worker with a generous stack; the default
+    // Windows main-thread stack is only 1 MB and overflows in debug builds.
     let worker = std::thread::Builder::new()
         .name("serverbox-cli".to_string())
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(32 * 1024 * 1024)
         .spawn(move || -> Result<()> {
+            let cli = Cli::parse();
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -570,6 +1032,1027 @@ fn main() {
         eprintln!("Error: {error}");
         std::process::exit(1);
     }
+}
+
+fn client_address(profile: &ServerProfile) -> Result<String> {
+    let ip = net::best_lan_ipv4().ok_or_else(|| {
+        Error::InvalidInput("no usable LAN IPv4 address was found for the game client".into())
+    })?;
+    Ok(format!("{ip}:{}", profile.port))
+}
+
+#[cfg(windows)]
+fn parse_steam_path_output(output: &str) -> Option<PathBuf> {
+    output.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("SteamPath")?;
+        let path = rest.split("REG_SZ").nth(1)?.trim();
+        (!path.is_empty()).then(|| PathBuf::from(path).join("steam.exe"))
+    })
+}
+
+#[cfg(windows)]
+fn steam_exe_path() -> Result<PathBuf> {
+    if let Ok(output) = std::process::Command::new("reg")
+        .args(["query", "HKCU\\Software\\Valve\\Steam", "/v", "SteamPath"])
+        .output()
+        && let Some(path) = parse_steam_path_output(&String::from_utf8_lossy(&output.stdout))
+        && path.is_file()
+    {
+        return Ok(path);
+    }
+    let mut candidates = Vec::new();
+    for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Ok(root) = std::env::var(variable) {
+            candidates.push(PathBuf::from(root).join("Steam").join("steam.exe"));
+        }
+    }
+    candidates.push(PathBuf::from(r"C:\Steam\steam.exe"));
+    candidates
+        .into_iter()
+        .find(|path| path.is_file())
+        .ok_or_else(|| {
+            Error::NotFound(
+                "steam.exe was not found; install Steam or set the SteamPath registry value".into(),
+            )
+        })
+}
+
+#[cfg(not(windows))]
+fn steam_exe_path() -> Result<PathBuf> {
+    Ok(PathBuf::from("steam"))
+}
+
+fn parse_tasklist_pid(output: &str, image: &str) -> Option<u32> {
+    for line in output.lines() {
+        let mut fields = line.split(',');
+        let name = fields.next()?.trim().trim_matches('"');
+        if name.eq_ignore_ascii_case(image) {
+            return fields.next()?.trim().trim_matches('"').parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn tasklist_pid(image: &str) -> Option<u32> {
+    let output = std::process::Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH", "/FI", &format!("IMAGENAME eq {image}")])
+        .output()
+        .ok()?;
+    parse_tasklist_pid(&String::from_utf8_lossy(&output.stdout), image)
+}
+
+#[cfg(not(windows))]
+fn tasklist_pid(_image: &str) -> Option<u32> {
+    None
+}
+
+async fn client_connect(profile: &ServerProfile, wait_players: u8, timeout: u64) -> Result<()> {
+    let address = client_address(profile)?;
+    let steam = steam_exe_path()?;
+    let status = std::process::Command::new(&steam)
+        .args(["-applaunch", "550", "+connect", &address])
+        .status()
+        .map_err(|error| Error::Other(format!("cannot launch {}: {error}", steam.display())))?;
+    if !status.success() {
+        return Err(Error::Other(format!(
+            "Steam returned {status} while launching Left 4 Dead 2"
+        )));
+    }
+    println!("launched Left 4 Dead 2, connecting to {address}");
+    if wait_players == 0 {
+        return Ok(());
+    }
+    let socket: std::net::SocketAddr = format!("127.0.0.1:{}", profile.port)
+        .parse()
+        .map_err(|error| Error::Other(format!("bad local address: {error}")))?;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(timeout);
+    loop {
+        let query = status::query(socket).await;
+        if query.players.unwrap_or(0) >= wait_players {
+            println!(
+                "connected to {address} after {}s ({} player(s))",
+                started.elapsed().as_secs(),
+                query.players.unwrap_or(0)
+            );
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Other(format!(
+                "client did not connect to {address} within {timeout}s"
+            )));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+async fn client_status(profile: &ServerProfile, json: bool) -> Result<()> {
+    let address = client_address(profile)?;
+    let socket: std::net::SocketAddr = format!("127.0.0.1:{}", profile.port)
+        .parse()
+        .map_err(|error| Error::Other(format!("bad local address: {error}")))?;
+    let query = status::query(socket).await;
+    let steam_pid = tasklist_pid("steam.exe");
+    let game_pid = tasklist_pid("left4dead2.exe");
+    let connected = query.players.unwrap_or(0) > 0;
+    if json {
+        let value = serde_json::json!({
+            "address": address,
+            "connected": connected,
+            "steam_pid": steam_pid,
+            "game_pid": game_pid,
+            "map": query.map,
+            "players": query.players,
+            "max_players": query.max_players,
+        });
+        println!("{}", serde_json::to_string_pretty(&value).unwrap());
+    } else {
+        println!("address: {address}");
+        println!(
+            "steam: {}, game pid: {:?}, connected: {connected}",
+            steam_pid
+                .map(|pid| format!("pid {pid}"))
+                .unwrap_or_else(|| "not running".to_string()),
+            game_pid
+        );
+        println!(
+            "map: {}, players: {:?}/{:?}",
+            query.map.as_deref().unwrap_or("n/a"),
+            query.players,
+            query.max_players
+        );
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn client_disconnect(graceful: bool) -> Result<()> {
+    let mut command = std::process::Command::new("taskkill");
+    command.args(["/IM", "left4dead2.exe"]);
+    if !graceful {
+        command.arg("/F");
+    }
+    let output = command
+        .output()
+        .map_err(|error| Error::Other(format!("cannot run taskkill: {error}")))?;
+    if output.status.success() {
+        println!("closed the local Left 4 Dead 2 client");
+        Ok(())
+    } else {
+        Err(Error::Other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn client_disconnect(graceful: bool) -> Result<()> {
+    let mut command = std::process::Command::new("pkill");
+    if !graceful {
+        command.arg("-9");
+    }
+    command.arg("left4dead2");
+    let status = command
+        .status()
+        .map_err(|error| Error::Other(format!("cannot run pkill: {error}")))?;
+    if status.success() {
+        println!("closed the local Left 4 Dead 2 client");
+        Ok(())
+    } else {
+        Err(Error::Other(
+            "no local Left 4 Dead 2 process was found".into(),
+        ))
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn snapshots_dir(paths: &AppPaths) -> PathBuf {
+    paths.data_dir().join("snapshots")
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_all(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn collect_hashes(root: &Path, prefix: &str, out: &mut BTreeMap<String, String>) -> Result<()> {
+    if !root.is_dir() {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let relative = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_hashes(&path, &relative, out)?;
+        } else if path.is_file() {
+            out.insert(relative, hash_bytes(&std::fs::read(&path)?));
+        }
+    }
+    Ok(())
+}
+
+async fn snapshot_state(profile: &ServerProfile, paths: &AppPaths) -> Result<serde_json::Value> {
+    let profile_file = paths.profiles_dir().join(format!("{}.toml", profile.id));
+    let profile_hash = std::fs::read(&profile_file)
+        .map(|bytes| hash_bytes(&bytes))
+        .unwrap_or_else(|_| hash_bytes(b""));
+    let addonlist = paths.addons_dir(&profile.id).join("addonlist.txt");
+    let addonlist_hash = std::fs::read(&addonlist)
+        .map(|bytes| hash_bytes(&bytes))
+        .unwrap_or_else(|_| hash_bytes(b""));
+    let mut cfg = BTreeMap::new();
+    collect_hashes(&paths.cfg_dir(&profile.id), "", &mut cfg)?;
+    let sv_cheats = match docker_client() {
+        Ok(docker) if docker.exists(&profile.container_name).await => rcon::command(
+            "127.0.0.1",
+            profile.port,
+            &profile.rcon_password,
+            "sv_cheats",
+        )
+        .await
+        .ok()
+        .and_then(|reply| rcon::parse_cvar(&reply, "sv_cheats")),
+        _ => None,
+    };
+    Ok(serde_json::json!({
+        "profile": profile_hash,
+        "addonlist": addonlist_hash,
+        "cfg": cfg,
+        "sv_cheats": sv_cheats,
+    }))
+}
+
+fn load_snapshot_manifest(paths: &AppPaths, name: &str) -> Result<serde_json::Value> {
+    let path = snapshots_dir(paths).join(name).join("manifest.json");
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        Error::NotFound(format!(
+            "snapshot {name} is missing {}: {error}",
+            path.display()
+        ))
+    })?;
+    serde_json::from_str(&text)
+        .map_err(|error| Error::Config(format!("snapshot {name} is invalid: {error}")))
+}
+
+fn diff_manifests(old: &serde_json::Value, new: &serde_json::Value) -> Vec<String> {
+    let mut changes = Vec::new();
+    for key in ["profile", "addonlist"] {
+        if old.get(key) != new.get(key) {
+            changes.push(format!("{key} changed"));
+        }
+    }
+    let empty = serde_json::Map::new();
+    let old_cfg = old
+        .get("cfg")
+        .and_then(|value| value.as_object())
+        .unwrap_or(&empty);
+    let new_cfg = new
+        .get("cfg")
+        .and_then(|value| value.as_object())
+        .unwrap_or(&empty);
+    for (name, hash) in old_cfg {
+        match new_cfg.get(name) {
+            None => changes.push(format!("cfg/{name} deleted")),
+            Some(current) if current != hash => changes.push(format!("cfg/{name} changed")),
+            _ => {}
+        }
+    }
+    for name in new_cfg.keys() {
+        if !old_cfg.contains_key(name) {
+            changes.push(format!("cfg/{name} added"));
+        }
+    }
+    if old.get("sv_cheats") != new.get("sv_cheats") {
+        changes.push(format!(
+            "sv_cheats {} -> {}",
+            old.get("sv_cheats").unwrap_or(&serde_json::Value::Null),
+            new.get("sv_cheats").unwrap_or(&serde_json::Value::Null)
+        ));
+    }
+    changes
+}
+
+async fn save_snapshot(profile: &ServerProfile, paths: &AppPaths, name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.contains('/') || name.contains('\\') {
+        return Err(Error::InvalidInput(
+            "snapshot name must be a simple file name".into(),
+        ));
+    }
+    let dir = snapshots_dir(paths).join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    let profile_file = paths.profiles_dir().join(format!("{}.toml", profile.id));
+    std::fs::copy(&profile_file, dir.join("profile.toml")).map_err(|error| {
+        Error::NotFound(format!(
+            "cannot copy {} into snapshot: {error}",
+            profile_file.display()
+        ))
+    })?;
+    let addonlist = paths.addons_dir(&profile.id).join("addonlist.txt");
+    if addonlist.is_file() {
+        std::fs::copy(&addonlist, dir.join("addonlist.txt"))?;
+    }
+    let cfg = paths.cfg_dir(&profile.id);
+    if cfg.is_dir() {
+        copy_dir_all(&cfg, &dir.join("cfg"))?;
+    }
+    let state = snapshot_state(profile, paths).await?;
+    std::fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&state).unwrap(),
+    )?;
+    println!("saved snapshot {name} to {}", dir.display());
+    Ok(())
+}
+
+async fn snapshot_diff(profile: &ServerProfile, paths: &AppPaths, name: &str) -> Result<()> {
+    let old = load_snapshot_manifest(paths, name)?;
+    let new = snapshot_state(profile, paths).await?;
+    let changes = diff_manifests(&old, &new);
+    if changes.is_empty() {
+        println!("clean: {name} matches the current profile, addons and cfg");
+    } else {
+        for change in changes {
+            println!("{change}");
+        }
+    }
+    Ok(())
+}
+
+async fn restore_snapshot(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    name: &str,
+    force: bool,
+) -> Result<()> {
+    let old = load_snapshot_manifest(paths, name)?;
+    let new = snapshot_state(profile, paths).await?;
+    let changes = diff_manifests(&old, &new);
+    if !force && !changes.is_empty() {
+        for change in &changes {
+            eprintln!("{change}");
+        }
+        return Err(Error::InvalidInput(format!(
+            "snapshot {name} differs from the current state; pass --force to restore"
+        )));
+    }
+    let dir = snapshots_dir(paths).join(name);
+    std::fs::copy(
+        dir.join("profile.toml"),
+        paths.profiles_dir().join(format!("{}.toml", profile.id)),
+    )?;
+    let addonlist = dir.join("addonlist.txt");
+    if addonlist.is_file() {
+        std::fs::copy(
+            &addonlist,
+            paths.addons_dir(&profile.id).join("addonlist.txt"),
+        )?;
+    }
+    let cfg = paths.cfg_dir(&profile.id);
+    let backup = paths.server_dir(&profile.id).join("cfg.before-restore");
+    if backup.exists() {
+        std::fs::remove_dir_all(&backup)?;
+    }
+    if cfg.exists() {
+        std::fs::rename(&cfg, &backup)?;
+    }
+    if dir.join("cfg").is_dir() {
+        copy_dir_all(&dir.join("cfg"), &cfg)?;
+    } else {
+        std::fs::create_dir_all(&cfg)?;
+    }
+    let docker = docker_client()?;
+    if docker.exists(&profile.container_name).await {
+        docker.sync_full_addons_for_profile(profile, paths).await?;
+        if let Some(cheats) = old.get("sv_cheats").and_then(|value| value.as_str())
+            && docker.state(&profile.container_name).await? == "running"
+        {
+            let _ = rcon::command(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                &format!("sv_cheats {cheats}"),
+            )
+            .await;
+        }
+    }
+    println!(
+        "restored snapshot {name}; previous cfg is in {}",
+        backup.display()
+    );
+    Ok(())
+}
+
+async fn verify_snapshot_clean(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    name: &str,
+) -> Result<()> {
+    let old = load_snapshot_manifest(paths, name)?;
+    let new = snapshot_state(profile, paths).await?;
+    let changes = diff_manifests(&old, &new);
+    if changes.is_empty() {
+        println!("clean: {name}");
+        Ok(())
+    } else {
+        for change in &changes {
+            println!("{change}");
+        }
+        Err(Error::Other(format!(
+            "server is not clean: {} difference(s) from {name}",
+            changes.len()
+        )))
+    }
+}
+
+fn parse_cheats(value: &str) -> Result<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok("1"),
+        "off" | "0" | "false" | "no" => Ok("0"),
+        other => Err(Error::InvalidInput(format!(
+            "cheats must be on or off, got '{other}'"
+        ))),
+    }
+}
+
+async fn start_server(profile: &ServerProfile, paths: &AppPaths) -> Result<bool> {
+    let docker = docker_client()?;
+    docker.sync_addons_for_profile(profile, paths).await?;
+    recreate_if_stale(&docker, profile, paths).await?;
+    let report = docker
+        .ensure_online(profile, paths, ONLINE_TIMEOUT, |message| {
+            println!("{message}")
+        })
+        .await?;
+    println!("{report}");
+    if !report.online {
+        eprintln!("Server did not start. Check that Steam is reachable, then start it again.");
+        return Ok(false);
+    }
+    if let Err(error) = rcon::initialize_after_start(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        &profile.map,
+        &profile.hostname,
+        &profile.steam_group,
+        profile.motd_enabled,
+        profile.max_players,
+        profile.tickrate,
+    )
+    .await
+    {
+        eprintln!("Warning: server started but initialization failed: {error}");
+    }
+    println!("started {}", profile.container_name);
+    start_playit_if_enabled(&docker, profile).await;
+    Ok(true)
+}
+
+async fn session_start(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    game_root: Option<&Path>,
+    map: Option<String>,
+    mode: Option<String>,
+    cheats: Option<String>,
+    addon_names: Option<String>,
+) -> Result<()> {
+    save_snapshot(profile, paths, "session").await?;
+    let mut profile = profile.clone();
+    if let Some(map) = map {
+        profile.map = catalog::normalize_map(map.trim()).to_string();
+    }
+    if let Some(mode) = mode {
+        profile.game_mode = validate_mode(&mode)?;
+    }
+    save_profile_and_cfg(paths, &profile)?;
+    if let Some(names) = addon_names {
+        let Some(root) = game_root.filter(|root| root.is_dir()) else {
+            return Err(Error::InvalidInput(
+                "local game path is not configured; pass --game-path for --addons".into(),
+            ));
+        };
+        let names: Vec<String> = names
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect();
+        let count = addons::copy_selected_to_server_with_progress(
+            root,
+            &paths.addons_dir(&profile.id),
+            &names,
+            |done, total| println!("{done}/{total}"),
+        )?;
+        println!("copied {count} addons");
+    }
+    if !start_server(&profile, paths).await? {
+        return Err(Error::Other(
+            "session server did not come online; run session stop --restore to roll back".into(),
+        ));
+    }
+    if let Some(cheats) = cheats {
+        let value = parse_cheats(&cheats)?;
+        rcon::command_strict(
+            "127.0.0.1",
+            profile.port,
+            &profile.rcon_password,
+            &format!("sv_cheats {value}"),
+        )
+        .await?;
+        println!("sv_cheats = {value}");
+    }
+    println!("session started; run session stop --restore to roll back");
+    Ok(())
+}
+
+async fn session_stop(profile: &ServerProfile, paths: &AppPaths, restore: bool) -> Result<()> {
+    let docker = docker_client()?;
+    let _ = docker.remove_playit(profile).await;
+    if docker.exists(&profile.container_name).await {
+        docker.stop(&profile.container_name).await?;
+        println!("stopped {}", profile.container_name);
+    }
+    if restore {
+        restore_snapshot(profile, paths, "session", true).await?;
+    }
+    Ok(())
+}
+
+async fn logs_tail(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    lines: usize,
+    since: Option<&str>,
+) -> Result<()> {
+    let docker = docker_client()?;
+    if !docker.exists(&profile.container_name).await {
+        return Err(Error::NotFound(
+            "the server container does not exist".into(),
+        ));
+    }
+    if let Some(since) = since {
+        eprintln!("Note: console.log has no timestamps; --since {since} is ignored there.");
+    }
+    match mirror_console(&docker, profile, paths).await {
+        Ok(host) => {
+            let text = std::fs::read_to_string(host)?;
+            for line in tail_lines(&text, lines) {
+                println!("{line}");
+            }
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: {error}. Falling back to Docker stdout; recreate the container to enable -condebug."
+            );
+            println!("{}", docker.logs(&profile.container_name, lines).await?);
+        }
+    }
+    if let Some(host) = mirror_runtime_log(&docker, profile, paths).await {
+        let text = std::fs::read_to_string(host)?;
+        for line in tail_lines(&text, lines) {
+            println!("{line}");
+        }
+    }
+    Ok(())
+}
+
+async fn logs_grep(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    pattern: &str,
+    tail: usize,
+    ignore_case: bool,
+) -> Result<()> {
+    let docker = docker_client()?;
+    if !docker.exists(&profile.container_name).await {
+        return Err(Error::NotFound(
+            "the server container does not exist".into(),
+        ));
+    }
+    let mut text = match mirror_console(&docker, profile, paths).await {
+        Ok(host) => std::fs::read_to_string(host)?,
+        Err(_) => docker.logs(&profile.container_name, tail).await?,
+    };
+    if let Some(host) = mirror_runtime_log(&docker, profile, paths).await {
+        text.push('\n');
+        text.push_str(&std::fs::read_to_string(host)?);
+    }
+    let needle = if ignore_case {
+        pattern.to_ascii_lowercase()
+    } else {
+        pattern.to_string()
+    };
+    let mut found = 0;
+    for line in tail_lines(&text, tail) {
+        let haystack = if ignore_case {
+            line.to_ascii_lowercase()
+        } else {
+            line.to_string()
+        };
+        if haystack.contains(&needle) {
+            println!("{line}");
+            found += 1;
+        }
+    }
+    if found == 0 {
+        eprintln!("No console lines matched {pattern:?}");
+    }
+    Ok(())
+}
+
+async fn logs_follow(profile: &ServerProfile, paths: &AppPaths) -> Result<()> {
+    let docker = docker_client()?;
+    if !docker.exists(&profile.container_name).await {
+        return Err(Error::NotFound(
+            "the server container does not exist".into(),
+        ));
+    }
+    let host = console_log_file(paths, profile);
+    rotate_log_if_needed(&host, 16 * 1024 * 1024)?;
+    let mut mirror = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(host)?;
+    let _ = docker
+        .exec(&profile.container_name, &["touch", VSCRIPT_RUNTIME_LOG])
+        .await;
+    let mut child = tokio::process::Command::new("docker")
+        .args([
+            "exec",
+            &profile.container_name,
+            "tail",
+            "-F",
+            CONSOLE_LOG_PATH,
+            VSCRIPT_RUNTIME_LOG,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|error| Error::Other(format!("docker exec tail: {error}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Other("could not read the console stream".into()))?;
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?
+    {
+        println!("{line}");
+        writeln!(mirror, "{line}")?;
+    }
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| Error::Other(error.to_string()))?;
+    if !status.success() {
+        return Err(Error::Other(
+            "the console log is not available; recreate the container to enable -condebug".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn fs_read(profile: &ServerProfile, path: &str, tail: Option<usize>) -> Result<()> {
+    let docker = docker_client()?;
+    let path = container_path(path)?;
+    let output = if let Some(tail) = tail {
+        let tail = tail.max(1).to_string();
+        docker
+            .exec(&profile.container_name, &["tail", "-n", &tail, &path])
+            .await?
+    } else {
+        docker
+            .exec(&profile.container_name, &["cat", &path])
+            .await?
+    };
+    print!("{output}");
+    Ok(())
+}
+
+async fn fs_ls(profile: &ServerProfile, path: &str, json: bool) -> Result<()> {
+    let docker = docker_client()?;
+    let path = container_path(path)?;
+    let output = docker
+        .exec(
+            &profile.container_name,
+            &[
+                "find",
+                &path,
+                "-maxdepth",
+                "1",
+                "-mindepth",
+                "1",
+                "-printf",
+                "%y\\t%s\\t%p\\n",
+            ],
+        )
+        .await?;
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let kind = parts.next().unwrap_or("");
+        let size = parts.next().and_then(|value| value.parse::<u64>().ok());
+        let full = parts.next().unwrap_or("");
+        let name = full.strip_prefix(&format!("{path}/")).unwrap_or(full);
+        entries.push(serde_json::json!({
+            "name": name,
+            "path": full,
+            "type": kind,
+            "size": size,
+        }));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&entries).unwrap());
+    } else {
+        for entry in entries {
+            println!(
+                "{} {:>10} {}",
+                entry["type"].as_str().unwrap_or("?"),
+                entry["size"].as_u64().unwrap_or(0),
+                entry["path"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn fs_write(profile: &ServerProfile, path: &str, from: &Path) -> Result<()> {
+    let docker = docker_client()?;
+    let path = container_path(path)?;
+    docker
+        .copy_to_container(from, &profile.container_name, &path)
+        .await?;
+    println!("wrote {} to {}", from.display(), path);
+    Ok(())
+}
+
+async fn fs_pull(profile: &ServerProfile, path: &str, to: &Path) -> Result<()> {
+    let docker = docker_client()?;
+    let path = container_path(path)?;
+    docker
+        .copy_from_container(&profile.container_name, &path, to)
+        .await?;
+    println!("pulled {} to {}", path, to.display());
+    Ok(())
+}
+
+async fn run_script(
+    profile: &ServerProfile,
+    file: Option<PathBuf>,
+    code: Option<String>,
+    code_base64: Option<String>,
+    cheats: bool,
+    return_expr: Option<String>,
+) -> Result<()> {
+    let code = match (code, code_base64) {
+        (Some(_), Some(_)) => {
+            return Err(Error::InvalidInput(
+                "use only one of --code and --code-base64".into(),
+            ));
+        }
+        (None, Some(encoded)) => Some(decode_script_base64(&encoded)?),
+        (code, None) => code,
+    };
+    let source = match (file, code) {
+        (Some(path), None) => std::fs::read_to_string(&path).map_err(|error| {
+            Error::InvalidInput(format!("cannot read {}: {error}", path.display()))
+        })?,
+        (None, Some(code)) => code,
+        (Some(_), Some(_)) => {
+            return Err(Error::InvalidInput(
+                "use either --file or --code, not both".into(),
+            ));
+        }
+        (None, None) => {
+            return Err(Error::InvalidInput(
+                "script run needs --file or --code".into(),
+            ));
+        }
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let name = format!("serverbox_{stamp}.nut");
+    let host = std::env::temp_dir().join(&name);
+    std::fs::write(&host, script_source(&source, return_expr.as_deref()))?;
+    let docker = docker_client()?;
+    if !docker.exists(&profile.container_name).await {
+        return Err(Error::NotFound(
+            "the server container does not exist".into(),
+        ));
+    }
+    let container_file = format!("{VSCRIPT_DIR}/{name}");
+    docker
+        .copy_to_container(&host, &profile.container_name, &container_file)
+        .await?;
+
+    let previous_cheats = if cheats {
+        Some(
+            rcon::command(
+                "127.0.0.1",
+                profile.port,
+                &profile.rcon_password,
+                "sv_cheats",
+            )
+            .await
+            .ok()
+            .and_then(|reply| rcon::parse_cvar(&reply, "sv_cheats"))
+            .unwrap_or_else(|| "0".to_string()),
+        )
+    } else {
+        None
+    };
+    if cheats {
+        let _ = rcon::command(
+            "127.0.0.1",
+            profile.port,
+            &profile.rcon_password,
+            "sv_cheats 1",
+        )
+        .await;
+    }
+    let stem = name.trim_end_matches(".nut");
+    let reply = rcon::command_strict(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        &format!("script_execute {stem}"),
+    )
+    .await;
+    if let Some(previous) = previous_cheats {
+        let _ = rcon::command(
+            "127.0.0.1",
+            profile.port,
+            &profile.rcon_password,
+            &format!("sv_cheats {previous}"),
+        )
+        .await;
+    }
+    let _ = docker
+        .exec(&profile.container_name, &["rm", "-f", &container_file])
+        .await;
+    let _ = std::fs::remove_file(&host);
+
+    let reply = reply?;
+    if return_expr.is_some() {
+        match script_result(&reply) {
+            Some(value) => println!("{value}"),
+            None => {
+                return Err(Error::Rcon(format!(
+                    "script ran but returned no value: {}",
+                    reply.trim()
+                )));
+            }
+        }
+    } else if !reply.trim().is_empty() {
+        println!("{}", reply.trim());
+    } else {
+        println!("script executed");
+    }
+    Ok(())
+}
+
+async fn wait_until(
+    profile: &ServerProfile,
+    until: Option<String>,
+    until_log: Option<String>,
+    timeout: u64,
+    interval: u64,
+) -> Result<()> {
+    if until.is_some() == until_log.is_some() {
+        return Err(Error::InvalidInput(
+            "use exactly one of --until or --until-log".into(),
+        ));
+    }
+    let docker = docker_client()?;
+    if !docker.exists(&profile.container_name).await {
+        return Err(Error::NotFound(
+            "the server container does not exist".into(),
+        ));
+    }
+    let address = format!("127.0.0.1:{}", profile.port).parse().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(timeout);
+    loop {
+        if let Some(pattern) = &until_log {
+            let text = match docker.console_log(&profile.container_name, 1000).await {
+                Ok(text) if !text.trim().is_empty() => text,
+                _ => docker.logs(&profile.container_name, 1000).await?,
+            };
+            if text.contains(pattern) {
+                println!("matched console text {pattern:?}");
+                return Ok(());
+            }
+        } else if let Some(condition) = &until {
+            let created = docker.exists(&profile.container_name).await;
+            let state = if created {
+                docker.state(&profile.container_name).await?
+            } else {
+                "not created".to_string()
+            };
+            let query = status::query(address).await;
+            if wait_condition_matches(condition, &query, &state, created)? {
+                println!("condition met: {condition}");
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Other(format!("wait timed out after {timeout}s")));
+        }
+        tokio::time::sleep(Duration::from_secs(interval.max(1))).await;
+    }
+}
+
+async fn rcon_script(profile: &ServerProfile, file: &Path, interval: u64) -> Result<()> {
+    let content = std::fs::read_to_string(file)
+        .map_err(|error| Error::InvalidInput(format!("cannot read {}: {error}", file.display())))?;
+    for line in content.lines() {
+        let command = line.trim();
+        if command.is_empty() || command.starts_with('#') {
+            continue;
+        }
+        let reply =
+            rcon::command_strict("127.0.0.1", profile.port, &profile.rcon_password, command)
+                .await?;
+        if !reply.trim().is_empty() {
+            println!("{}", reply.trim());
+        }
+        tokio::time::sleep(Duration::from_millis(interval)).await;
+    }
+    Ok(())
+}
+
+async fn rcon_timeline(profile: &ServerProfile, steps: &[String]) -> Result<()> {
+    let timeline = parse_timeline(steps)?;
+    let start = Instant::now();
+    for (at, command) in timeline {
+        let target = start + Duration::from_secs(at);
+        if let Some(delay) = target.checked_duration_since(Instant::now()) {
+            tokio::time::sleep(delay).await;
+        }
+        let reply =
+            rcon::command_strict("127.0.0.1", profile.port, &profile.rcon_password, &command)
+                .await?;
+        if !reply.trim().is_empty() {
+            println!("{}", reply.trim());
+        }
+    }
+    Ok(())
+}
+
+async fn addon_reload(profile: &ServerProfile, paths: &AppPaths) -> Result<()> {
+    let docker = docker_client()?;
+    docker.sync_full_addons_for_profile(profile, paths).await?;
+    if !docker.exists(&profile.container_name).await {
+        println!("addons synced; the server is not created");
+        return Ok(());
+    }
+    if docker.state(&profile.container_name).await? != "running" {
+        println!("addons synced; start the server to load them");
+        return Ok(());
+    }
+    let map = rcon::netcon_map().await?;
+    rcon::command_strict(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        &format!("changelevel {map}"),
+    )
+    .await?;
+    println!("reloaded {map} with the new addon volume");
+    Ok(())
 }
 
 async fn run(cli: Cli) -> Result<()> {
@@ -606,11 +2089,18 @@ async fn run(cli: Cli) -> Result<()> {
     profile.map = catalog::normalize_map(&profile.map).to_string();
 
     match cli.command {
-        Commands::Doctor => {
-            let docker = docker_client()?;
-            println!("Docker ping: {}", docker.ping().await?);
-            for container in docker.list_managed().await? {
-                println!("{container}");
+        Commands::Doctor {
+            verify_clean,
+            snapshot,
+        } => {
+            if verify_clean {
+                verify_snapshot_clean(&profile, &paths, &snapshot).await?;
+            } else {
+                let docker = docker_client()?;
+                println!("Docker ping: {}", docker.ping().await?);
+                for container in docker.list_managed().await? {
+                    println!("{container}");
+                }
             }
         }
         Commands::List => {
@@ -783,7 +2273,7 @@ async fn run(cli: Cli) -> Result<()> {
             docker.remove(&profile.container_name).await?;
             println!("removed {}", profile.container_name);
         }
-        Commands::Status { pings } => {
+        Commands::Status { pings, json } => {
             let docker = docker_client()?;
             let created = docker.exists(&profile.container_name).await;
             let state = if created {
@@ -804,18 +2294,35 @@ async fn run(cli: Cli) -> Result<()> {
             };
             let address = format!("127.0.0.1:{}", profile.port).parse().unwrap();
             let query = status::query(address).await;
-            println!("created: {created}, state: {state}");
-            println!(
-                "map: {}, players: {:?}/{:?}",
-                query.map.as_deref().unwrap_or("n/a"),
-                query.players,
-                query.max_players
-            );
-            println!(
-                "cpu: {:?}%, ram: {:?} / {:?} MB",
-                resources.cpu_percent, resources.memory_mb, resources.memory_limit_mb
-            );
-            if pings {
+            if json {
+                let value = serde_json::json!({
+                    "profile": profile.id,
+                    "container": profile.container_name,
+                    "created": created,
+                    "state": state,
+                    "map": query.map,
+                    "players": query.players,
+                    "max_players": query.max_players,
+                    "cpu_percent": resources.cpu_percent,
+                    "memory_mb": resources.memory_mb,
+                    "memory_limit_mb": resources.memory_limit_mb,
+                    "ping_ms": query.ping_ms,
+                });
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+            } else {
+                println!("created: {created}, state: {state}");
+                println!(
+                    "map: {}, players: {:?}/{:?}",
+                    query.map.as_deref().unwrap_or("n/a"),
+                    query.players,
+                    query.max_players
+                );
+                println!(
+                    "cpu: {:?}%, ram: {:?} / {:?} MB",
+                    resources.cpu_percent, resources.memory_mb, resources.memory_limit_mb
+                );
+            }
+            if pings && !json {
                 print_status_pings(&profile).await?;
             }
         }
@@ -894,7 +2401,7 @@ async fn run(cli: Cli) -> Result<()> {
                 "Game folder not found — please specify the path to Left 4 Dead 2 (--game-path or the Addons tab in the GUI)"
             ),
         },
-        Commands::Maps => {
+        Commands::Maps { json } => {
             if let Some(root) = game_root
                 && !root.is_dir()
             {
@@ -903,8 +2410,13 @@ async fn run(cli: Cli) -> Result<()> {
                     root.display()
                 );
             }
-            for map in catalog::available_maps(game_root) {
-                println!("{map}");
+            let maps = catalog::available_maps(game_root);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&maps).unwrap());
+            } else {
+                for map in maps {
+                    println!("{map}");
+                }
             }
         }
         Commands::Modes => {
@@ -949,24 +2461,39 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("installed {name}");
             }
         }
-        Commands::AddonList => {
+        Commands::AddonList { json } => {
             let dir = paths.addons_dir(&profile.id);
-            for entry in addons::server_addons(&dir)? {
-                let tag = match addons::addon_kind(&dir, &entry.path) {
-                    addons::AddonKind::Map => " [map]",
-                    addons::AddonKind::Script => " [scripts]",
-                    addons::AddonKind::Cosmetic => " [cosmetic]",
-                };
-                println!(
-                    "{} {}{}",
-                    if entry.enabled {
-                        "enabled "
-                    } else {
-                        "disabled"
-                    },
-                    entry.path,
-                    tag
-                );
+            let entries = addons::server_addons(&dir)?;
+            if json {
+                let list: Vec<serde_json::Value> = entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "path": entry.path,
+                            "enabled": entry.enabled,
+                            "kind": addon_kind_label(addons::addon_kind(&dir, &entry.path)),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&list).unwrap());
+            } else {
+                for entry in entries {
+                    let tag = addon_kind_label(addons::addon_kind(&dir, &entry.path));
+                    println!(
+                        "{} {}{}",
+                        if entry.enabled {
+                            "enabled "
+                        } else {
+                            "disabled"
+                        },
+                        entry.path,
+                        if tag.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" [{tag}]")
+                        }
+                    );
+                }
             }
         }
         Commands::AddonSet { name, enabled } => {
@@ -1164,11 +2691,19 @@ async fn run(cli: Cli) -> Result<()> {
             paths.save_profile(&profile)?;
             println!("removed 100 tick components; preset reset to 30 tick");
         }
-        Commands::Profile => {
-            println!(
-                "{}",
-                toml::to_string_pretty(&profile).map_err(|e| Error::Config(e.to_string()))?
-            );
+        Commands::Profile { json } => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&profile)
+                        .map_err(|e| Error::Config(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "{}",
+                    toml::to_string_pretty(&profile).map_err(|e| Error::Config(e.to_string()))?
+                );
+            }
         }
         Commands::ServerList => {
             for profile in paths.profiles()? {
@@ -1517,9 +3052,82 @@ async fn run(cli: Cli) -> Result<()> {
                 );
             }
         }
+        Commands::Logs { command } => match command {
+            LogsCommand::Tail { lines, since } => {
+                logs_tail(&profile, &paths, lines, since.as_deref()).await?
+            }
+            LogsCommand::Follow => logs_follow(&profile, &paths).await?,
+            LogsCommand::Capture => {
+                run_script(
+                    &profile,
+                    None,
+                    Some(runtime_capture_code()),
+                    None,
+                    true,
+                    None,
+                )
+                .await?;
+                println!(
+                    "installed VScript printl capture; logs tail/grep now include ems/serverbox.log"
+                );
+            }
+            LogsCommand::Grep {
+                pattern,
+                tail,
+                ignore_case,
+            } => logs_grep(&profile, &paths, &pattern, tail, ignore_case).await?,
+        },
+        Commands::Fs { command } => match command {
+            FsCommand::Read { path, tail } => fs_read(&profile, &path, tail).await?,
+            FsCommand::Ls { path, json } => fs_ls(&profile, &path, json).await?,
+            FsCommand::Write { path, from } => fs_write(&profile, &path, &from).await?,
+            FsCommand::Pull { path, to } => fs_pull(&profile, &path, &to).await?,
+            FsCommand::Push { from, to } => fs_write(&profile, &to, &from).await?,
+        },
+        Commands::ScriptRun {
+            file,
+            code,
+            code_base64,
+            cheats,
+            return_expr,
+        } => run_script(&profile, file, code, code_base64, cheats, return_expr).await?,
+        Commands::Wait {
+            until,
+            until_log,
+            timeout,
+            interval,
+        } => wait_until(&profile, until, until_log, timeout, interval).await?,
+        Commands::RconScript { file, interval } => rcon_script(&profile, &file, interval).await?,
+        Commands::RconAt { step } => rcon_timeline(&profile, &step).await?,
+        Commands::AddonReload => addon_reload(&profile, &paths).await?,
+        Commands::Snapshot { command } => match command {
+            SnapshotCommand::Save { name } => save_snapshot(&profile, &paths, &name).await?,
+            SnapshotCommand::Diff { name } => snapshot_diff(&profile, &paths, &name).await?,
+            SnapshotCommand::Restore { name, force } => {
+                restore_snapshot(&profile, &paths, &name, force).await?
+            }
+        },
+        Commands::Session { command } => match command {
+            SessionCommand::Start {
+                map,
+                mode,
+                cheats,
+                addons,
+            } => session_start(&profile, &paths, game_root, map, mode, cheats, addons).await?,
+            SessionCommand::Stop { restore } => session_stop(&profile, &paths, restore).await?,
+        },
+        Commands::Client { command } => match command {
+            ClientCommand::Connect {
+                wait_players,
+                timeout,
+            } => client_connect(&profile, wait_players, timeout).await?,
+            ClientCommand::Status { json } => client_status(&profile, json).await?,
+            ClientCommand::Disconnect { graceful } => client_disconnect(graceful)?,
+        },
         Commands::Rcon { command } => {
             let response =
-                rcon::command("127.0.0.1", profile.port, &profile.rcon_password, &command).await?;
+                rcon::command_strict("127.0.0.1", profile.port, &profile.rcon_password, &command)
+                    .await?;
             println!("{response}");
         }
         Commands::PlayitConnect => {
@@ -1683,8 +3291,11 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Commands, command_needs_profile, image_update_label, normalize_cpuset_for_profile,
-        validate_container_name, validate_difficulty, validate_max_players, validate_mode,
+        Cli, Commands, command_needs_profile, container_path, decode_script_base64, diff_manifests,
+        hash_bytes, image_update_label, normalize_cpuset_for_profile, parse_cheats,
+        parse_tasklist_pid, parse_timeline, runtime_capture_code, script_result, script_source,
+        tail_lines, validate_container_name, validate_difficulty, validate_max_players,
+        validate_mode, wait_condition_matches,
     };
     use clap::Parser;
     use serverbox_core::config::ServerProfile;
@@ -1693,7 +3304,7 @@ mod tests {
     fn parses_status_command_with_profile() {
         let cli = Cli::try_parse_from(["serverbox-cli", "--profile", "p1", "status"]).unwrap();
         assert_eq!(cli.profile, "p1");
-        assert!(matches!(cli.command, Commands::Status { pings: false }));
+        assert!(matches!(cli.command, Commands::Status { pings: false, .. }));
     }
 
     #[test]
@@ -1890,7 +3501,10 @@ mod tests {
 
     #[test]
     fn profile_less_commands_do_not_require_a_profile() {
-        assert!(!command_needs_profile(&Commands::Doctor));
+        assert!(!command_needs_profile(&Commands::Doctor {
+            verify_clean: false,
+            snapshot: "clean".into()
+        }));
         assert!(!command_needs_profile(&Commands::ServerCreate {
             hostname: None
         }));
@@ -1898,7 +3512,10 @@ mod tests {
         assert!(!command_needs_profile(&Commands::ServerDelete {
             id: "old".into()
         }));
-        assert!(command_needs_profile(&Commands::Status { pings: false }));
+        assert!(command_needs_profile(&Commands::Status {
+            pings: false,
+            json: false
+        }));
         assert!(command_needs_profile(&Commands::ServerSetPort {
             port: 27016
         }));
@@ -1934,6 +3551,152 @@ mod tests {
         let profile = ServerProfile::default();
         assert_eq!(normalize_cpuset_for_profile(&profile, "auto").unwrap(), "");
         assert!(normalize_cpuset_for_profile(&profile, "not-a-cpu").is_err());
+    }
+
+    #[test]
+    fn container_paths_stay_inside_the_game_mounts() {
+        assert_eq!(
+            container_path("left4dead2/ems/test.log").unwrap(),
+            "/home/louis/l4d2/left4dead2/ems/test.log"
+        );
+        assert_eq!(
+            container_path("/addons/workshop/1.vpk").unwrap(),
+            "/addons/workshop/1.vpk"
+        );
+        assert!(container_path("../secret").is_err());
+        assert!(container_path("/etc/passwd").is_err());
+        assert!(container_path("").is_err());
+    }
+
+    #[test]
+    fn timeline_steps_are_sorted_and_validated() {
+        let parsed = parse_timeline(&[
+            "30=warp_all_survivors_forward".to_string(),
+            "0=director_start".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed[0].0, 0);
+        assert_eq!(parsed[0].1, "director_start");
+        assert_eq!(parsed[1].0, 30);
+        assert!(parse_timeline(&["bad".to_string()]).is_err());
+        assert!(parse_timeline(&["x=status".to_string()]).is_err());
+        assert!(parse_timeline(&["10=".to_string()]).is_err());
+    }
+
+    #[test]
+    fn wait_conditions_compare_numbers_and_text() {
+        let query = serverbox_core::status::QueryStatus {
+            map: Some("c8m1_apartment".into()),
+            players: Some(1),
+            max_players: Some(4),
+            ..Default::default()
+        };
+        assert!(wait_condition_matches("players>=1", &query, "running", true).unwrap());
+        assert!(wait_condition_matches("players==0", &query, "running", true).is_ok());
+        assert!(!wait_condition_matches("players==0", &query, "running", true).unwrap());
+        assert!(wait_condition_matches("map==C8M1_APARTMENT", &query, "running", true).unwrap());
+        assert!(wait_condition_matches("state==running", &query, "running", true).unwrap());
+        assert!(wait_condition_matches("created==true", &query, "running", true).unwrap());
+        assert!(wait_condition_matches("bogus==1", &query, "running", true).is_err());
+        assert!(wait_condition_matches("players", &query, "running", true).is_err());
+    }
+
+    #[test]
+    fn script_source_preserves_quotes_and_adds_the_result_marker() {
+        let source = script_source("printl(\"ok\");", Some("1 + 2"));
+        assert!(source.contains("printl(\"ok\");"));
+        assert!(source.contains("SERVERBOX_RESULT:"));
+        assert!(source.contains("(1 + 2)"));
+        assert_eq!(
+            script_result("noise\nSERVERBOX_RESULT:3\n"),
+            Some("3".to_string())
+        );
+        assert_eq!(script_result("noise"), None);
+    }
+
+    #[test]
+    fn session_cheats_accept_only_on_or_off() {
+        assert_eq!(parse_cheats("on").unwrap(), "1");
+        assert_eq!(parse_cheats("OFF").unwrap(), "0");
+        assert_eq!(parse_cheats("true").unwrap(), "1");
+        assert!(parse_cheats("maybe").is_err());
+    }
+
+    #[test]
+    fn snapshot_manifest_diff_lists_every_change() {
+        let old = serde_json::json!({
+            "profile": "a",
+            "addonlist": "b",
+            "cfg": {"server.cfg": "1"},
+            "sv_cheats": "0"
+        });
+        let new = serde_json::json!({
+            "profile": "a",
+            "addonlist": "c",
+            "cfg": {"server.cfg": "2", "autoexec.cfg": "3"},
+            "sv_cheats": "1"
+        });
+        let changes = diff_manifests(&old, &new);
+        assert!(changes.contains(&"addonlist changed".to_string()));
+        assert!(changes.contains(&"cfg/server.cfg changed".to_string()));
+        assert!(changes.contains(&"cfg/autoexec.cfg added".to_string()));
+        assert!(changes.iter().any(|line| line.contains("sv_cheats")));
+        assert!(diff_manifests(&old, &old).is_empty());
+    }
+
+    #[test]
+    fn snapshot_hash_is_stable_and_content_sensitive() {
+        assert_eq!(hash_bytes(b"abc"), hash_bytes(b"abc"));
+        assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
+        assert_eq!(hash_bytes(b"abc").len(), 16);
+    }
+
+    #[test]
+    fn tasklist_csv_parses_the_game_pid() {
+        let output = "\"left4dead2.exe\",\"4242\",\"Console\",\"1\",\"100,000 K\"\r\n";
+        assert_eq!(parse_tasklist_pid(output, "left4dead2.exe"), Some(4242));
+        assert_eq!(parse_tasklist_pid(output, "steam.exe"), None);
+        assert_eq!(
+            parse_tasklist_pid("INFO: No tasks are running", "steam.exe"),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn steam_registry_path_is_parsed() {
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\Valve\\Steam\r\n    SteamPath    REG_SZ    C:\\Program Files (x86)\\Steam\r\n";
+        assert_eq!(
+            super::parse_steam_path_output(output),
+            Some(std::path::PathBuf::from(
+                r"C:\Program Files (x86)\Steam\steam.exe"
+            ))
+        );
+    }
+
+    #[test]
+    fn runtime_capture_wraps_printl_once_and_writes_to_ems() {
+        let code = runtime_capture_code();
+        let override_marker = format!("getroottable().printl {}", "<-");
+        assert!(code.contains("SBCapture"));
+        assert!(code.contains("StringToFile(\"serverbox.log\""));
+        assert!(code.contains(&override_marker));
+        assert!(code.contains("FileToString(\"serverbox.log\")"));
+    }
+
+    #[test]
+    fn base64_script_code_survives_shell_quote_stripping() {
+        let encoded = "cHJpbnRsKCJvayIpOw=="; // printl("ok");
+        assert_eq!(decode_script_base64(encoded).unwrap(), "printl(\"ok\");");
+        assert!(decode_script_base64("not base64!").is_err());
+    }
+
+    #[test]
+    fn tail_lines_keeps_only_the_requested_tail() {
+        let text = "a\nb\nc\n";
+        assert_eq!(tail_lines(text, 2), vec!["b", "c"]);
+        assert_eq!(tail_lines(text, 0), Vec::<&str>::new());
+        assert_eq!(tail_lines(text, 99), vec!["a", "b", "c"]);
     }
 
     #[test]

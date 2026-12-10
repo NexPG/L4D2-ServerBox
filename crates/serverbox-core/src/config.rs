@@ -1509,6 +1509,10 @@ mod tests {
         let second = paths.create_profile().unwrap();
         assert_ne!(second.port, SAME_PC_SAFE_PORT);
         assert!(!is_reserved_game_port(second.port));
+        let third = paths.create_profile().unwrap();
+        assert!(!is_reserved_game_port(third.port));
+        assert_ne!(third.port, first.port);
+        assert_ne!(third.port, second.port);
         fs::remove_dir_all(dir).unwrap();
     }
 }

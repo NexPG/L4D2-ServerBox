@@ -477,6 +477,26 @@ pub async fn command(address: &str, port: u16, password: &str, command: &str) ->
     }
 }
 
+/// Send one command and turn engine error text into a failed result. The CLI
+/// uses this so `rcon --command "unknown"` exits non-zero instead of printing
+/// the error and reporting success.
+pub async fn command_strict(
+    address: &str,
+    port: u16,
+    password: &str,
+    text: &str,
+) -> Result<String> {
+    strict_response(command(address, port, password, text).await?)
+}
+
+fn strict_response(response: String) -> Result<String> {
+    if response_is_error(&response) {
+        Err(Error::Rcon(response.trim().to_string()))
+    } else {
+        Ok(response)
+    }
+}
+
 /// Commands that are safe to apply without a full container restart.
 pub fn live_commands() -> &'static [&'static str] {
     &[
@@ -602,6 +622,17 @@ mod tests {
         assert!(response_is_error("Can't changelevel, not running server"));
         assert!(response_is_error("Unknown command \"foo\""));
         assert!(!response_is_error(""));
+    }
+
+    #[test]
+    fn strict_rcon_fails_on_engine_error_text() {
+        assert!(strict_response("Unknown command \"foo\"".to_string()).is_err());
+        assert!(strict_response("Can't changelevel, not running server".to_string()).is_err());
+        assert_eq!(
+            strict_response("hostname: test\nplayers: 0".to_string()).unwrap(),
+            "hostname: test\nplayers: 0"
+        );
+        assert!(strict_response(String::new()).is_ok());
     }
 
     #[test]

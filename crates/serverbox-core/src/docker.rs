@@ -94,6 +94,19 @@ pub fn ems_volume_name(profile_id: &str) -> String {
 /// Where the engine looks for VScript settings inside the container.
 pub const EMS_MOUNT: &str = "/home/louis/l4d2/left4dead2/ems";
 
+/// Game root inside the container. Relative `fs` paths resolve here.
+pub const GAME_ROOT: &str = "/home/louis/l4d2";
+
+/// Engine console log produced by `-condebug`. VScript `printl` output lands
+/// here even when Docker's stdout is silent.
+pub const CONSOLE_LOG_PATH: &str = "/home/louis/l4d2/left4dead2/console.log";
+
+/// VScript directory used by `script run` and `script_execute`.
+pub const VSCRIPT_DIR: &str = "/home/louis/l4d2/left4dead2/scripts/vscripts";
+
+/// Mirror written by the optional VScript `printl` capture shim.
+pub const VSCRIPT_RUNTIME_LOG: &str = "/home/louis/l4d2/left4dead2/ems/serverbox.log";
+
 /// TCP port served by the tiny static HTTP server inside the game container.
 /// L4D2's MOTD HTML panel cannot read files from the server filesystem, so the
 /// uploaded images must be reachable over HTTP.
@@ -1240,6 +1253,106 @@ impl DockerClient {
         }
         Ok(lines.join("\n"))
     }
+
+    /// Run a command inside the game container and return its stdout.
+    pub async fn exec(&self, name: &str, args: &[&str]) -> Result<String> {
+        let output = quiet(tokio::process::Command::new("docker"))
+            .arg("exec")
+            .arg(name)
+            .args(args)
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker exec: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "docker exec failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    /// Run a shell snippet inside the game container.
+    pub async fn exec_shell(&self, name: &str, script: &str) -> Result<String> {
+        self.exec(name, &["sh", "-c", script]).await
+    }
+
+    /// Copy a file from the container to the host. The parent directory is
+    /// created first; `docker cp` cannot create a missing host parent.
+    pub async fn copy_from_container(
+        &self,
+        name: &str,
+        container_path: &str,
+        host_path: &Path,
+    ) -> Result<()> {
+        if let Some(parent) = host_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let output = quiet(tokio::process::Command::new("docker"))
+            .arg("cp")
+            .arg(format!("{name}:{container_path}"))
+            .arg(host_path)
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker cp out: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not copy {container_path} out of the container: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy a host file into the container, creating its parent directory.
+    pub async fn copy_to_container(
+        &self,
+        host_path: &Path,
+        name: &str,
+        container_path: &str,
+    ) -> Result<()> {
+        if !host_path.is_file() {
+            return Err(Error::NotFound(format!(
+                "local file not found: {}",
+                host_path.display()
+            )));
+        }
+        if let Some(parent) = std::path::Path::new(container_path).parent()
+            && let Some(parent) = parent.to_str()
+        {
+            self.exec(name, &["mkdir", "-p", parent]).await?;
+        }
+        let output = quiet(tokio::process::Command::new("docker"))
+            .arg("cp")
+            .arg(host_path)
+            .arg(format!("{name}:{container_path}"))
+            .output()
+            .await
+            .map_err(|error| Error::Other(format!("docker cp in: {error}")))?;
+        if !output.status.success() {
+            return Err(Error::Other(format!(
+                "could not copy {} into the container: {}",
+                host_path.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Tail the engine's `console.log`. This is the stream that contains
+    /// VScript `printl` output; Docker's stdout does not.
+    pub async fn console_log(&self, name: &str, tail: usize) -> Result<String> {
+        let tail = tail.max(1);
+        self.exec(
+            name,
+            &[
+                "sh",
+                "-c",
+                &format!("tail -n {tail} {CONSOLE_LOG_PATH} 2>/dev/null"),
+            ],
+        )
+        .await
+    }
 }
 
 /// Remove a user-supplied `-tickrate N` pair so the profile value is the only
@@ -1286,6 +1399,7 @@ pub fn extra_args_for(profile: &ServerProfile) -> String {
 /// image. Bypassing the entrypoint keeps the one-click start in seconds.
 pub fn srcds_args(profile: &ServerProfile) -> Vec<String> {
     let mut args: Vec<String> = vec![
+        "-condebug".into(),
         "+sv_logecho".into(),
         "1".into(),
         "+hostname".into(),
@@ -1701,7 +1815,12 @@ mod tests {
             ..Default::default()
         };
         let args = srcds_args(&profile);
-        assert_eq!(args.first().map(String::as_str), Some("+sv_logecho"));
+        assert_eq!(args.first().map(String::as_str), Some("-condebug"));
+        assert!(
+            args.iter().any(|arg| arg == "-condebug"),
+            "runtime VScript printl must be written to console.log"
+        );
+        assert!(args.iter().any(|arg| arg == "+sv_logecho"));
         assert!(
             args.windows(2)
                 .any(|pair| pair[0] == "+map" && pair[1] == "c8m1_apartment"),

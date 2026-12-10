@@ -32,7 +32,7 @@ see the saved ids.
 
 | Command | Description |
 | --- | --- |
-| `doctor` | Ping Docker and list containers managed by ServerBox |
+| `doctor [--verify-clean --snapshot <name>]` | Ping Docker and list containers, or compare the current state with a snapshot |
 | `list` | List managed containers |
 | `pull` | Pull the configured server image with progress output |
 | `image-check` | Pull the image and report whether it changed and needs a recreate |
@@ -40,7 +40,7 @@ see the saved ids.
 | `create` | Create the container with mounts, ports and labels |
 | `recreate` | Delete and recreate the container from the saved profile |
 | `start` / `stop` / `restart` / `remove` | Control the container |
-| `status [--pings]` | State, live map/players, CPU/RAM; `--pings` adds LAN and playit A2S pings |
+| `status [--pings] [--json]` | State, live map/players, CPU/RAM; `--pings` adds LAN and playit A2S pings; `--json` is machine-readable |
 | `info` | App version, repository, data folder, image, game folder and Docker state |
 
 `start` and `restart` compare the container launch command with the saved
@@ -64,7 +64,7 @@ cargo run -p serverbox-cli -- image-check
 | `server-list` | List saved profiles with id, hostname and port |
 | `server-create [--hostname <name>]` | Create a profile with a unique id and the next free port |
 | `server-delete --id <id>` | Delete a profile definition (its data folder is kept) |
-| `profile` | Print the selected profile as TOML |
+| `profile [--json]` | Print the selected profile as TOML or JSON |
 | `server-use-live` | Copy the running map, mode and difficulty into the profile |
 | `server-set-hostname --hostname <name>` | Server display name |
 | `server-set-map --map <map>` | Map launched by the server |
@@ -120,7 +120,7 @@ restart the container after changing the preset.
 
 | Command | Description |
 | --- | --- |
-| `maps` | Official maps plus custom `.bsp` maps from the local game |
+| `maps [--json]` | Official maps plus custom `.bsp` maps from the local game |
 | `campaigns` | Campaigns with their chapters |
 | `modes` | Supported game modes |
 | `difficulties` | Supported difficulty values |
@@ -136,7 +136,7 @@ accepts a map id; `start` verifies that the map is installed before launching.
 | `addons --steam <path> [--restart]` | Full sync: copy every game addon and delete server-only leftovers |
 | `addons --steam <path> --keep-extra` | Copy game addons without deleting server-only files |
 | `addon-install --path <file.vpk> [--path <file2.vpk> ...]` | Install one or more VPKs |
-| `addon-list` | List installed addons with enabled/disabled state |
+| `addon-list [--json]` | List installed addons with enabled/disabled state and kind |
 | `addon-set --name <vpk> --enabled true\|false` | Toggle an addon |
 | `addon-copy --names <vpk> [<vpk> ...]` | Copy only selected addons from the game |
 | `addon-delete --names <vpk> ...` | Delete selected addons and remove them from the running server volume |
@@ -153,6 +153,79 @@ addons volume, so the server no longer shows deleted files even before a
 restart. A restart is still required to unload an addon that the running engine
 already mounted. `addon-install`, `addon-copy` and `addons` stage the host
 folder; the next start or restart mirrors it into the volume.
+
+## Logs, scripts and files
+
+`-condebug` is part of the launch command, so the engine writes
+`left4dead2/console.log`. The `logs` commands read that file inside the
+container and mirror it to `<data>/logs/console-<profile>.log` on the host.
+
+| Command | Description |
+| --- | --- |
+| `logs tail [--lines N] [--since 5m]` | Print the end of the engine console |
+| `logs follow` | Follow the console and the VScript runtime mirror until Ctrl+C |
+| `logs grep --pattern <text> [--tail N] [--ignore-case]` | Print matching console lines |
+| `logs capture` | Install a VScript `printl` mirror for the current map |
+| `script-run --file probe.nut [--cheats] [--return expr]` | Execute a `.nut` file |
+| `script-run --code 'printl("ok")' [--cheats]` | Execute inline code with quotes preserved |
+| `script-run --code-base64 <base64> [--cheats]` | Quote-safe inline code for shells that strip quotes |
+| `fs read --path left4dead2/ems/x.log [--tail 200]` | Read a container file |
+| `fs ls --path left4dead2/ems [--json]` | List a container directory |
+| `fs write --path left4dead2/cfg/test.cfg --from ./test.cfg` | Copy a host file into the container |
+| `fs pull --path left4dead2/maps/mymap.nav --to ./out/mymap.nav` | Copy a container file to the host |
+| `fs push --from ./mymap.nav --to left4dead2/maps/mymap.nav` | Copy a host file into the container |
+| `wait --until "players>=1" --timeout 120` | Wait for a live condition |
+| `wait --until "map==c8m1_apartment" --timeout 90` | Wait for a map |
+| `wait --until-log "HSMCP_SI" --timeout 180` | Wait for console text |
+| `rcon-script --file cmds.txt [--interval 500ms]` | Send commands from a file |
+| `rcon-at --step 0=director_start --step 30=status` | Send commands on a timeline |
+| `rcon --command <text>` | Send one command and fail on engine errors |
+| `addon-reload` | Re-mirror addons and `changelevel` the current map |
+| `snapshot save --name before-test` | Save profile, addonlist, cfg and `sv_cheats` |
+| `snapshot diff --name before-test` | Show what changed since the snapshot |
+| `snapshot restore --name before-test [--force]` | Restore the saved state |
+| `session start --map X --mode coop --cheats off [--addons a.vpk,b.vpk]` | Save a `session` snapshot, apply test settings and start |
+| `session stop [--restore]` | Stop the server and optionally restore the `session` snapshot |
+| `client connect [--wait-players 1] [--timeout 120]` | Launch L4D2 and connect to the LAN address |
+| `client status [--json]` | Steam/game/player state and the current address |
+| `client disconnect [--graceful]` | Close the local L4D2 client |
+
+Relative `fs` paths resolve under `/home/louis/l4d2`; absolute paths must stay
+under `/home/louis/l4d2`, `/addons` or `/cfg`. `fs pull` is the critical path
+for `nav_generate`: the `.nav` is created inside the container.
+
+`script-run` writes the script to `scripts/vscripts`, calls `script_execute`,
+and removes the file afterwards. `--return` appends a `printl` marker and prints
+only the value. `--cheats` sets `sv_cheats 1`, executes, and restores the
+previous value. On PowerShell, `--code 'printl("ok")'` loses the inner quotes
+before the CLI sees them; use `--file` or `--code-base64` for quote-safe input.
+
+`logs capture` installs a VScript shim that overrides `printl` and appends to
+`ems/serverbox.log`. `logs tail` and `logs grep` merge that file with the engine
+console. The shim lasts until the map changes. A script compiled before the
+shim was installed may keep the native `printl` binding; call `SBLog(text)` or
+reload the map after `logs capture` to capture those calls.
+
+`rcon` exits non-zero when the engine answers with `Unknown command`, `Can't`
+or another error phrase. `rcon-script` and `rcon-at` use the same strict path.
+
+## Snapshots and rollback
+
+`snapshot save` stores `profile.toml`, `addonlist.txt`, the whole `cfg/`
+directory and the live `sv_cheats` value under
+`<data>/snapshots/<name>/`. `snapshot diff` compares hashes and reports
+profile/addonlist changes plus cfg files that were added, removed or changed.
+`snapshot restore` copies the snapshot back, backs up the current `cfg/` as
+`cfg.before-restore`, re-mirrors the cfg volume and restores `sv_cheats` when
+the server is running. It refuses to overwrite a dirty state unless `--force`
+is passed. `doctor --verify-clean --snapshot <name>` is the scriptable check:
+it exits non-zero when anything differs.
+
+`session start` saves a snapshot named `session` first, applies `--map`,
+`--mode`, `--cheats` and the comma-separated `--addons` list, then starts the
+server. `session stop --restore` stops it and rolls the profile/addonlist/cfg
+back. The snapshot does not copy large VPKs; it restores the profile and file
+lists, while the addons volume is re-mirrored from the host folder.
 
 ## Config files and MOTD
 
