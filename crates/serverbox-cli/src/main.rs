@@ -22,7 +22,11 @@ use serverbox_core::{
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser)]
-#[command(name = "serverbox-cli", about = "L4D2 ServerBox core utility", version)]
+#[command(
+    name = "L4D2ServerBox-cli",
+    about = "L4D2 ServerBox core utility",
+    version
+)]
 struct Cli {
     /// Server profile id (default: default)
     #[arg(long, global = true, default_value = "default")]
@@ -1055,7 +1059,7 @@ fn main() {
     // Parse and dispatch on a worker with a generous stack; the default
     // Windows main-thread stack is only 1 MB and overflows in debug builds.
     let worker = std::thread::Builder::new()
-        .name("serverbox-cli".to_string())
+        .name("L4D2ServerBox-cli".to_string())
         .stack_size(32 * 1024 * 1024)
         .spawn(move || -> Result<()> {
             let cli = Cli::parse();

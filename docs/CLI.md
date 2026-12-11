@@ -1,8 +1,9 @@
 # CLI reference
 
-`serverbox-cli` exposes the same core functionality as the GUI. All server
-logic lives in `serverbox-core`, and both frontends call the same functions.
-Use the CLI for scripting, diagnostics and for a future MCP/agent skill.
+`L4D2ServerBox-cli` (Cargo package `serverbox-cli`) exposes the same core
+functionality as the GUI. All server logic lives in `serverbox-core`, and both
+frontends call the same functions. Use the CLI for scripting, diagnostics and
+for a future MCP/agent skill.
 
 Build and run:
 

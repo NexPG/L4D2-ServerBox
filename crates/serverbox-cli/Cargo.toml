@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "serverbox-cli"
+name = "L4D2ServerBox-cli"
 path = "src/main.rs"
 
 [dependencies]

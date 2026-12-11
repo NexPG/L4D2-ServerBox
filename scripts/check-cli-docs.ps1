@@ -5,7 +5,7 @@
 # project rule honest when a new command is added.
 
 param(
-    [string]$Cli = "target/release/serverbox-cli.exe"
+    [string]$Cli = "target/release/L4D2ServerBox-cli.exe"
 )
 
 $ErrorActionPreference = 'Stop'

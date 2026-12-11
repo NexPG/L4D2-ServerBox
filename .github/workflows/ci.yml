@@ -40,7 +40,7 @@ jobs:
         run: cargo build --release -p serverbox-cli
       - name: Check CLI docs
         shell: pwsh
-        run: ./scripts/check-cli-docs.ps1 -Cli target/release/serverbox-cli.exe
+        run: ./scripts/check-cli-docs.ps1 -Cli target/release/L4D2ServerBox-cli.exe
       - name: Upload executable
         uses: actions/upload-artifact@v4
         with:

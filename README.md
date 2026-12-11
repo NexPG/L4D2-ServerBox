@@ -29,7 +29,7 @@
 - **Two-way config sync** — values you change in the GUI are written to `server.cfg`, and edits made in the text file appear in the GUI.
 - **RCON console** with history and self-healing authentication; live map and players over A2S, CPU and RAM from Docker.
 - **Resource-efficient** — roughly 0% CPU at idle, ~100 MB RAM. Safe to leave running on a weak PC.
-- **CLI parity** — every feature is available in `serverbox-cli` for scripts and future MCP/agent use.
+- **CLI parity** - every feature is available in `L4D2ServerBox-cli` for scripts and future MCP/agent use.
 
 ## Screenshots
 

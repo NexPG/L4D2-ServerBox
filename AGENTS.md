@@ -29,7 +29,7 @@
 ## Project rules
 
 - Follow `CONTRIBUTING.md` (English, Conventional Commits, GPL-3.0-only).
-- Every user-visible feature of the utility must also be available through `serverbox-cli`, and `docs/CLI.md` must document it. GUI-only visual helpers are allowed only when they do not change server state.
+- Every user-visible feature of the utility must also be available through the `L4D2ServerBox-cli` executable (Cargo package `serverbox-cli`), and `docs/CLI.md` must document it. GUI-only visual helpers are allowed only when they do not change server state.
 - Do not bump the version or publish a release, tag, or release asset unless explicitly requested.
 - Keep `.dev-diary/` local and gitignored.
 - While an action is in progress (stop/start/restart/create/remove/install/sync), every action button must be disabled. Never show a "Create container" prompt from a transient Docker snapshot during that action. Reuse the app's busy state (`pending_action`, install/sync flags) for every new button.
