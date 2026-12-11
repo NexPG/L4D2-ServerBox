@@ -774,6 +774,27 @@ $cases = @(
     },
     @{
         File = 'crates/serverbox-cli/src/main.rs'
+        Find = 'if path == GAME_ROOT || path == "/addons" || path == "/cfg" {'
+        Replace = 'if false {'
+        Test = 'tests::fs_delete_refuses_mount_roots_and_uses_recursive_flags'
+        Why = 'fs delete must never remove the whole game/addons/cfg mount'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = '["rm", "-rf"]'
+        Replace = '["rm", "-f"]'
+        Test = 'tests::fs_delete_refuses_mount_roots_and_uses_recursive_flags'
+        Why = 'fs delete --recursive must pass rm -rf'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
+        Find = '&& trimmed.contains(''"'')'
+        Replace = '&& false'
+        Test = 'tests::single_quoted_inline_code_is_unwrapped'
+        Why = 'script-run --code must unwrap a single-quoted cmd.exe argument'
+    },
+    @{
+        File = 'crates/serverbox-cli/src/main.rs'
         Find = 'if old.get(key) != new.get(key) {'
         Replace = 'if false {'
         Test = 'tests::snapshot_manifest_diff_lists_every_change'

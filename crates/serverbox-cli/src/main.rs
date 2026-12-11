@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -80,6 +81,37 @@ fn container_path(input: &str) -> Result<String> {
         )));
     }
     Ok(full)
+}
+
+fn container_delete_path(input: &str) -> Result<String> {
+    let path = container_path(input)?;
+    if path == GAME_ROOT || path == "/addons" || path == "/cfg" {
+        return Err(Error::InvalidInput(
+            "refusing to delete a mount root; delete a child path instead".into(),
+        ));
+    }
+    Ok(path)
+}
+
+fn fs_delete_flags(recursive: bool) -> [&'static str; 2] {
+    if recursive {
+        ["rm", "-rf"]
+    } else {
+        ["rm", "-f"]
+    }
+}
+
+fn normalize_inline_code(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.len() >= 2
+        && trimmed.starts_with('\'')
+        && trimmed.ends_with('\'')
+        && trimmed.contains('"')
+    {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        code.to_string()
+    }
 }
 
 fn console_log_file(paths: &AppPaths, profile: &ServerProfile) -> PathBuf {
@@ -591,11 +623,17 @@ enum Commands {
         /// Delay between commands, in milliseconds.
         #[arg(long, default_value_t = 300)]
         interval: u64,
+        /// Enable sv_cheats for the whole script and restore it afterwards.
+        #[arg(long)]
+        cheats: bool,
     },
     /// Send RCON commands on a timeline: `0=director_start 30=status`.
     RconAt {
         #[arg(long, num_args = 1..)]
         step: Vec<String>,
+        /// Enable sv_cheats for the timeline and restore it afterwards.
+        #[arg(long)]
+        cheats: bool,
     },
     /// Re-mirror addons and reload the current map without a full restart.
     AddonReload,
@@ -618,6 +656,9 @@ enum Commands {
     Rcon {
         #[arg(long)]
         command: String,
+        /// Enable sv_cheats for the command and restore it afterwards.
+        #[arg(long)]
+        cheats: bool,
     },
     /// Connect this server to playit.gg (opens the browser, saves the agent key).
     PlayitConnect,
@@ -701,6 +742,13 @@ enum FsCommand {
         from: PathBuf,
         #[arg(long)]
         to: String,
+    },
+    /// Delete a file, or a directory with --recursive.
+    Delete {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        recursive: bool,
     },
 }
 
@@ -1818,6 +1866,17 @@ async fn fs_write(profile: &ServerProfile, path: &str, from: &Path) -> Result<()
     Ok(())
 }
 
+async fn fs_delete(profile: &ServerProfile, path: &str, recursive: bool) -> Result<()> {
+    let docker = docker_client()?;
+    let path = container_delete_path(path)?;
+    let flags = fs_delete_flags(recursive);
+    docker
+        .exec(&profile.container_name, &[flags[0], flags[1], &path])
+        .await?;
+    println!("deleted {path}");
+    Ok(())
+}
+
 async fn fs_pull(profile: &ServerProfile, path: &str, to: &Path) -> Result<()> {
     let docker = docker_client()?;
     let path = container_path(path)?;
@@ -1826,6 +1885,42 @@ async fn fs_pull(profile: &ServerProfile, path: &str, to: &Path) -> Result<()> {
         .await?;
     println!("pulled {} to {}", path, to.display());
     Ok(())
+}
+
+async fn with_sv_cheats<F, Fut, T>(profile: &ServerProfile, enabled: bool, run: F) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    if !enabled {
+        return run().await;
+    }
+    let previous = rcon::command(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        "sv_cheats",
+    )
+    .await
+    .ok()
+    .and_then(|reply| rcon::parse_cvar(&reply, "sv_cheats"))
+    .unwrap_or_else(|| "0".to_string());
+    rcon::command(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        "sv_cheats 1",
+    )
+    .await?;
+    let result = run().await;
+    let _ = rcon::command(
+        "127.0.0.1",
+        profile.port,
+        &profile.rcon_password,
+        &format!("sv_cheats {previous}"),
+    )
+    .await;
+    result
 }
 
 async fn run_script(
@@ -1843,7 +1938,8 @@ async fn run_script(
             ));
         }
         (None, Some(encoded)) => Some(decode_script_base64(&encoded)?),
-        (code, None) => code,
+        (Some(code), None) => Some(normalize_inline_code(&code)),
+        (None, None) => None,
     };
     let source = match (file, code) {
         (Some(path), None) => std::fs::read_to_string(&path).map_err(|error| {
@@ -3083,6 +3179,7 @@ async fn run(cli: Cli) -> Result<()> {
             FsCommand::Write { path, from } => fs_write(&profile, &path, &from).await?,
             FsCommand::Pull { path, to } => fs_pull(&profile, &path, &to).await?,
             FsCommand::Push { from, to } => fs_write(&profile, &to, &from).await?,
+            FsCommand::Delete { path, recursive } => fs_delete(&profile, &path, recursive).await?,
         },
         Commands::ScriptRun {
             file,
@@ -3097,8 +3194,14 @@ async fn run(cli: Cli) -> Result<()> {
             timeout,
             interval,
         } => wait_until(&profile, until, until_log, timeout, interval).await?,
-        Commands::RconScript { file, interval } => rcon_script(&profile, &file, interval).await?,
-        Commands::RconAt { step } => rcon_timeline(&profile, &step).await?,
+        Commands::RconScript {
+            file,
+            interval,
+            cheats,
+        } => with_sv_cheats(&profile, cheats, || rcon_script(&profile, &file, interval)).await?,
+        Commands::RconAt { step, cheats } => {
+            with_sv_cheats(&profile, cheats, || rcon_timeline(&profile, &step)).await?
+        }
         Commands::AddonReload => addon_reload(&profile, &paths).await?,
         Commands::Snapshot { command } => match command {
             SnapshotCommand::Save { name } => save_snapshot(&profile, &paths, &name).await?,
@@ -3124,10 +3227,12 @@ async fn run(cli: Cli) -> Result<()> {
             ClientCommand::Status { json } => client_status(&profile, json).await?,
             ClientCommand::Disconnect { graceful } => client_disconnect(graceful)?,
         },
-        Commands::Rcon { command } => {
-            let response =
+        Commands::Rcon { command, cheats } => {
+            let response = with_sv_cheats(&profile, cheats, || async {
                 rcon::command_strict("127.0.0.1", profile.port, &profile.rcon_password, &command)
-                    .await?;
+                    .await
+            })
+            .await?;
             println!("{response}");
         }
         Commands::PlayitConnect => {
@@ -3291,11 +3396,12 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Commands, command_needs_profile, container_path, decode_script_base64, diff_manifests,
-        hash_bytes, image_update_label, normalize_cpuset_for_profile, parse_cheats,
-        parse_tasklist_pid, parse_timeline, runtime_capture_code, script_result, script_source,
-        tail_lines, validate_container_name, validate_difficulty, validate_max_players,
-        validate_mode, wait_condition_matches,
+        Cli, Commands, command_needs_profile, container_delete_path, container_path,
+        decode_script_base64, diff_manifests, fs_delete_flags, hash_bytes, image_update_label,
+        normalize_cpuset_for_profile, normalize_inline_code, parse_cheats, parse_tasklist_pid,
+        parse_timeline, runtime_capture_code, script_result, script_source, tail_lines,
+        validate_container_name, validate_difficulty, validate_max_players, validate_mode,
+        wait_condition_matches,
     };
     use clap::Parser;
     use serverbox_core::config::ServerProfile;
@@ -3620,6 +3726,58 @@ mod tests {
         assert_eq!(parse_cheats("OFF").unwrap(), "0");
         assert_eq!(parse_cheats("true").unwrap(), "1");
         assert!(parse_cheats("maybe").is_err());
+    }
+
+    #[test]
+    fn fs_delete_refuses_mount_roots_and_uses_recursive_flags() {
+        assert!(container_delete_path("/home/louis/l4d2").is_err());
+        assert!(container_delete_path("/addons").is_err());
+        assert!(container_delete_path("left4dead2/maps/tmp.nav").is_ok());
+        assert_eq!(fs_delete_flags(false), ["rm", "-f"]);
+        let recursive = fs_delete_flags(true);
+        assert_eq!(recursive[0], "rm");
+        assert!(
+            recursive[1].contains('r'),
+            "recursive delete must pass rm -rf"
+        );
+    }
+
+    #[test]
+    fn single_quoted_inline_code_is_unwrapped() {
+        assert_eq!(normalize_inline_code("'printl(\"ok\")'"), "printl(\"ok\")");
+        assert_eq!(normalize_inline_code("printl(\"ok\")"), "printl(\"ok\")");
+        assert_eq!(normalize_inline_code("'plain'"), "'plain'");
+    }
+
+    #[test]
+    fn rcon_and_fs_delete_parse_cheat_flags() {
+        let cli = Cli::try_parse_from([
+            "serverbox-cli",
+            "rcon",
+            "--command",
+            "director_start",
+            "--cheats",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Commands::Rcon { cheats: true, .. }));
+        let cli = Cli::try_parse_from([
+            "serverbox-cli",
+            "fs",
+            "delete",
+            "--path",
+            "left4dead2/maps/tmp.nav",
+            "--recursive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Fs {
+                command: super::FsCommand::Delete {
+                    recursive: true,
+                    ..
+                }
+            }
+        ));
     }
 
     #[test]

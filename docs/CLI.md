@@ -174,12 +174,14 @@ container and mirror it to `<data>/logs/console-<profile>.log` on the host.
 | `fs write --path left4dead2/cfg/test.cfg --from ./test.cfg` | Copy a host file into the container |
 | `fs pull --path left4dead2/maps/mymap.nav --to ./out/mymap.nav` | Copy a container file to the host |
 | `fs push --from ./mymap.nav --to left4dead2/maps/mymap.nav` | Copy a host file into the container |
+| `fs delete --path left4dead2/maps/mymap.nav` | Delete a file |
+| `fs delete --path left4dead2/maps --recursive` | Delete a directory recursively |
 | `wait --until "players>=1" --timeout 120` | Wait for a live condition |
 | `wait --until "map==c8m1_apartment" --timeout 90` | Wait for a map |
 | `wait --until-log "HSMCP_SI" --timeout 180` | Wait for console text |
-| `rcon-script --file cmds.txt [--interval 500ms]` | Send commands from a file |
-| `rcon-at --step 0=director_start --step 30=status` | Send commands on a timeline |
-| `rcon --command <text>` | Send one command and fail on engine errors |
+| `rcon-script --file cmds.txt [--interval 500] [--cheats]` | Send commands from a file |
+| `rcon-at --step 0=director_start --step 30=status [--cheats]` | Send commands on a timeline |
+| `rcon --command <text> [--cheats]` | Send one command and fail on engine errors |
 | `addon-reload` | Re-mirror addons and `changelevel` the current map |
 | `snapshot save --name before-test` | Save profile, addonlist, cfg and `sv_cheats` |
 | `snapshot diff --name before-test` | Show what changed since the snapshot |
@@ -197,8 +199,14 @@ for `nav_generate`: the `.nav` is created inside the container.
 `script-run` writes the script to `scripts/vscripts`, calls `script_execute`,
 and removes the file afterwards. `--return` appends a `printl` marker and prints
 only the value. `--cheats` sets `sv_cheats 1`, executes, and restores the
-previous value. On PowerShell, `--code 'printl("ok")'` loses the inner quotes
-before the CLI sees them; use `--file` or `--code-base64` for quote-safe input.
+previous value. An outer pair of single quotes is stripped from `--code` when
+the shell passes it literally (cmd.exe); PowerShell still loses inner double
+quotes before the CLI sees them, so use `--file` or `--code-base64` for
+quote-safe input.
+
+`rcon`, `rcon-script` and `rcon-at` accept `--cheats`. It sets `sv_cheats 1`
+for the whole command/script/timeline and restores the previous value, so
+`director_start` and other cheat commands can be sent directly.
 
 `logs capture` installs a VScript shim that overrides `printl` and appends to
 `ems/serverbox.log`. `logs tail` and `logs grep` merge that file with the engine
