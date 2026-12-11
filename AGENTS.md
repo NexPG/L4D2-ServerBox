@@ -7,6 +7,7 @@
 - A request to bump the version, build an artifact, or prepare release notes is not permission to publish.
 - If the user has not said "publish" or "release", stop and ask.
 - Immediately after publishing a release, bump the patch number in `Cargo.toml` and `Cargo.lock` by one (`x.x.N` -> `x.x.N+1`), commit it and push it. The release tag must stay on the pre-bump commit.
+- Do not upload `SHA256SUMS.txt` or any checksum file to GitHub releases. Keep checksums local.
 
 ## Changelogs and release notes
 
