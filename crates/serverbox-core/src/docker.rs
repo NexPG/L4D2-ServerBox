@@ -1741,7 +1741,6 @@ pub const STEAM_WAIT_ROUNDS: u8 = 0;
 /// and never comes online, so it must not count as progress.
 pub fn startup_progressed(logs: &str, previous_logs: &str) -> bool {
     logs != previous_logs
-        && !logs.contains("VAC secure mode is activated")
         && logs
             .matches("Server will auto-restart if there is a crash.")
             .count()
@@ -2224,10 +2223,12 @@ mod tests {
                        Server is hibernating\n\
                        Server will auto-restart if there is a crash.\n";
         assert!(!startup_progressed(looping, ""));
-        // Once VAC is on, the server is online and must not be treated as loading.
+        // VAC can appear before the map starts answering A2S; new log lines
+        // after it still mean the engine is loading, not stalled.
         let ready =
             "Server will auto-restart if there is a crash.\nVAC secure mode is activated.\nmore";
-        assert!(!startup_progressed(ready, ""));
+        assert!(startup_progressed(ready, ""));
+        assert!(!startup_progressed(ready, ready));
     }
 
     #[test]

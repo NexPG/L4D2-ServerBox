@@ -3209,7 +3209,22 @@ async fn run(cli: Cli) -> Result<()> {
                     "stop the server before moving the data folder".into(),
                 ));
             }
-            let new_paths = paths.relocate_data_root(&target)?;
+            let mut last_emit = Instant::now() - Duration::from_millis(200);
+            let mut last_percent = None;
+            println!("Moving data folder...");
+            let new_paths = paths.relocate_data_root_with_progress(&target, |progress| {
+                let now = Instant::now();
+                let percent = progress.percent();
+                let final_step = progress.files_done == progress.files_total;
+                if final_step
+                    || (last_percent != Some(percent)
+                        && now.duration_since(last_emit) >= Duration::from_millis(100))
+                {
+                    last_emit = now;
+                    last_percent = Some(percent);
+                    println!("{}", config::format_data_relocation_progress(&progress));
+                }
+            })?;
             println!("data folder = {}", new_paths.root.display());
             println!(
                 "profiles, servers, addons, cfg and logs now live in {}",

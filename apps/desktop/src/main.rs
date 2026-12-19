@@ -840,15 +840,31 @@ impl ServerBoxApp {
         };
         let old_paths = self.paths.clone();
         self.pending_action = Some("data-dir".to_string());
+        self.status = "Moving data folder...".to_string();
+        let ptx = self.tx.clone();
+        let prepaint = self.repaint.clone();
         if let Some(ctx) = &self.repaint {
             ctx.request_repaint();
         }
         self.dispatch("data-dir", async move {
-            let moved = tokio::task::spawn_blocking(move || old_paths.relocate_data_root(&folder))
-                .await
-                .map_err(|error| {
-                    Error::Other(format!("data folder move task failed: {error}"))
-                })??;
+            let moved = tokio::task::spawn_blocking(move || {
+                let mut last_emit = Instant::now() - Duration::from_millis(200);
+                old_paths.relocate_data_root_with_progress(&folder, |progress| {
+                    let now = Instant::now();
+                    let final_step = progress.files_done == progress.files_total;
+                    if final_step || now.duration_since(last_emit) >= Duration::from_millis(100) {
+                        last_emit = now;
+                        let text =
+                            serverbox_core::config::format_data_relocation_progress(&progress);
+                        let _ = ptx.send(action_progress_message(text));
+                        if let Some(ctx) = &prepaint {
+                            ctx.request_repaint();
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|error| Error::Other(format!("data folder move task failed: {error}")))??;
             Ok(format!("OK {}", moved.root.display()))
         });
     }
@@ -922,8 +938,8 @@ impl ServerBoxApp {
                     .container_matches_profile(&name, &profile, &paths)
                     .await?
             {
-                let _ = tx.send(format!(
-                    "[{label}] saved settings changed: recreating the container"
+                let _ = tx.send(action_progress_message(
+                    "saved settings changed: recreating the container",
                 ));
                 docker.remove(&name).await?;
                 docker.create_server(&profile, &paths).await?;
@@ -942,7 +958,7 @@ impl ServerBoxApp {
                     let ptx = tx.clone();
                     let report = docker
                         .ensure_online(&profile, &paths, docker::ONLINE_TIMEOUT, move |msg| {
-                            let _ = ptx.send(format!("[{label}] {msg}"));
+                            let _ = ptx.send(action_progress_message(msg));
                         })
                         .await?;
                     note = format!(" ({report})");
@@ -1028,7 +1044,7 @@ impl ServerBoxApp {
             let ptx = tx.clone();
             let report = docker
                 .ensure_online(&profile, &paths, docker::ONLINE_TIMEOUT, move |msg| {
-                    let _ = ptx.send(format!("[create] {msg}"));
+                    let _ = ptx.send(action_progress_message(msg));
                 })
                 .await?;
             let mut tunnel = String::new();
@@ -1805,8 +1821,12 @@ impl ServerBoxApp {
                     .collect();
                 continue;
             }
-            if let Some((label, body)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
-                && self.pending_action.as_deref() == Some(label)
+            if let Some(body) = message.strip_prefix("[progress] ") {
+                self.status = body.to_string();
+                continue;
+            }
+            if let Some((label, body)) =
+                parse_action_completion(self.pending_action.as_deref(), &message)
             {
                 self.pending_action = None;
                 // Refresh the state once the action finishes, even on a page
@@ -6457,6 +6477,24 @@ fn restart_prompt_visible(created: bool, running: bool, restart_required: bool) 
     created && running && restart_required
 }
 
+/// Progress updates keep the action busy until the final `[label]` message.
+fn action_progress_message(message: impl std::fmt::Display) -> String {
+    format!("[progress] {message}")
+}
+
+/// Match only the final message from `dispatch`, never a progress update.
+fn parse_action_completion<'a>(
+    pending: Option<&str>,
+    message: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    if message.starts_with("[progress] ") {
+        return None;
+    }
+    let rest = message.strip_prefix('[')?;
+    let (label, body) = rest.split_once(']')?;
+    (pending == Some(label)).then_some((label, body.trim_start()))
+}
+
 /// Human status for the action currently running.
 fn action_status(action: &str) -> &'static str {
     match action {
@@ -7471,6 +7509,26 @@ mod tests {
         assert!(!should_auto_recreate(false, false, true));
         assert!(should_auto_recreate(true, true, true));
         assert!(!should_auto_recreate(true, true, false));
+    }
+
+    #[test]
+    fn action_progress_messages_do_not_end_the_busy_action() {
+        let progress = action_progress_message("starting the container");
+        assert_eq!(progress, "[progress] starting the container");
+        assert!(
+            parse_action_completion(Some("start"), &progress).is_none(),
+            "a progress message must keep Start disabled until the action finishes"
+        );
+        assert!(parse_action_completion(Some("data-dir"), &progress).is_none());
+        assert!(
+            parse_action_completion(Some("progress"), &progress).is_none(),
+            "the progress channel itself must never be treated as a completion label"
+        );
+        assert_eq!(
+            parse_action_completion(Some("start"), "[start] start completed for l4d2-serverbox"),
+            Some(("start", "start completed for l4d2-serverbox"))
+        );
+        assert!(parse_action_completion(Some("stop"), "[start] start completed").is_none());
     }
 
     #[test]

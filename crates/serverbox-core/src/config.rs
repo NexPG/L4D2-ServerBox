@@ -161,6 +161,49 @@ struct DataLocation {
     root: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DataRelocationProgress {
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+impl DataRelocationProgress {
+    pub fn percent(&self) -> u8 {
+        if let Some(percent) = self
+            .bytes_done
+            .min(self.bytes_total)
+            .saturating_mul(100)
+            .checked_div(self.bytes_total)
+        {
+            percent.min(100) as u8
+        } else if let Some(percent) = self
+            .files_done
+            .min(self.files_total)
+            .saturating_mul(100)
+            .checked_div(self.files_total)
+        {
+            percent.min(100) as u8
+        } else {
+            100
+        }
+    }
+}
+
+/// One-line status text for the GUI status bar and CLI progress output.
+pub fn format_data_relocation_progress(progress: &DataRelocationProgress) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    format!(
+        "Moving data folder: {}% ({}/{} files, {:.1}/{:.1} MB)",
+        progress.percent(),
+        progress.files_done,
+        progress.files_total,
+        progress.bytes_done as f64 / MIB,
+        progress.bytes_total as f64 / MIB
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,
@@ -236,11 +279,30 @@ impl AppPaths {
     /// folder. Refuses non-empty destinations so unrelated files cannot be
     /// mixed with profiles/addons.
     pub fn relocate_data_root(&self, new_root: &Path) -> Result<Self> {
+        self.relocate_data_root_with_progress(new_root, |_| {})
+    }
+
+    pub fn relocate_data_root_with_progress<F>(&self, new_root: &Path, progress: F) -> Result<Self>
+    where
+        F: FnMut(DataRelocationProgress),
+    {
         let base_root = Self::default_base_root()?;
-        self.relocate_data_root_with_base(new_root, &base_root)
+        self.relocate_data_root_with_base_and_progress(new_root, &base_root, progress)
     }
 
     pub fn relocate_data_root_with_base(&self, new_root: &Path, base_root: &Path) -> Result<Self> {
+        self.relocate_data_root_with_base_and_progress(new_root, base_root, |_| {})
+    }
+
+    pub fn relocate_data_root_with_base_and_progress<F>(
+        &self,
+        new_root: &Path,
+        base_root: &Path,
+        mut progress: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(DataRelocationProgress),
+    {
         let new_root = absolute_path(new_root)?;
         let old_root = self.root.clone();
 
@@ -291,8 +353,22 @@ impl AppPaths {
                 moved = true;
             }
             if !moved {
+                let totals = measure_data_tree(&old_root)?;
+                progress(DataRelocationProgress {
+                    files_done: 0,
+                    files_total: totals.0,
+                    bytes_done: 0,
+                    bytes_total: totals.1,
+                });
                 fs::create_dir_all(&new_root)?;
-                if let Err(error) = copy_data_tree(&old_root, &new_root) {
+                let mut done = (0usize, 0u64);
+                if let Err(error) = copy_data_tree_with_progress(
+                    &old_root,
+                    &new_root,
+                    totals,
+                    &mut done,
+                    &mut progress,
+                ) {
                     let _ = fs::remove_dir_all(&new_root);
                     return Err(error);
                 }
@@ -543,7 +619,34 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn copy_data_tree(source: &Path, target: &Path) -> Result<()> {
+fn measure_data_tree(root: &Path) -> Result<(usize, u64)> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            let (nested_files, nested_bytes) = measure_data_tree(&entry.path())?;
+            files += nested_files;
+            bytes += nested_bytes;
+        } else if kind.is_file() {
+            files += 1;
+            bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn copy_data_tree_with_progress<F>(
+    source: &Path,
+    target: &Path,
+    totals: (usize, u64),
+    done: &mut (usize, u64),
+    progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DataRelocationProgress),
+{
     fs::create_dir_all(target)?;
     for entry in fs::read_dir(source)? {
         let entry = entry?;
@@ -551,9 +654,18 @@ fn copy_data_tree(source: &Path, target: &Path) -> Result<()> {
         let src = entry.path();
         let dst = target.join(entry.file_name());
         if kind.is_dir() {
-            copy_data_tree(&src, &dst)?;
+            copy_data_tree_with_progress(&src, &dst, totals, done, progress)?;
         } else if kind.is_file() {
+            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
             crate::addons::copy_file_throttled(&src, &dst)?;
+            done.0 += 1;
+            done.1 += size;
+            progress(DataRelocationProgress {
+                files_done: done.0,
+                files_total: totals.0,
+                bytes_done: done.1,
+                bytes_total: totals.1,
+            });
         }
     }
     Ok(())
@@ -1214,7 +1326,7 @@ pub fn docker_host_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn temp_dir(name: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -1862,6 +1974,80 @@ mod tests {
         );
         assert_eq!(AppPaths::resolve_root(&base), base.join("data"));
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn data_move_progress_formats_percentage_files_and_megabytes() {
+        let halfway = DataRelocationProgress {
+            files_done: 1,
+            files_total: 2,
+            bytes_done: 512 * 1024,
+            bytes_total: 1024 * 1024,
+        };
+        assert_eq!(halfway.percent(), 50);
+        assert_eq!(
+            format_data_relocation_progress(&halfway),
+            "Moving data folder: 50% (1/2 files, 0.5/1.0 MB)"
+        );
+        let empty = DataRelocationProgress::default();
+        assert_eq!(empty.percent(), 100);
+    }
+
+    #[test]
+    fn data_copy_preserves_mtime_and_addon_signature_and_reports_progress() {
+        let dir = temp_dir("data_copy_progress");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::create_dir_all(source.join("workshop")).unwrap();
+        fs::write(source.join("workshop/base.vpk"), vec![7u8; 1024]).unwrap();
+        fs::write(
+            source.join("addonlist.txt"),
+            "\"workshop/base.vpk\" \"1\"\n",
+        )
+        .unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+        for path in [
+            source.join("workshop/base.vpk"),
+            source.join("addonlist.txt"),
+        ] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let signature_before = crate::addons::addons_signature(&source).unwrap();
+        let totals = measure_data_tree(&source).unwrap();
+        assert_eq!(totals, (2, 1024 + 24));
+
+        let mut done = (0usize, 0u64);
+        let mut events = Vec::new();
+        copy_data_tree_with_progress(&source, &target, totals, &mut done, &mut |progress| {
+            events.push(progress)
+        })
+        .unwrap();
+
+        assert_eq!(done, totals);
+        assert_eq!(events.first().copied().unwrap().files_done, 1);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events.last().unwrap().files_done, totals.0);
+        assert_eq!(events.last().unwrap().bytes_done, totals.1);
+        assert_eq!(events.last().unwrap().percent(), 100);
+        assert_eq!(
+            fs::metadata(target.join("workshop/base.vpk"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            old,
+            "copied files must keep their timestamps"
+        );
+        assert_eq!(
+            crate::addons::addons_signature(&target).unwrap(),
+            signature_before,
+            "moving data must not change the addon volume fingerprint"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -997,6 +997,27 @@ $cases = @(
         Replace = '.any(|_| false)'
         Test = 'docker::tests::moved_data_folder_marks_the_motd_bind_stale'
         Why = 'moving data must recreate the container so crash reports keep reaching the selected folder'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'file.set_modified(modified)'
+        Replace = 'modified'
+        Test = 'addons::tests::throttled_copy_preserves_the_source_modification_time'
+        Why = 'a moved addon file must keep its mtime or the volume fingerprint triggers a full re-copy'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'files_done: done.0,'
+        Replace = 'files_done: 0,'
+        Test = 'config::tests::data_copy_preserves_mtime_and_addon_signature_and_reports_progress'
+        Why = 'moving app data must report progressing file/byte counts while copying'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = 'if message.starts_with("[progress] ") {'
+        Replace = 'if false {'
+        Test = 'tests::action_progress_messages_do_not_end_the_busy_action'
+        Why = 'progress updates must keep action buttons disabled until the action really finishes'
     }
 )
 

@@ -426,6 +426,14 @@ pub(crate) fn copy_file_throttled(source: &Path, target: &Path) -> Result<bool> 
     }
     if let Ok(meta) = fs::metadata(source) {
         let _ = fs::set_permissions(target, meta.permissions());
+        if let Ok(modified) = meta.modified()
+            && let Ok(file) = fs::OpenOptions::new().write(true).open(target)
+        {
+            // Preserve the source timestamp: the addon volume fingerprint is
+            // built from mtimes, so a relocated data folder must keep the same
+            // signature or every start would mirror the whole addon library.
+            let _ = file.set_modified(modified);
+        }
     }
     Ok(true)
 }
@@ -1467,6 +1475,34 @@ mod tests {
         assert!(server.join("camp.vpk").is_file());
         assert!(!server.join("camp.vpk.disabled").exists());
         assert_eq!(mounted_vpk_paths(&server), vec![server.join("camp.vpk")]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn throttled_copy_preserves_the_source_modification_time() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-mtime-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.vpk");
+        let target = dir.join("target.vpk");
+        fs::write(&source, b"addon bytes").unwrap();
+        let old = UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        assert!(copy_file_throttled(&source, &target).unwrap());
+        assert_eq!(
+            fs::metadata(&target).unwrap().modified().unwrap(),
+            old,
+            "a moved addon file must keep its timestamp so the volume signature stays unchanged"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

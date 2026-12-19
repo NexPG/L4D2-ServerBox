@@ -109,10 +109,13 @@ Config commands:
 | `config-set-data-dir --reset` | Move the data folder back to the default location |
 
 `config-set-data-dir` refuses to run while a managed server container is
-running, and the destination must be empty. The new location is stored in
-`location.toml` next to the stable base folder; the GUI offers the same action
-in the Info tab. The source container keeps its old MOTD image bind path, so
-the next start recreates it automatically.
+running, and the destination must be empty. While moving between disks it
+prints file/byte progress; the GUI shows the same progress in its status bar.
+The new location is stored in `location.toml` next to the stable base folder;
+the GUI offers the same action in the Info tab. File modification times are
+preserved so the addon volume fingerprint stays valid and the next start does
+not re-copy the addon library. The source container keeps its old MOTD image
+bind path, so the next start recreates it automatically.
 
 ## Tick preset and components
 
