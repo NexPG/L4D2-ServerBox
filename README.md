@@ -79,7 +79,7 @@ Live RCON console with command history (↑/↓), Enter to send and colored comm
 
 ## Quick start
 
-Download the latest executable from the [Releases page](https://github.com/NexPG/L4D2-ServerBox/releases) and run it — no installer or manual build needed. Put a file named `portable` next to the exe to store all data in the exe folder; otherwise data goes to `%APPDATA%\L4D2ServerBox`.
+Download the latest executable from the [Releases page](https://github.com/NexPG/L4D2-ServerBox/releases) and run it — no installer or manual build needed. Put a file named `portable` next to the exe to store all data in the exe folder; otherwise data goes to `%APPDATA%\L4D2ServerBox\data`. The Info tab (and `config-set-data-dir` in the CLI) can move all profiles, servers, addons, cfg, backups, logs and downloaded components to an empty folder on another disk.
 
 CLI reference: [docs/CLI.md](docs/CLI.md). Resource sizing and sources: [docs/RESOURCES.md](docs/RESOURCES.md).
 

@@ -15,7 +15,17 @@ pub struct InstallReport {
     pub vomit_fix: String,
     pub tickrate_fixes: String,
     pub npc_manager: String,
+    pub crash_fix: String,
 }
+
+/// SourceMod extension that fixes the engine's CUtlRBTree overflow and resets
+/// the current map before the game string pool reaches its 65536 entry limit.
+/// The map reset keeps players connected instead of letting srcds segfault.
+pub const CRASH_FIX_URL: &str = "https://github.com/fdxx/cutlrbtreefix/releases/download/v0.3.2/cutlrbtreefix-sm1.12-linux-2dfd340.zip";
+pub const CRASH_FIX_VERSION: &str = "CUtlRBTree fix 0.3.2";
+const CRASH_FIX_AUTOLOAD: &str = "cutlrbtreefix.autoload";
+const CRASH_FIX_EXTENSION: &str = "cutlrbtreefix.ext.2.l4d2.so";
+const CRASH_FIX_GAMEDATA: &str = "cutlrbtreefix.txt";
 
 fn quiet_std(command: Command) -> Command {
     #[cfg(windows)]
@@ -119,6 +129,80 @@ fn install_from_extracted(extracted: &Path, addons_dir: &Path, cfg_dir: &Path) -
     Ok(())
 }
 
+fn install_crash_fix_from_extracted(extracted: &Path, addons_dir: &Path) -> Result<()> {
+    let source = extracted.join("addons").join("sourcemod");
+    let extensions = addons_dir.join("sourcemod").join("extensions");
+    let gamedata = addons_dir.join("sourcemod").join("gamedata");
+    std::fs::create_dir_all(&extensions)?;
+    std::fs::create_dir_all(&gamedata)?;
+    for file in [CRASH_FIX_AUTOLOAD, CRASH_FIX_EXTENSION] {
+        let from = source.join("extensions").join(file);
+        if !from.is_file() {
+            return Err(Error::Other(format!(
+                "crash fix archive is missing {}",
+                from.display()
+            )));
+        }
+        std::fs::copy(&from, extensions.join(file))?;
+    }
+    let data = source.join("gamedata").join(CRASH_FIX_GAMEDATA);
+    if !data.is_file() {
+        return Err(Error::Other(format!(
+            "crash fix archive is missing {}",
+            data.display()
+        )));
+    }
+    std::fs::copy(&data, gamedata.join(CRASH_FIX_GAMEDATA))?;
+    Ok(())
+}
+
+async fn fetch_crash_fix(work: &Path, addons_dir: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(work).await?;
+    let archive = work.join("cutlrbtreefix.zip");
+    download_to(CRASH_FIX_URL, &archive).await?;
+    let extracted = work.join("cutlrbtreefix");
+    let _ = std::fs::remove_dir_all(&extracted);
+    extract_archive(&archive, &extracted)?;
+    tokio::task::spawn_blocking({
+        let extracted = extracted.clone();
+        let addons_dir = addons_dir.to_path_buf();
+        move || install_crash_fix_from_extracted(&extracted, &addons_dir)
+    })
+    .await
+    .map_err(|error| Error::Other(format!("crash fix install task failed: {error}")))??;
+    Ok(())
+}
+
+/// True when the SourceMod crash-fix extension and its gamedata are present.
+pub fn crash_fix_installed(paths: &AppPaths, profile_id: &str) -> bool {
+    let sm = paths.addons_dir(profile_id).join("sourcemod");
+    [
+        sm.join("extensions").join(CRASH_FIX_AUTOLOAD),
+        sm.join("extensions").join(CRASH_FIX_EXTENSION),
+        sm.join("gamedata").join(CRASH_FIX_GAMEDATA),
+    ]
+    .iter()
+    .all(|path| path.is_file())
+}
+
+/// Install the CUtlRBTree crash fix whenever SourceMod is already present.
+/// Returns `true` when files were downloaded and installed. A server without
+/// SourceMod (30 tick setup) is left untouched.
+pub async fn ensure_crash_fix_installed(paths: &AppPaths, profile_id: &str) -> Result<bool> {
+    let addons_dir = paths.addons_dir(profile_id);
+    if crash_fix_installed(paths, profile_id) {
+        return Ok(false);
+    }
+    if !addons_dir.join("sourcemod").is_dir() {
+        return Ok(false);
+    }
+    let work = std::env::temp_dir().join(format!("l4d2sb-crashfix-{}", std::process::id()));
+    let result = fetch_crash_fix(&work, &addons_dir).await;
+    let _ = tokio::fs::remove_dir_all(&work).await;
+    result?;
+    Ok(true)
+}
+
 fn install_cr_general_fixes(extracted: &Path, addons_dir: &Path, cfg_dir: &Path) -> Result<()> {
     // CR tarball may extract as ./addons or addons; normalize.
     let root = if extracted.join("addons").exists() {
@@ -189,7 +273,7 @@ pub async fn install_100tick_components(
     tokio::fs::create_dir_all(&tmp).await?;
 
     let result = async {
-        let total = 9usize;
+        let total = 10usize;
         let mut step = 0usize;
         let mut progress = |msg: String| {
             step += 1;
@@ -229,6 +313,9 @@ pub async fn install_100tick_components(
         let sm_out = tmp.join("sm");
         extract_archive(&sm_archive, &sm_out)?;
         install_from_extracted(&sm_out, &addons_dir, &cfg_dir)?;
+
+        progress("Installing CUtlRBTree crash fix (auto map reset before overflow)...".to_string());
+        fetch_crash_fix(&tmp, &addons_dir).await?;
 
         progress("Updating L4DToolZ and removing obsolete TickrateEnabler...".to_string());
         let _ = std::fs::remove_dir_all(addons_dir.join("l4dtoolz"));
@@ -296,6 +383,7 @@ pub async fn install_100tick_components(
             vomit_fix: "l4d2_vomit_fix".to_string(),
             tickrate_fixes: "CR generalfixes.cfg".to_string(),
             npc_manager: "l4d2_npc_manager".to_string(),
+            crash_fix: CRASH_FIX_VERSION.to_string(),
         })
     }
     .await;
@@ -624,6 +712,68 @@ mod tests {
         assert!(cfg.join("generalfixes.cfg").exists());
         assert!(!cfg.join("cfgogl/mode.cfg").exists());
         assert!(!cfg.join("server.cfg").exists());
+        let _ = fs::remove_dir_all(tmp);
+    }
+
+    #[test]
+    fn crash_fix_install_copies_extension_and_gamedata() {
+        let tmp = std::env::temp_dir().join(format!(
+            "l4d2sb-tick-crashfix-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let extracted = tmp.join("extracted");
+        let paths = AppPaths {
+            root: tmp.join("data"),
+        };
+        let id = "default";
+        assert!(!crash_fix_installed(&paths, id));
+
+        fs::create_dir_all(extracted.join("addons/sourcemod/extensions")).unwrap();
+        fs::create_dir_all(extracted.join("addons/sourcemod/gamedata")).unwrap();
+        fs::write(
+            extracted.join("addons/sourcemod/extensions/cutlrbtreefix.autoload"),
+            "",
+        )
+        .unwrap();
+        fs::write(
+            extracted.join(format!("addons/sourcemod/extensions/{CRASH_FIX_EXTENSION}")),
+            "extension",
+        )
+        .unwrap();
+        fs::write(
+            extracted.join(format!("addons/sourcemod/gamedata/{CRASH_FIX_GAMEDATA}")),
+            "gamedata",
+        )
+        .unwrap();
+
+        install_crash_fix_from_extracted(&extracted, &paths.addons_dir(id)).unwrap();
+        assert!(
+            crash_fix_installed(&paths, id),
+            "the crash fix needs the autoload marker, Linux extension and gamedata"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                paths
+                    .addons_dir(id)
+                    .join("sourcemod/extensions")
+                    .join(CRASH_FIX_EXTENSION)
+            )
+            .unwrap(),
+            "extension"
+        );
+        assert_eq!(
+            fs::read_to_string(
+                paths
+                    .addons_dir(id)
+                    .join("sourcemod/gamedata")
+                    .join(CRASH_FIX_GAMEDATA)
+            )
+            .unwrap(),
+            "gamedata"
+        );
         let _ = fs::remove_dir_all(tmp);
     }
 }

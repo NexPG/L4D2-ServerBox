@@ -58,6 +58,12 @@ pub const DOWNLOAD_SOURCES: &[DownloadSource] = &[
         license: "GPL-3.0",
     },
     DownloadSource {
+        name: "CUtlRBTree crash fix",
+        url: "https://github.com/fdxx/cutlrbtreefix/releases/tag/v0.3.2",
+        note: "SourceMod extension. Fixes the engine string-pool overflow and resets the current map before the limit, so srcds does not crash while keeping addons installed.",
+        license: "GPL-3.0",
+    },
+    DownloadSource {
         name: "L4DToolZ",
         url: "https://github.com/lakwsh/l4dtoolz/releases/tag/2.5.1",
         note: "GitHub release archive.",

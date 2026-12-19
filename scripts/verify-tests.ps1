@@ -941,6 +941,41 @@ $cases = @(
         Replace = '"1".to_string()'
         Test = 'catalog::tests::custom_campaign_chapters_keep_their_numbers'
         Why = 'custom campaign chapters must show their real number, not 1 for every map'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'return location.root;'
+        Replace = 'let _ = location; return base_root.join(DEFAULT_DATA_DIR);'
+        Test = 'config::tests::data_location_pointer_redirects_to_the_selected_folder'
+        Why = 'the saved data folder location must survive an app restart'
+    },
+    @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'if new_root.read_dir()?.next().is_some() {'
+        Replace = 'if false {'
+        Test = 'config::tests::data_relocation_refuses_a_non_empty_destination_and_keeps_data'
+        Why = 'moving app data must never merge into a folder with unrelated files'
+    },
+    @{
+        File = 'crates/serverbox-core/src/tickrate.rs'
+        Find = 'for file in [CRASH_FIX_AUTOLOAD, CRASH_FIX_EXTENSION] {'
+        Replace = 'for file in [CRASH_FIX_AUTOLOAD] {'
+        Test = 'tickrate::tests::crash_fix_install_copies_extension_and_gamedata'
+        Why = 'the CUtlRBTree crash fix needs the Linux extension plus gamedata to load'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'normalize_docker_bind_source(source)'
+        Replace = 'source.to_string()'
+        Test = 'docker::tests::moved_data_folder_marks_the_motd_bind_stale'
+        Why = 'Docker Desktop host bind paths must compare correctly when detecting a moved data folder'
+    },
+    @{
+        File = 'apps/desktop/src/main.rs'
+        Find = '(available - ADDON_LIST_CHROME).clamp(ADDON_LIST_MIN_HEIGHT, ADDON_LIST_MAX_HEIGHT)'
+        Replace = 'ADDON_LIST_MAX_HEIGHT'
+        Test = 'tests::addon_lists_shrink_before_notices_or_progress_overflow_the_page'
+        Why = 'addon notices and progress bars must shrink the inner lists instead of overflowing the one-page layout'
     }
 )
 

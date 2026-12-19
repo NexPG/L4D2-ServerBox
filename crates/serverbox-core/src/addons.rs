@@ -382,7 +382,7 @@ fn file_is_current(source: &Path, target: &Path) -> bool {
 /// Copy a file in throttled chunks. Returns `false` when the destination is
 /// already up to date (same size and not older than the source).
 #[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute
-fn copy_file_throttled(source: &Path, target: &Path) -> Result<bool> {
+pub(crate) fn copy_file_throttled(source: &Path, target: &Path) -> Result<bool> {
     if file_is_current(source, target) {
         return Ok(false);
     }

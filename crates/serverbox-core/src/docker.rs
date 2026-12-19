@@ -145,6 +145,42 @@ fn command_matches_profile(cmd: &[String], profile: &ServerProfile) -> bool {
     cmd == srcds_args(profile)
 }
 
+fn normalize_docker_bind_source(source: &str) -> String {
+    let mut value = source.replace('\\', "/").to_ascii_lowercase();
+    if let Some(rest) = value.strip_prefix("/run/desktop/mnt/host/") {
+        let rest = rest.to_string();
+        if rest.len() >= 2 && rest.as_bytes()[1] == b'/' {
+            value = format!("{}:/{}", &rest[..1], &rest[2..]);
+        }
+    }
+    value.trim_end_matches('/').to_string()
+}
+
+fn motd_images_bind_matches(bind: &str, profile_id: &str, paths: &AppPaths) -> bool {
+    let Some(source) = bind.strip_suffix(":/home/louis/l4d2/left4dead2/motd_images:ro") else {
+        return false;
+    };
+    normalize_docker_bind_source(source)
+        == normalize_docker_bind_source(&crate::config::docker_host_path(
+            &paths.motd_images_dir(profile_id),
+        ))
+}
+
+/// A stopped container keeps its original motd_images bind path. After the
+/// user moves the data folder, starting the old container would mount the stale
+/// path, so it must be recreated just like a stale launch command.
+fn container_config_matches(
+    cmd: &[String],
+    binds: &[String],
+    profile: &ServerProfile,
+    paths: &AppPaths,
+) -> bool {
+    command_matches_profile(cmd, profile)
+        && binds
+            .iter()
+            .any(|bind| motd_images_bind_matches(bind, &profile.id, paths))
+}
+
 /// Memory actually used by the container, excluding reclaimable page cache.
 ///
 /// Docker's `usage` includes the page cache, which makes the game look much
@@ -219,6 +255,27 @@ impl DockerClient {
 
     pub async fn exists(&self, name: &str) -> bool {
         self.inner.inspect_container(name, None).await.is_ok()
+    }
+
+    /// True when the container was created with the command the current
+    /// profile would generate and still mounts the current data folder for
+    /// MOTD images. A stale command or moved data folder needs a recreate.
+    pub async fn container_matches_profile(
+        &self,
+        name: &str,
+        profile: &ServerProfile,
+        paths: &AppPaths,
+    ) -> Result<bool> {
+        let info = self.inner.inspect_container(name, None).await?;
+        let cmd = info
+            .config
+            .and_then(|config| config.cmd)
+            .unwrap_or_default();
+        let binds = info
+            .host_config
+            .and_then(|host| host.binds)
+            .unwrap_or_default();
+        Ok(container_config_matches(&cmd, &binds, profile, paths))
     }
 
     /// True when the container was created with the command the current
@@ -512,6 +569,9 @@ impl DockerClient {
         paths: &AppPaths,
         image: &str,
     ) -> Result<()> {
+        if let Err(error) = crate::tickrate::ensure_crash_fix_installed(paths, &profile.id).await {
+            tracing::warn!("crash fix could not be installed: {error}");
+        }
         let addons_dir = paths.addons_dir(&profile.id);
         crate::addons::write_addon_list(&addons_dir)?;
         let wanted = crate::addons::addons_signature(&addons_dir)?;
@@ -769,6 +829,9 @@ impl DockerClient {
     ) -> Result<()> {
         let base = profile_image(profile, paths)?;
         let image = self.ensure_runtime_image(&base, paths).await?;
+        if let Err(error) = crate::tickrate::ensure_crash_fix_installed(paths, &profile.id).await {
+            tracing::warn!("crash fix could not be installed: {error}");
+        }
         let addons_dir = paths.addons_dir(&profile.id);
         crate::addons::write_addon_list(&addons_dir)?;
         self.sync_addons_volume(profile, paths, &image).await?;
@@ -786,6 +849,9 @@ impl DockerClient {
     ) -> Result<()> {
         let base = profile_image(profile, paths)?;
         let image = self.ensure_runtime_image(&base, paths).await?;
+        if let Err(error) = crate::tickrate::ensure_crash_fix_installed(paths, &profile.id).await {
+            tracing::warn!("crash fix could not be installed: {error}");
+        }
         self.ensure_core_addons_volume(profile, paths, &image)
             .await?;
         self.sync_cfg_volume(profile, paths, &image).await
@@ -1802,6 +1868,38 @@ mod tests {
         let mut changed = profile.clone();
         changed.tickrate = 100;
         assert!(!command_matches_profile(&cmd, &changed));
+    }
+
+    #[test]
+    fn moved_data_folder_marks_the_motd_bind_stale() {
+        let profile = ServerProfile::default();
+        let cmd = srcds_args(&profile);
+        let old_paths = AppPaths {
+            root: std::path::PathBuf::from("C:/Users/user/AppData/Roaming/L4D2ServerBox/data"),
+        };
+        let new_paths = AppPaths {
+            root: std::path::PathBuf::from("D:/ServerBoxData"),
+        };
+        let target = "/home/louis/l4d2/left4dead2/motd_images:ro";
+        let old_bind = format!(
+            "/run/desktop/mnt/host/c/Users/user/AppData/Roaming/L4D2ServerBox/data/servers/default/motd_images:{}",
+            target
+        );
+        assert!(
+            container_config_matches(&cmd, std::slice::from_ref(&old_bind), &profile, &old_paths),
+            "Docker Desktop's /run/desktop/mnt/host path must compare equal to C:/"
+        );
+        assert!(
+            !container_config_matches(&cmd, &[old_bind], &profile, &new_paths),
+            "a moved data folder must recreate the container instead of mounting the old path"
+        );
+        let new_bind = format!("D:/ServerBoxData/servers/default/motd_images:{}", target);
+        assert!(container_config_matches(
+            &cmd,
+            &[new_bind],
+            &profile,
+            &new_paths
+        ));
     }
 
     #[test]

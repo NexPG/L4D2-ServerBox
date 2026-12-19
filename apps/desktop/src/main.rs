@@ -267,6 +267,7 @@ struct ServerBoxApp {
     saved_motd_text: String,
     motd_preview_open: bool,
     motd_images_open: bool,
+    addon_tools_open: bool,
     cpu_picker_open: bool,
     cpu_picker_cores: Vec<serverbox_core::cpu::CpuCore>,
     cpu_picker_selected: HashSet<u32>,
@@ -452,6 +453,7 @@ impl ServerBoxApp {
             saved_motd_text: String::new(),
             motd_preview_open: false,
             motd_images_open: false,
+            addon_tools_open: false,
             cpu_picker_open: false,
             cpu_picker_cores: Vec::new(),
             cpu_picker_selected: HashSet::new(),
@@ -803,6 +805,39 @@ impl ServerBoxApp {
         });
     }
 
+    /// Move every file owned by the app (profiles, addons, cfg, logs, runtime,
+    /// backups) to a folder chosen by the user, usually on another disk. The
+    /// move runs off the UI thread; the server must be stopped first.
+    fn change_data_folder(&mut self) {
+        if self.busy() {
+            self.status = "Another action is already running".to_string();
+            return;
+        }
+        if self.snapshot.state == "running" || self.snapshot.playit_state == "running" {
+            self.status = "Stop the server before moving the data folder".to_string();
+            return;
+        }
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose a folder for L4D2 ServerBox files")
+            .pick_folder()
+        else {
+            return;
+        };
+        let old_paths = self.paths.clone();
+        self.pending_action = Some("data-dir".to_string());
+        if let Some(ctx) = &self.repaint {
+            ctx.request_repaint();
+        }
+        self.dispatch("data-dir", async move {
+            let moved = tokio::task::spawn_blocking(move || old_paths.relocate_data_root(&folder))
+                .await
+                .map_err(|error| {
+                    Error::Other(format!("data folder move task failed: {error}"))
+                })??;
+            Ok(format!("OK {}", moved.root.display()))
+        });
+    }
+
     fn dispatch<F>(&self, label: &'static str, task: F)
     where
         F: Future<Output = Result<String>> + Send + 'static,
@@ -868,7 +903,9 @@ impl ServerBoxApp {
             let mut recreated = false;
             if matches!(action, "start" | "restart")
                 && docker.exists(&name).await
-                && !docker.container_command_matches(&name, &profile).await?
+                && !docker
+                    .container_matches_profile(&name, &profile, &paths)
+                    .await?
             {
                 let _ = tx.send(format!(
                     "[{label}] saved settings changed: recreating the container"
@@ -1753,7 +1790,7 @@ impl ServerBoxApp {
                     .collect();
                 continue;
             }
-            if let Some((label, _)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
+            if let Some((label, body)) = message.strip_prefix('[').and_then(|m| m.split_once(']'))
                 && self.pending_action.as_deref() == Some(label)
             {
                 self.pending_action = None;
@@ -1761,6 +1798,23 @@ impl ServerBoxApp {
                 // without periodic statistics.
                 self.last_snapshot = Instant::now() - Duration::from_secs(10);
                 self.last_playit_fetch = Instant::now() - Duration::from_secs(30);
+                if label == "data-dir"
+                    && let Some(root) = body.trim().strip_prefix("OK ")
+                {
+                    self.paths = AppPaths {
+                        root: PathBuf::from(root),
+                    };
+                    self.addon_titles = self.paths.load_titles();
+                    self.refresh_config_files();
+                    self.refresh_server_addons();
+                    self.refresh_local_addons();
+                    self.refresh_campaigns();
+                    self.refresh_motd_images();
+                    self.status = format!(
+                        "[data-dir] Data folder moved to {}; the server container will be recreated on the next start",
+                        self.paths.root.display()
+                    );
+                }
                 if matches!(label, "start" | "restart" | "create" | "recreate")
                     && !message.contains("Error:")
                 {
@@ -1796,7 +1850,7 @@ impl ServerBoxApp {
                     self.install_100tick_active = true;
                 }
                 self.status = format!("[tickrate] {body}");
-            } else {
+            } else if !message.starts_with("[data-dir] OK ") {
                 self.status = message.clone();
             }
             if message.starts_with("[sync]")
@@ -2292,8 +2346,14 @@ impl ServerBoxApp {
             .await
             {
                 Ok(r) => format!(
-                    "100 tick components installed: {}, {}, {}, {}, {}, {}. Restart the server to load them.",
-                    r.metamod, r.sourcemod, r.l4dtoolz, r.vomit_fix, r.tickrate_fixes, r.npc_manager
+                    "100 tick components installed: {}, {}, {}, {}, {}, {}, {}. Restart the server to load them.",
+                    r.metamod,
+                    r.sourcemod,
+                    r.l4dtoolz,
+                    r.vomit_fix,
+                    r.tickrate_fixes,
+                    r.npc_manager,
+                    r.crash_fix
                 ),
                 Err(error) => format!("Error: {error}"),
             };
@@ -3117,17 +3177,19 @@ impl ServerBoxApp {
                                 .wrap(),
                         );
                         if !loading {
-                            ui.add_space(8.0);
-                            address_grid(
-                                ui,
-                                &lan_address,
-                                self.snapshot.lan_ping_ms,
-                                playit_address
-                                    .as_deref()
-                                    .map(|address| (address, self.snapshot.playit_ping_ms)),
-                            );
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
+                            ui.add_space(6.0);
+                            ui.horizontal_top(|ui| {
+                                ui.vertical(|ui| {
+                                    address_grid(
+                                        ui,
+                                        &lan_address,
+                                        self.snapshot.lan_ping_ms,
+                                        playit_address
+                                            .as_deref()
+                                            .map(|address| (address, self.snapshot.playit_ping_ms)),
+                                    );
+                                });
+                                ui.add_space(10.0);
                                 if ui
                                     .add_enabled(!self.busy(), egui::Button::new("Change port"))
                                     .on_hover_text(
@@ -3211,21 +3273,21 @@ impl ServerBoxApp {
                 &self.paths.addons_dir(&self.profile.id),
             );
             if !map_ready {
-                notice_card(
+                let text = format!(
+                    "Saved map '{}' is missing from server addons. Pick an installed map or add the campaign.",
+                    self.profile.map
+                );
+                if notice_action_card(
                     ui,
                     WARNING,
                     "Map is not installed",
-                    &format!(
-                        "The saved map '{}' is not in this server's addons. Pick an installed map in Quick settings or add the campaign in Addons.",
-                        self.profile.map
-                    ),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Open Addons").clicked() {
-                        self.tab = Tab::Addons;
-                    }
-                });
-                ui.add_space(8.0);
+                    &text,
+                    "Open Addons",
+                    true,
+                    "Open the Addons tab to add the campaign or choose another map.",
+                ) {
+                    self.tab = Tab::Addons;
+                }
             }
             if !loading
                 && restart_prompt_visible(
@@ -3233,34 +3295,17 @@ impl ServerBoxApp {
                     self.snapshot.state == "running",
                     self.restart_required,
                 )
+                && notice_action_card(
+                    ui,
+                    WARNING,
+                    "Restart required",
+                    "Saved tick preset and settings are waiting for a server restart.",
+                    "Restart server",
+                    !self.busy() && map_ready,
+                    "Restart the server to apply the saved settings. The saved map must be installed.",
+                )
             {
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        status_dot(ui, WARNING, 10.0);
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Restart required to apply the saved tick preset and settings.",
-                            )
-                            .color(WARNING),
-                        );
-                        right_aligned(ui, |ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.busy() && map_ready,
-                                    primary_button("Restart server"),
-                                )
-                                .on_disabled_hover_text(
-                                    "The saved map is not installed. Pick another map in Quick settings or add the campaign in Addons.",
-                                )
-                                .clicked()
-                            {
-                                self.docker_action("restart", "restart");
-                            }
-                        });
-                    });
-                });
-                ui.add_space(8.0);
+                self.docker_action("restart", "restart");
             }
             if !loading
                 && self.snapshot.state == "running"
@@ -3269,45 +3314,21 @@ impl ServerBoxApp {
                 && actual != self.profile.tickrate
             {
                 let expected = self.profile.tickrate;
-                egui::Frame::default()
-                    .fill(WARNING.gamma_multiply(0.10))
-                    .stroke(egui::Stroke::new(1.0, WARNING.gamma_multiply(0.45)))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, WARNING, 9.0);
-                            ui.add_space(4.0);
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Tickrate mismatch: {expected} tick configured, {actual} tick running"
-                                    ))
-                                    .strong()
-                                    .color(WARNING),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(
-                                            "The tickrate is a launch option, so the container must be recreated to apply it.",
-                                        )
-                                        .size(11.5)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            });
-                            right_aligned(ui, |ui| {
-                                if ui.add(primary_button("Recreate now")).clicked() {
-                                    self.recreate_docker_container();
-                                }
-                            });
-                        });
-                    });
-                ui.add_space(8.0);
+                if notice_action_card(
+                    ui,
+                    WARNING,
+                    &format!(
+                        "Tickrate mismatch: {expected} tick configured, {actual} tick running"
+                    ),
+                    "The tickrate is a launch option; recreate the container to apply it.",
+                    "Recreate now",
+                    !self.busy(),
+                    "Delete and recreate the container with the saved tickrate.",
+                ) {
+                    self.recreate_docker_container();
+                }
             }
             if self.pull_active || self.pull_total > 0 {
-                ui.add_space(8.0);
                 let fraction = if self.pull_total == 0 {
                     0.0
                 } else {
@@ -3319,12 +3340,12 @@ impl ServerBoxApp {
                     self.pull_total / 1_000_000,
                     self.pull_speed
                 )));
+                ui.add_space(4.0);
             }
             if !loading
                 && let Some((current, total)) = self.snapshot.install
                 && current < total
             {
-                ui.add_space(8.0);
                 ui.add(
                     egui::ProgressBar::new(current as f32 / total as f32).text(format!(
                         "Installing server: {} / {} MB",
@@ -3332,23 +3353,23 @@ impl ServerBoxApp {
                         total / 1000
                     )),
                 );
+                ui.add_space(4.0);
             }
             if !loading
                 && self.snapshot.state == "running"
                 && self.snapshot.query.map.is_none()
                 && self.snapshot.steam_stall
             {
-                ui.add_space(8.0);
                 notice_card(
                     ui,
                     WARNING,
-                    "Waiting for Steam — nothing is downloading",
+                    "Waiting for Steam - nothing is downloading",
                     "The server process is up, but Steam has not finished its login yet, so the map cannot load. This can take a few minutes; restarting Docker Desktop is the only manual step we have tested.",
                 );
             }
-            ui.add_space(12.0);
+            ui.add_space(6.0);
             self.metrics_row(ui);
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             self.quick_settings_card(ui);
         });
     }
@@ -3509,12 +3530,15 @@ impl ServerBoxApp {
                     let mode = self.profile.game_mode.to_ascii_lowercase();
                     if mode == "survival" || mode == "scavenge" {
                         ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Survival and Scavenge run on the same campaign maps: the mode changes the rules, there are no separate map files.",
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Survival and Scavenge run on the same campaign maps: the mode changes the rules, there are no separate map files.",
+                                )
+                                .size(11.5)
+                                .color(MUTED),
                             )
-                            .size(11.5)
-                            .color(MUTED),
+                            .wrap(),
                         );
                     }
                     if (mode == "survival" || mode == "scavenge")
@@ -3551,6 +3575,7 @@ impl ServerBoxApp {
 
     fn containers_tab(&mut self, ui: &mut egui::Ui) {
         page_scope(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             page_header(
                 ui,
                 "Server",
@@ -3559,7 +3584,7 @@ impl ServerBoxApp {
 
             card(ui, |ui| {
                 section_label(ui, "Identification");
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.columns(2, |columns| {
                     labeled_field(&mut columns[0], "Docker container name", |ui| {
                         ui.add(
@@ -3574,7 +3599,7 @@ impl ServerBoxApp {
                         );
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let check = ui
                         .add_enabled(!self.busy(), egui::Button::new("Check image updates"))
@@ -3598,192 +3623,31 @@ impl ServerBoxApp {
                             Ok(image_update_message(before.as_deref(), after.as_deref()).to_string())
                         });
                     }
-                    ui.label(
-                        egui::RichText::new(
-                            "Pulls the configured image; a changed image needs a container recreate.",
-                        )
-                        .size(11.0)
-                        .color(MUTED),
-                    );
-                });
-            });
-
-            self.playit_summary_card(ui);
-
-            card(ui, |ui| {
-                section_label(ui, "Container resources");
-                ui.add_space(8.0);
-                ui.columns(2, |columns| {
-                    field_row(&mut columns[0], "RAM", |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
-                                    .step_by(512.0)
-                                    .suffix(" MB"),
-                            )
-                            .changed()
-                        {
-                            self.dirty.insert("resources".to_string());
-                        }
-                        help(
-                            ui,
-                            "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
-                        );
-                    });
-                    field_row(&mut columns[1], "CPU cores", |ui| {
-                        if ui
-                            .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
-                            .changed()
-                        {
-                            // A manual affinity may span more cores than the new
-                            // limit allows; fall back to automatic instead.
-                            self.profile.cpu_set.clear();
-                            self.dirty.insert("resources".to_string());
-                        }
-                        help(
-                            ui,
-                            "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones.",
-                        );
-                    });
-                    field_row(&mut columns[0], "Disk", |ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
-                                    .step_by(5.0)
-                                    .suffix(" GB"),
-                            )
-                            .changed()
-                        {
-                            self.dirty.insert("resources".to_string());
-                        }
-                        help(
-                            ui,
-                            "Docker writable layer. Game files live in the image and do not use it.",
-                        );
-                    });
-                    field_row(&mut columns[1], "CPU affinity", |ui| {
-                        if ui.button("Choose cores…").clicked() {
-                            self.cpu_picker_cores = serverbox_core::cpu::available_cores();
-                            let source = if self.profile.cpu_set.trim().is_empty() {
-                                serverbox_core::cpu::server_cpuset(self.profile.cpu_cores).0
-                            } else {
-                                self.profile.cpu_set.clone()
-                            };
-                            self.cpu_picker_selected =
-                                serverbox_core::cpu::normalize_cpuset(&source)
-                                    .map(|set| {
-                                        set.split(',')
-                                            .filter_map(|id| id.parse::<u32>().ok())
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
-                            self.cpu_picker_open = true;
-                        }
-                        if !self.profile.cpu_set.trim().is_empty()
-                            && ui.small_button("Auto").clicked()
-                        {
-                            self.profile.cpu_set.clear();
-                            self.dirty.insert("resources".to_string());
-                        }
-                        help(
-                            ui,
-                            "Automatic picks the last performance cores. Choose cores… pins the server to any cores.",
-                        );
-                    });
-                });
-                ui.add_space(10.0);
-                right_aligned(ui, |ui| {
-                    self.saved_check(ui, "resources");
-                    let apply = ui.add_enabled(
-                        !self.busy() && self.snapshot.created && self.dirty.contains("resources"),
-                        primary_button("Save & apply limits"),
-                    );
-                    if apply
-                        .on_hover_text(
-                            "Saves resource limits and recreates the container to apply them",
-                        )
-                        .clicked()
-                    {
-                        self.save_profile();
-                        self.mark_saved("resources");
-                    }
-                });
-            });
-
-            card(ui, |ui| {
-                section_label(ui, "Access");
-                ui.add_space(8.0);
-                field_row(ui, "RCON password", |ui| {
-                    let reveal = ui
-                        .button("Show")
-                        .on_hover_text("Hold to reveal the RCON password")
-                        .is_pointer_button_down_on();
-                    if reveal {
-                        ui.ctx().request_repaint();
-                    }
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.rcon_password)
-                            .password(!reveal)
-                            .desired_width(240.0),
-                    );
-                    help(
-                        ui,
-                        "Password for the RCON console. Friends do not need it to join.",
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Pulls the configured image; a changed image needs a container recreate.",
+                            )
+                            .size(11.0)
+                            .color(MUTED),
+                        )
+                        .truncate(),
                     );
                 });
                 ui.add_space(6.0);
-                field_row(ui, "Steam / GSLT", |ui| {
-                    ui.label(egui::RichText::new("Group").size(11.5).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.steam_group)
-                            .desired_width(130.0)
-                            .hint_text("optional"),
-                    );
-                    help(
-                        ui,
-                        "Optional Steam group ID. Applied live after the server starts and only affects group/browser listing.",
-                    );
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new("GSLT").size(11.5).color(MUTED));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile.gslt)
-                            .desired_width(220.0)
-                            .hint_text("optional token"),
-                    );
-                    help(
-                        ui,
-                        "Steam Game Server Login Token: a persistent identity for this server, generated on Steam's Game Server Account page. One token per server. It is optional and does not guarantee a fix for No Steam logon.",
-                    );
-                    external_link(
-                        self,
-                        ui,
-                        "Get a token",
-                        "https://steamcommunity.com/dev/managegameservers",
-                    );
-                });
-                ui.add_space(8.0);
-                right_aligned(ui, |ui| {
-                    self.saved_check(ui, "servers");
-                    let save = ui.add_enabled(
-                        !self.busy() && self.dirty.contains("servers"),
-                        primary_button("Save server settings"),
-                    );
-                    if save.clicked() {
-                        self.save_profile();
-                        self.mark_saved("servers");
-                    }
-                });
-            });
-
-            card(ui, |ui| {
+                ui.separator();
+                ui.add_space(6.0);
                 section_label(ui, "Container status");
-                ui.add_space(8.0);
                 if !self.docker_ok {
-                    notice_card(
-                        ui,
-                        DANGER,
-                        "Docker is not running",
-                        "Start Docker Desktop to manage the container.",
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "Docker is not running. Start Docker Desktop to manage the container.",
+                            )
+                            .size(11.5)
+                            .color(DANGER),
+                        )
+                        .wrap(),
                     );
                 } else {
                     let map_ready = catalog::map_available_in_addons(
@@ -3799,15 +3663,15 @@ impl ServerBoxApp {
                         let busy = self.busy() || loading;
                         let (label, color) = if let Some(action) = &self.pending_action {
                             let text = if action == "create" {
-                                "Creating container…"
+                                "Creating container"
                             } else {
                                 action_status(action)
                             };
                             (text, WARNING)
                         } else if loading {
-                            ("Loading server state…", MUTED)
+                            ("Loading server state", MUTED)
                         } else if !self.snapshot_ready {
-                            ("Looking for an existing container…", MUTED)
+                            ("Looking for an existing container", MUTED)
                         } else if !state_known {
                             ("Server state unavailable", WARNING)
                         } else if self.snapshot.state == "running" {
@@ -3824,7 +3688,7 @@ impl ServerBoxApp {
                             if loading {
                                 // Never show a Start/Stop button from the old
                                 // snapshot while the fresh one is loading.
-                                ui.label(egui::RichText::new("Loading…").color(MUTED));
+                                ui.label(egui::RichText::new("Loading").color(MUTED));
                             } else if !state_known {
                                 if self.pending_action.is_none()
                                     && ui.button("Retry").clicked()
@@ -3887,6 +3751,173 @@ impl ServerBoxApp {
                         });
                     });
                 }
+            });
+
+            self.playit_summary_card(ui);
+
+            card(ui, |ui| {
+                section_label(ui, "Container resources");
+                ui.add_space(4.0);
+                ui.columns(2, |columns| {
+                    field_row(&mut columns[0], "RAM", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.profile.memory_mb, 1024..=4608)
+                                    .step_by(512.0)
+                                    .suffix(" MB"),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "4096 MB is the practical 32-bit srcds ceiling; the extra 512 MB is container page cache. The Docker daemon is outside this limit.",
+                        );
+                    });
+                    field_row(&mut columns[1], "CPU cores", |ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut self.profile.cpu_cores, 1..=2))
+                            .changed()
+                        {
+                            // A manual affinity may span more cores than the new
+                            // limit allows; fall back to automatic instead.
+                            self.profile.cpu_set.clear();
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Two physical cores (four threads with SMT), pinned to the last cores so the game keeps the first ones.",
+                        );
+                    });
+                    field_row(&mut columns[0], "Disk", |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.profile.disk_gb, 10..=80)
+                                    .step_by(5.0)
+                                    .suffix(" GB"),
+                            )
+                            .changed()
+                        {
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Docker writable layer. Game files live in the image and do not use it.",
+                        );
+                    });
+                    field_row(&mut columns[1], "CPU affinity", |ui| {
+                        if ui.button("Choose cores...").clicked() {
+                            self.cpu_picker_cores = serverbox_core::cpu::available_cores();
+                            let source = if self.profile.cpu_set.trim().is_empty() {
+                                serverbox_core::cpu::server_cpuset(self.profile.cpu_cores).0
+                            } else {
+                                self.profile.cpu_set.clone()
+                            };
+                            self.cpu_picker_selected =
+                                serverbox_core::cpu::normalize_cpuset(&source)
+                                    .map(|set| {
+                                        set.split(',')
+                                            .filter_map(|id| id.parse::<u32>().ok())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            self.cpu_picker_open = true;
+                        }
+                        if !self.profile.cpu_set.trim().is_empty()
+                            && ui.small_button("Auto").clicked()
+                        {
+                            self.profile.cpu_set.clear();
+                            self.dirty.insert("resources".to_string());
+                        }
+                        help(
+                            ui,
+                            "Automatic picks the last performance cores. Choose cores pins the server to any cores.",
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                right_aligned(ui, |ui| {
+                    self.saved_check(ui, "resources");
+                    let apply = ui.add_enabled(
+                        !self.busy() && self.snapshot.created && self.dirty.contains("resources"),
+                        primary_button("Save & apply limits"),
+                    );
+                    if apply
+                        .on_hover_text(
+                            "Saves resource limits and recreates the container to apply them",
+                        )
+                        .clicked()
+                    {
+                        self.save_profile();
+                        self.mark_saved("resources");
+                    }
+                });
+            });
+
+            card(ui, |ui| {
+                section_label(ui, "Access");
+                ui.add_space(4.0);
+                field_row(ui, "RCON password", |ui| {
+                    let reveal = ui
+                        .button("Show")
+                        .on_hover_text("Hold to reveal the RCON password")
+                        .is_pointer_button_down_on();
+                    if reveal {
+                        ui.ctx().request_repaint();
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.rcon_password)
+                            .password(!reveal)
+                            .desired_width(240.0),
+                    );
+                    help(
+                        ui,
+                        "Password for the RCON console. Friends do not need it to join.",
+                    );
+                });
+                ui.add_space(4.0);
+                field_row(ui, "Steam / GSLT", |ui| {
+                    ui.label(egui::RichText::new("Group").size(11.5).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.steam_group)
+                            .desired_width(130.0)
+                            .hint_text("optional"),
+                    );
+                    help(
+                        ui,
+                        "Optional Steam group ID. Applied live after the server starts and only affects group/browser listing.",
+                    );
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new("GSLT").size(11.5).color(MUTED));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.profile.gslt)
+                            .desired_width(220.0)
+                            .hint_text("optional token"),
+                    );
+                    help(
+                        ui,
+                        "Steam Game Server Login Token: a persistent identity for this server, generated on Steam's Game Server Account page. One token per server. It is optional and does not guarantee a fix for No Steam logon.",
+                    );
+                    external_link(
+                        self,
+                        ui,
+                        "Get a token",
+                        "https://steamcommunity.com/dev/managegameservers",
+                    );
+                });
+                ui.add_space(4.0);
+                right_aligned(ui, |ui| {
+                    self.saved_check(ui, "servers");
+                    let save = ui.add_enabled(
+                        !self.busy() && self.dirty.contains("servers"),
+                        primary_button("Save server settings"),
+                    );
+                    if save.clicked() {
+                        self.save_profile();
+                        self.mark_saved("servers");
+                    }
+                });
             });
         });
     }
@@ -3960,9 +3991,9 @@ impl ServerBoxApp {
         };
         let color = match text {
             "Tunnel running" => SUCCESS,
-            "Tunnel stopped" | "Waiting for browser approval…" | "Tunnel needs attention" => {
-                WARNING
-            }
+            "Tunnel stopped" => WARNING,
+            "Tunnel needs attention" => WARNING,
+            other if other.starts_with("Waiting for browser approval") => WARNING,
             _ => MUTED,
         };
         card(ui, |ui| {
@@ -3993,7 +4024,7 @@ impl ServerBoxApp {
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 status_dot(ui, color, 9.0);
                 ui.add_space(4.0);
@@ -4004,27 +4035,22 @@ impl ServerBoxApp {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new(format!("connect {address}")).monospace());
                 }
+                right_aligned(ui, |ui| {
+                    if !connected
+                        && ui
+                            .add_enabled(!self.busy(), primary_button("Connect playit.gg"))
+                            .on_hover_text(
+                                "Open the Internet page and link this server to playit.gg.",
+                            )
+                            .clicked()
+                    {
+                        self.tab = Tab::Internet;
+                        self.playit_connect();
+                    }
+                });
             });
-            if connected {
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("On playit.gg use the same local port as this server.")
-                            .size(10.5)
-                            .color(MUTED),
-                    )
-                    .wrap(),
-                );
-            }
-            if !connected {
-                ui.add_space(6.0);
-                if ui.add(primary_button("Connect playit.gg")).clicked() {
-                    self.tab = Tab::Internet;
-                    self.playit_connect();
-                }
-            }
             if let Some(problem) = &self.playit_tunnel_problem {
-                ui.add_space(6.0);
+                ui.add_space(2.0);
                 ui.add(
                     egui::Label::new(egui::RichText::new(problem).size(11.0).color(WARNING)).wrap(),
                 );
@@ -4405,6 +4431,10 @@ impl ServerBoxApp {
                             });
                         }
                         ui.add_space(6.0);
+                        if ui.button("Tools...").on_hover_text("Local game folder and install a .vpk file.").clicked() {
+                            self.addon_tools_open = true;
+                        }
+                        ui.add_space(6.0);
                         if ui.button("Refresh").clicked() {
                             self.refresh_local_addons();
                             self.refresh_server_addons();
@@ -4433,12 +4463,12 @@ impl ServerBoxApp {
                 stat_tile(ui, width, "Scripts", &scripts.to_string(), SCRIPT);
                 stat_tile(ui, width, "Cosmetic", &cosmetic.to_string(), DANGER);
             });
-            ui.add_space(12.0);
 
-            self.addon_lists(ui);
-
+            // Notices and progress live above the lists: the lists take the
+            // remaining height and shrink instead of pushing anything past the
+            // fixed one-page bottom edge.
             if self.sync_total > 0 {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.add(
                     egui::ProgressBar::new(self.sync_done as f32 / self.sync_total as f32).text(
                         format!("Copying addons: {}/{}", self.sync_done, self.sync_total),
@@ -4446,15 +4476,15 @@ impl ServerBoxApp {
                 );
             }
             if self.pending_action.as_deref() == Some("sync-ems") {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.add(
                     egui::ProgressBar::new(1.0)
                         .animate(true)
-                        .text("Syncing EMS from your game folder…"),
+                        .text("Syncing EMS from your game folder."),
                 );
             }
             if self.art_total > 0 {
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 ui.add(
                     egui::ProgressBar::new(self.art_loaded as f32 / self.art_total as f32).text(
                         format!("Loading addon art {}/{}", self.art_loaded, self.art_total),
@@ -4462,70 +4492,22 @@ impl ServerBoxApp {
                 );
                 ui.ctx().request_repaint();
             }
-
-            // Tools are secondary, so they stay folded; the lists above never do.
-            egui::CollapsingHeader::new("Addon tools and local folder")
-                .default_open(false)
-                .id_salt("addon_tools")
-                .show(ui, |ui| {
-                    let mut advanced = |ui: &mut egui::Ui| {
-                        ui.columns(2, |columns| {
-                            columns[0].group(|ui| {
-                                ui.label("Local game folder");
-                                ui.horizontal(|ui| {
-                                    let width = (ui.available_width() - 100.0).max(120.0);
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut self.local_game_path)
-                                                .desired_width(width),
-                                        )
-                                        .changed()
-                                    {
-                                        self.game_path_warning = !self.game_path_is_valid();
-                                    }
-                                    ui.add_space(6.0);
-                                    if ui.button("Auto-detect").clicked() {
-                                        self.detect_game();
-                                    }
-                                });
-                                if !self.game_path_is_valid() {
-                                    ui.colored_label(
-                                        DANGER,
-                                        "Game folder not found — specify the path to Left 4 Dead 2 (or Auto-detect). Only the game folder is needed; Steam and Docker paths are detected automatically.",
-                                    );
-                                }
-                            });
-                            columns[1].group(|ui| {
-                                ui.label("Drop .vpk here to install on this server");
-                                if ui.button("Choose .vpk file...").clicked()
-                                    && let Some(path) = rfd::FileDialog::new()
-                                        .add_filter("VPK", &["vpk"])
-                                        .pick_file()
-                                {
-                                    self.install_paths(vec![path]);
-                                }
-                            });
-                        });
-                    };
-                    advanced(ui);
-                });
-
             if !self.local_client_only_scanned && !self.local_addons.is_empty() {
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("Scanning addons for maps…")
+                    egui::RichText::new("Scanning addons for maps.")
                         .small()
                         .color(MUTED),
                 );
             }
             if self.snapshot.crash {
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 notice_card(
                     ui,
                     DANGER,
                     "The server stopped unexpectedly",
                     &format!(
-                        "Last map: {}. Disable the addon you added last in the list above, then start the server again.",
+                        "Last map: {}. The CUtlRBTree crash fix resets the map before the engine string pool overflows; check the Console tab for the last error, then start the server again.",
                         self.snapshot
                             .query
                             .map
@@ -4535,24 +4517,80 @@ impl ServerBoxApp {
                 );
             }
             if self.addons_restart_notice && self.snapshot.state == "running" {
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 notice_card(
                     ui,
                     WARNING,
                     "Restart needed",
-                    "New addon files load when the next map starts — restart the server or change the map.",
+                    "New addon files load when the next map starts - restart the server or change the map.",
                 );
             }
             if !self.game_path_is_valid() && !self.local_game_path.trim().is_empty() {
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 notice_card(
                     ui,
                     DANGER,
                     "Left 4 Dead 2 folder not found",
-                    "Open Addon tools and set the path, or press Auto-detect.",
+                    "Open Tools and set the path, or press Auto-detect.",
                 );
             }
+            ui.add_space(8.0);
+
+            self.addon_lists(ui);
         });
+
+        if self.addon_tools_open {
+            let mut open = true;
+            egui::Window::new("Addon tools and local folder")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(720.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label("Local game folder");
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 110.0).max(180.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.local_game_path)
+                                    .desired_width(width),
+                            )
+                            .changed()
+                        {
+                            self.game_path_warning = !self.game_path_is_valid();
+                        }
+                        ui.add_space(6.0);
+                        if ui.button("Auto-detect").clicked() {
+                            self.detect_game();
+                        }
+                    });
+                    if !self.game_path_is_valid() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Game folder not found - specify the path to Left 4 Dead 2 (or Auto-detect). Only the game folder is needed; Steam and Docker paths are detected automatically.",
+                                )
+                                .size(11.0)
+                                .color(DANGER),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Drop .vpk here to install on this server").strong());
+                    if ui.button("Choose .vpk file...").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("VPK", &["vpk"])
+                            .pick_file()
+                    {
+                        self.install_paths(vec![path]);
+                    }
+                });
+            if !open {
+                self.addon_tools_open = false;
+            }
+        }
     }
 
     /// The two always-visible addon lists: local game and server.
@@ -4579,6 +4617,10 @@ impl ServerBoxApp {
         let selected_server_vec: Vec<String> = self.selected_server.iter().cloned().collect();
         let list_fill = ui.visuals().extreme_bg_color;
         let list_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        // Reserve the list header, per-column controls, bottom buttons and
+        // frame margins. Any progress bars or notices above shrink this inner
+        // list instead of pushing the page below the fixed window edge.
+        let list_height = addon_list_height(ui.available_height());
 
         ui.columns(2, |columns| {
             list_header(&mut columns[0], "In the game", self.local_addons.len());
@@ -4602,7 +4644,6 @@ impl ServerBoxApp {
             let game_titles = self.addon_titles.clone();
             let game_selected = self.selected_game.clone();
             let game_scanned = self.local_client_only_scanned;
-            let game_title_width = (columns[0].available_width() - 155.0).max(60.0);
             egui::Frame::default()
                 .fill(list_fill)
                 .stroke(list_stroke)
@@ -4611,8 +4652,8 @@ impl ServerBoxApp {
                 .show(&mut columns[0], |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("game_addons_scroll")
-                        .max_height(380.0)
-                        .min_scrolled_height(380.0)
+                        .max_height(list_height)
+                        .min_scrolled_height(list_height)
                         .auto_shrink([false, false])
                         .show_rows(ui, row_height, game_entries.len(), |ui, rows| {
                             for index in rows {
@@ -4630,17 +4671,18 @@ impl ServerBoxApp {
                                     self.addon_icon(ui, &entry.path);
                                     badge_sized(ui, kind, game_scanned);
                                     let title = title_for(&entry.path, &game_titles);
+                                    let title_width = (ui.available_width() - 2.0).max(40.0);
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(game_title_width, 20.0),
+                                        egui::vec2(title_width, 20.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.add(
+                                            let response = ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(title).size(12.5),
                                                 )
                                                 .truncate(),
-                                            )
-                                            .on_hover_text(entry.path.as_str());
+                                            );
+                                            let _ = response.on_hover_text(entry.path.as_str());
                                         },
                                     );
                                 });
@@ -4701,7 +4743,6 @@ impl ServerBoxApp {
             let server_titles = self.addon_titles.clone();
             let server_selected = self.selected_server.clone();
             let server_scanned = self.server_client_only_scanned;
-            let server_title_width = (columns[1].available_width() - 155.0).max(60.0);
             egui::Frame::default()
                 .fill(list_fill)
                 .stroke(list_stroke)
@@ -4710,8 +4751,8 @@ impl ServerBoxApp {
                 .show(&mut columns[1], |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("server_addons_scroll")
-                        .max_height(380.0)
-                        .min_scrolled_height(380.0)
+                        .max_height(list_height)
+                        .min_scrolled_height(list_height)
                         .auto_shrink([false, false])
                         .show_rows(ui, row_height, server_entries.len(), |ui, rows| {
                             for index in rows {
@@ -4729,17 +4770,18 @@ impl ServerBoxApp {
                                     self.addon_icon(ui, &entry.path);
                                     badge_sized(ui, kind, server_scanned);
                                     let title = title_for(&entry.path, &server_titles);
+                                    let title_width = (ui.available_width() - 2.0).max(40.0);
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(server_title_width, 20.0),
+                                        egui::vec2(title_width, 20.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
-                                            ui.add(
+                                            let response = ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(title).size(12.5),
                                                 )
                                                 .truncate(),
-                                            )
-                                            .on_hover_text(entry.path.as_str());
+                                            );
+                                            let _ = response.on_hover_text(entry.path.as_str());
                                         },
                                     );
                                 });
@@ -4889,14 +4931,14 @@ impl ServerBoxApp {
                     let toggle = if installed {
                         toggle
                             .on_hover_text(
-                                "Removes MetaMod, SourceMod, L4DToolZ, CR fixes, the vomit fix and the NPC manager, then resets the preset to 30 tick. User addons stay. Stop the server first.",
+                                "Removes MetaMod, SourceMod, L4DToolZ, CR fixes, the vomit fix, the NPC manager and the CUtlRBTree crash fix, then resets the preset to 30 tick. User addons stay. Stop the server first.",
                             )
                             .on_disabled_hover_text(
                                 "Stop the server before deleting the components.",
                             )
                     } else {
                         toggle.on_hover_text(
-                            "Downloads: MetaMod:Source, SourceMod, L4DToolZ, Boomer vomit fix, Competitive Rework fixes (TickrateFixes + resolve-collision), and l4d2_npc_manager (per-class NextBot smoothing + climb fix).",
+                            "Downloads: MetaMod:Source, SourceMod, L4DToolZ, Boomer vomit fix, Competitive Rework fixes (TickrateFixes + resolve-collision), l4d2_npc_manager (per-class NextBot smoothing + climb fix), and the CUtlRBTree crash fix extension.",
                         )
                     };
                     if toggle.clicked() {
@@ -5174,22 +5216,28 @@ impl ServerBoxApp {
                         .color(MUTED),
                     );
                     ui.add_space(8.0);
-                    egui::Frame::default()
-                        .fill(egui::Color32::from_rgb(28, 24, 20))
-                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(16.0)
+                    egui::ScrollArea::vertical()
+                        .id_salt("motd_preview_scroll")
+                        .max_height(620.0)
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(760.0);
-                            let html = self.motd_text.clone();
-                            render_motd_html(self, ui, &html);
-                            ui.add_space(10.0);
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("Shown on connect")
-                                    .size(11.5)
-                                    .color(MUTED),
-                            );
+                            egui::Frame::default()
+                                .fill(egui::Color32::from_rgb(28, 24, 20))
+                                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(16.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(760.0);
+                                    let html = self.motd_text.clone();
+                                    render_motd_html(self, ui, &html);
+                                    ui.add_space(10.0);
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new("Shown on connect")
+                                            .size(11.5)
+                                            .color(MUTED),
+                                    );
+                                });
                         });
                 });
             if !open {
@@ -5240,111 +5288,173 @@ impl ServerBoxApp {
     }
     fn info_tab(&mut self, ui: &mut egui::Ui) {
         page_scope(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
             page_header(
                 ui,
                 "Info",
-                "About L4D2 ServerBox and where its components come from.",
+                "About L4D2 ServerBox, its data folder and where components come from.",
             );
 
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(icon) = self.app_icon_texture(ui.ctx()) {
-                        ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(64.0, 64.0)));
+                        ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::vec2(54.0, 54.0)));
                     }
-                    ui.add_space(16.0);
+                    ui.add_space(14.0);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("L4D2 ServerBox").size(24.0).strong());
+                        ui.label(egui::RichText::new("L4D2 ServerBox").size(23.0).strong());
                         ui.label(
-                            egui::RichText::new(format!("Version {}", serverbox_core::VERSION))
-                                .color(MUTED),
+                            egui::RichText::new(format!(
+                                "Version {}  \u{00b7}  by NexPG  \u{00b7}  GPL-3.0-only",
+                                serverbox_core::VERSION
+                            ))
+                            .size(11.5)
+                            .color(MUTED),
                         );
-                        ui.label(egui::RichText::new("by NexPG  ·  GPL-3.0-only").color(MUTED));
                     });
-                    // Force the row (and therefore the card) to the full page
-                    // width, otherwise the short hero content makes it narrower
-                    // than the other cards.
-                    ui.add_space(ui.available_width().max(0.0));
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    key_label(ui, "Repository");
+                    external_link(self, ui, "GitHub", serverbox_core::REPOSITORY);
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Source code, release notes and issue tracker.")
+                                .size(11.0)
+                                .color(MUTED),
+                        )
+                        .truncate(),
+                    );
                 });
             });
 
             card(ui, |ui| {
-                section_label(ui, "Project");
-                ui.add_space(6.0);
+                section_label(ui, "Storage");
+                ui.add_space(4.0);
+                let path = self.paths.root.display().to_string();
+                let running =
+                    self.snapshot.state == "running" || self.snapshot.playit_state == "running";
                 ui.horizontal(|ui| {
-                    key_label(ui, "Repository");
-                    external_link(self, ui, "GitHub", serverbox_core::REPOSITORY);
+                    let button_width = 124.0;
+                    let path_width = (ui.available_width() - button_width - 10.0).max(140.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(path_width, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            let response = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&path).monospace().size(12.0),
+                                )
+                                .truncate(),
+                            );
+                            let _ = response.on_hover_text(&path);
+                        },
+                    );
+                    let button = ui
+                        .add_enabled(
+                            !self.busy() && !running,
+                            egui::Button::new("Change folder..."),
+                        )
+                        .on_hover_text(
+                            "Move profiles, servers, addons, cfg, backups, logs and downloaded components to an empty folder on another disk. Stop the server first.",
+                        )
+                        .on_disabled_hover_text(if running {
+                            "Stop the server before moving the data folder."
+                        } else {
+                            "Another action is already running."
+                        });
+                    if button.clicked() {
+                        self.change_data_folder();
+                    }
                 });
                 ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(
-                        "The source code, release notes and issue tracker are on GitHub.",
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "All app files live here: profiles, copied addons, cfg, backups, logs and downloaded components. Docker's own image and named volumes are managed by Docker Desktop.",
+                        )
+                        .size(10.5)
+                        .color(MUTED),
                     )
-                    .size(11.5)
-                    .color(MUTED),
+                    .wrap(),
                 );
             });
 
             card(ui, |ui| {
                 section_label(ui, "Downloads and sources");
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Components the utility downloads and installs. Addons and their previews come from your local Steam Workshop cache.",
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Components the utility downloads and installs. Addons and previews come from your local Steam Workshop cache.",
+                        )
+                        .size(11.0)
+                        .color(MUTED),
                     )
-                    .size(12.5)
-                    .color(MUTED),
+                    .wrap(),
                 );
                 let sources = serverbox_core::DOWNLOAD_SOURCES;
                 ui.scope(|ui| {
-                    ui.spacing_mut().item_spacing.x = INFO_SOURCE_GUTTER;
-                    ui.columns(2, |columns| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.columns(3, |columns| {
                         for column in columns.iter_mut() {
-                            column.spacing_mut().item_spacing.x = 8.0;
+                            column.spacing_mut().item_spacing.y = 2.0;
                         }
+                        let per_column = sources.len().div_ceil(3);
                         for (index, source) in sources.iter().enumerate() {
-                            let column = &mut columns[index % 2];
-                            column.add_space(6.0);
+                            let column = &mut columns[index / per_column];
+                            column.add_space(4.0);
                             column.horizontal(|ui| {
-                                ui.label(egui::RichText::new(source.name).strong().size(12.0));
-                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(source.name).strong().size(11.5),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(source.name);
+                                ui.add_space(2.0);
                                 external_link(self, ui, "Open", source.url);
                             });
-                            column.label(egui::RichText::new(source.note).size(11.0).color(MUTED));
+                            column.add(
+                                egui::Label::new(
+                                    egui::RichText::new(source.note).size(10.5).color(MUTED),
+                                )
+                                .wrap(),
+                            );
                             if let Some(license) = serverbox_core::license_label(source) {
                                 column.label(
                                     egui::RichText::new(format!("License: {license}"))
-                                        .size(10.5)
+                                        .size(10.0)
                                         .color(MUTED),
                                 );
                             }
                         }
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     key_label(ui, "Server image");
-                    ui.label(
-                        egui::RichText::new(&self.image)
-                            .monospace()
-                            .size(11.5)
-                            .color(MUTED),
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&self.image)
+                                .monospace()
+                                .size(11.0)
+                                .color(MUTED),
+                        )
+                        .truncate(),
                     );
                 });
             });
 
             card(ui, |ui| {
                 section_label(ui, "Legal");
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Copyright (C) 2026 NexPG")
-                        .size(12.0)
-                        .color(MUTED),
-                );
+                ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(
-                        "Not affiliated with Valve Corporation. Left 4 Dead 2 and its content belong to Valve.",
+                        "Copyright (C) 2026 NexPG. Not affiliated with Valve Corporation. Left 4 Dead 2 and its content belong to Valve.",
                     )
-                    .size(12.0)
+                    .size(11.0)
                     .color(MUTED),
                 );
             });
@@ -5531,14 +5641,11 @@ fn apply_style(ctx: &egui::Context) {
             style.spacing.interact_size = egui::vec2(40.0, 28.0);
             style.spacing.menu_margin = egui::Margin::same(8);
             style.spacing.slider_width = 190.0;
+            style.spacing.tooltip_width = 360.0;
             style.visuals.striped = false;
         });
     }
 }
-
-/// Gap before the second column on the Info page. The source notes are long,
-/// so they need noticeably more room than the default column spacing.
-const INFO_SOURCE_GUTTER: f32 = 72.0;
 
 /// Space below the MOTD editor that is reserved for its button row, the Images
 /// card and the bottom page margin. The editor grows into everything left.
@@ -5546,6 +5653,18 @@ const MOTD_BOTTOM_RESERVE: f32 = 300.0;
 
 fn motd_editor_height(available: f32) -> f32 {
     (available - MOTD_BOTTOM_RESERVE).max(200.0)
+}
+
+/// Height reserved below the addon lists for their headers, per-column
+/// controls, bottom buttons and frame margins. Notices and progress bars above
+/// the lists therefore reduce the list height instead of pushing the page past
+/// the fixed one-page bottom edge.
+const ADDON_LIST_CHROME: f32 = 148.0;
+const ADDON_LIST_MIN_HEIGHT: f32 = 140.0;
+const ADDON_LIST_MAX_HEIGHT: f32 = 380.0;
+
+fn addon_list_height(available: f32) -> f32 {
+    (available - ADDON_LIST_CHROME).clamp(ADDON_LIST_MIN_HEIGHT, ADDON_LIST_MAX_HEIGHT)
 }
 
 /// The content column is already sized by the fixed window layout, so pages
@@ -5565,10 +5684,14 @@ fn right_aligned(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
-/// Consistent page title block for every tab.
+/// Consistent page title block for every tab. User-controlled titles (the
+/// server hostname) are truncated with a tooltip instead of pushing text past
+/// the fixed page width or wrapping down.
 fn page_header(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(egui::RichText::new(title).size(22.0).strong());
-    ui.label(egui::RichText::new(subtitle).size(12.5).color(MUTED));
+    let title_response =
+        ui.add(egui::Label::new(egui::RichText::new(title).size(22.0).strong()).truncate());
+    let _ = title_response.on_hover_text(title);
+    ui.add(egui::Label::new(egui::RichText::new(subtitle).size(12.5).color(MUTED)).wrap());
     ui.add_space(10.0);
 }
 
@@ -5775,26 +5898,78 @@ fn badge_sized(ui: &mut egui::Ui, kind: AddonBadge, scanned: bool) {
     );
 }
 
-/// Informational banner: colored dot, short title and one sentence.
-fn notice_card(ui: &mut egui::Ui, color: egui::Color32, title: &str, text: &str) {
+/// Compact warning/action row: dot, two wrapped text lines and one button
+/// pinned right. Used by the Overview so several simultaneous notices still
+/// fit without pushing the one-page layout past its bottom edge.
+fn notice_action_card(
+    ui: &mut egui::Ui,
+    color: egui::Color32,
+    title: &str,
+    text: &str,
+    action: &str,
+    enabled: bool,
+    hover: &str,
+) -> bool {
+    let mut clicked = false;
     egui::Frame::default()
         .fill(color.gamma_multiply(0.10))
         .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
-        .corner_radius(egui::CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 10))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 7))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 status_dot(ui, color, 8.0);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new(title).strong().color(color));
+                    let width = (ui.available_width() - 158.0).max(160.0);
+                    ui.set_width(width);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(text).size(12.0).color(MUTED)).wrap(),
+                        egui::Label::new(egui::RichText::new(title).strong().color(color)).wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(11.5).color(MUTED)).wrap(),
+                    );
+                });
+                right_aligned(ui, |ui| {
+                    let button = ui
+                        .add_enabled(enabled, primary_button(action))
+                        .on_disabled_hover_text(hover);
+                    if button.on_hover_text(hover).clicked() {
+                        clicked = true;
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+    clicked
+}
+
+/// Informational banner: colored dot, short title and one sentence. It is
+/// deliberately compact and wraps both lines so a notice pushes the page down
+/// as little as possible and never escapes the fixed one-page area.
+fn notice_card(ui: &mut egui::Ui, color: egui::Color32, title: &str, text: &str) {
+    egui::Frame::default()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.45)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(12, 7))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                status_dot(ui, color, 8.0);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    let width = (ui.available_width() - 2.0).max(80.0);
+                    ui.set_width(width);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(title).strong().color(color)).wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(text).size(11.5).color(MUTED)).wrap(),
                     );
                 });
             });
         });
-    ui.add_space(8.0);
+    ui.add_space(6.0);
 }
 
 /// Display name for a live `mp_gamemode` value.
@@ -6259,6 +6434,7 @@ fn action_status(action: &str) -> &'static str {
         "playit-start" => "Starting the internet tunnel…",
         "playit-stop" => "Stopping the internet tunnel…",
         "playit-disconnect" => "Disconnecting playit.gg…",
+        "data-dir" => "Moving data folder",
         _ => "Working…",
     }
 }
@@ -6593,15 +6769,23 @@ impl eframe::App for ServerBoxApp {
             } else {
                 MUTED
             };
-            status_dot(&mut status, color, 8.0);
-            status.add_space(2.0);
-            status.label(egui::RichText::new(text).size(12.0).color(color));
+            let version = serverbox_core::VERSION.to_string();
+            let text_width = (status.available_width() - 58.0).max(80.0);
+            status.allocate_ui_with_layout(
+                egui::vec2(text_width, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    status_dot(ui, color, 8.0);
+                    ui.add_space(2.0);
+                    let response = ui.add(
+                        egui::Label::new(egui::RichText::new(&text).size(12.0).color(color))
+                            .truncate(),
+                    );
+                    let _ = response.on_hover_text(&text);
+                },
+            );
             status.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(serverbox_core::VERSION)
-                        .size(11.0)
-                        .color(MUTED),
-                );
+                ui.label(egui::RichText::new(version).size(11.0).color(MUTED));
             });
         }
 
@@ -7381,6 +7565,17 @@ mod tests {
     fn motd_editor_grows_into_the_available_height() {
         assert_eq!(motd_editor_height(727.0), 427.0);
         assert_eq!(motd_editor_height(300.0), 200.0);
+    }
+
+    #[test]
+    fn addon_lists_shrink_before_notices_or_progress_overflow_the_page() {
+        assert_eq!(addon_list_height(700.0), 380.0);
+        assert_eq!(
+            addon_list_height(480.0),
+            332.0,
+            "a 220 px alert stack must take space from the inner list"
+        );
+        assert_eq!(addon_list_height(100.0), 140.0);
     }
 
     #[test]

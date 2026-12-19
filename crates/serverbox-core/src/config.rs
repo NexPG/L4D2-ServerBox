@@ -153,27 +153,62 @@ impl Default for ServerProfile {
     }
 }
 
+const DATA_LOCATION_FILE: &str = "location.toml";
+const DEFAULT_DATA_DIR: &str = "data";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DataLocation {
+    root: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root: PathBuf,
 }
 
 impl AppPaths {
-    /// Portable mode: a file named `portable` next to the executable makes the
-    /// app store everything in its own folder. Otherwise use the user data dir.
-    pub fn discover() -> Result<Self> {
+    /// Root used for the location pointer and for the legacy default data
+    /// folder. Portable mode keeps it next to the executable; installed builds
+    /// keep it in the user data directory.
+    pub fn base_root(exe_dir: &Path, user_data_base: &Path) -> PathBuf {
+        if exe_dir.join("portable").exists() {
+            exe_dir.to_path_buf()
+        } else {
+            user_data_base.join("L4D2ServerBox")
+        }
+    }
+
+    pub fn default_base_root() -> Result<PathBuf> {
         let exe_dir = std::env::current_exe()?
             .parent()
             .ok_or_else(|| Error::Config("cannot locate executable folder".into()))?
             .to_path_buf();
+        let user_data_base = dirs::data_dir()
+            .ok_or_else(|| Error::Config("cannot locate user data directory".into()))?;
+        Ok(Self::base_root(&exe_dir, &user_data_base))
+    }
 
-        let root = if exe_dir.join("portable").exists() {
-            exe_dir
-        } else {
-            let base = dirs::data_dir()
-                .ok_or_else(|| Error::Config("cannot locate user data directory".into()))?;
-            base.join("L4D2ServerBox")
-        };
+    /// Resolve the active data folder from the small pointer file kept in the
+    /// stable base folder. Without a pointer the legacy `<base>/data` folder is
+    /// used, so existing installs keep their profiles and addons.
+    pub fn resolve_root(base_root: &Path) -> PathBuf {
+        let pointer = base_root.join(DATA_LOCATION_FILE);
+        if let Ok(text) = fs::read_to_string(&pointer)
+            && let Ok(location) = toml::from_str::<DataLocation>(&text)
+            && location.root.is_absolute()
+        {
+            return location.root;
+        }
+        base_root.join(DEFAULT_DATA_DIR)
+    }
+
+    /// Portable mode: a file named `portable` next to the executable keeps the
+    /// base folder in the executable directory. Otherwise the base folder is
+    /// in the user data directory. A saved `location.toml` can point the data
+    /// folder (profiles, servers, addons, logs) to another disk.
+    pub fn discover() -> Result<Self> {
+        let base_root = Self::default_base_root()?;
+        let root = Self::resolve_root(&base_root);
 
         let paths = Self { root };
         paths.ensure_dirs()?;
@@ -194,7 +229,110 @@ impl AppPaths {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.root.join("data")
+        self.root.clone()
+    }
+
+    /// Move all app data to another folder and remember it in the stable base
+    /// folder. Refuses non-empty destinations so unrelated files cannot be
+    /// mixed with profiles/addons.
+    pub fn relocate_data_root(&self, new_root: &Path) -> Result<Self> {
+        let base_root = Self::default_base_root()?;
+        self.relocate_data_root_with_base(new_root, &base_root)
+    }
+
+    pub fn relocate_data_root_with_base(&self, new_root: &Path, base_root: &Path) -> Result<Self> {
+        let new_root = absolute_path(new_root)?;
+        let old_root = self.root.clone();
+
+        if let (Ok(old_canon), Ok(new_canon)) =
+            (fs::canonicalize(&old_root), fs::canonicalize(&new_root))
+            && old_canon == new_canon
+        {
+            return Ok(Self { root: new_root });
+        }
+
+        let old_abs = absolute_path(&old_root)?;
+        if new_root == old_abs {
+            return Ok(Self { root: new_root });
+        }
+        if new_root.starts_with(&old_abs) || old_abs.starts_with(&new_root) {
+            return Err(Error::InvalidInput(
+                "choose a folder outside the current data folder".into(),
+            ));
+        }
+
+        if new_root.exists() {
+            if !new_root.is_dir() {
+                return Err(Error::InvalidInput(format!(
+                    "not a folder: {}",
+                    new_root.display()
+                )));
+            }
+            if new_root.read_dir()?.next().is_some() {
+                return Err(Error::InvalidInput(format!(
+                    "the selected folder is not empty: {}",
+                    new_root.display()
+                )));
+            }
+        }
+
+        let had_data = old_root.is_dir();
+        if let Some(parent) = new_root.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
+        if had_data {
+            // Same-volume move is instant and leaves no half-copied tree.
+            let mut moved = false;
+            if new_root.exists() {
+                fs::remove_dir(&new_root)?;
+            }
+            if fs::rename(&old_root, &new_root).is_ok() {
+                moved = true;
+            }
+            if !moved {
+                fs::create_dir_all(&new_root)?;
+                if let Err(error) = copy_data_tree(&old_root, &new_root) {
+                    let _ = fs::remove_dir_all(&new_root);
+                    return Err(error);
+                }
+                if let Err(error) = fs::remove_dir_all(&old_root) {
+                    let _ = fs::remove_dir_all(&new_root);
+                    return Err(error.into());
+                }
+            }
+        } else {
+            fs::create_dir_all(&new_root)?;
+        }
+
+        let new_paths = Self { root: new_root };
+        new_paths.ensure_dirs()?;
+
+        let default_root = base_root.join(DEFAULT_DATA_DIR);
+        let is_default = match (
+            fs::canonicalize(&new_paths.root),
+            fs::canonicalize(&default_root),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => new_paths.root == default_root,
+        };
+        let pointer = base_root.join(DATA_LOCATION_FILE);
+        if is_default {
+            match fs::remove_file(&pointer) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            fs::create_dir_all(base_root)?;
+            let text = toml::to_string_pretty(&DataLocation {
+                root: new_paths.root.clone(),
+            })
+            .map_err(|error| Error::Config(error.to_string()))?;
+            fs::write(&pointer, text)?;
+        }
+
+        Ok(new_paths)
     }
     pub fn profiles_dir(&self) -> PathBuf {
         self.data_dir().join("profiles")
@@ -390,6 +528,31 @@ impl AppPaths {
         }
         Ok(result)
     }
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::path::absolute(path)
+            .map_err(|error| Error::Config(format!("cannot resolve {}: {error}", path.display())))
+    }
+}
+
+fn copy_data_tree(source: &Path, target: &Path) -> Result<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let src = entry.path();
+        let dst = target.join(entry.file_name());
+        if kind.is_dir() {
+            copy_data_tree(&src, &dst)?;
+        } else if kind.is_file() {
+            crate::addons::copy_file_throttled(&src, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 fn motd_cvar(enabled: bool) -> &'static str {
@@ -1610,6 +1773,102 @@ mod tests {
         assert!(!is_reserved_game_port(third.port));
         assert_ne!(third.port, first.port);
         assert_ne!(third.port, second.port);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn data_location_pointer_redirects_to_the_selected_folder() {
+        let dir = temp_dir("data_relocate");
+        let exe = dir.join("exe");
+        let roaming = dir.join("roaming");
+        let moved_root = dir.join("moved-data");
+        fs::create_dir_all(&exe).unwrap();
+        let base = AppPaths::base_root(&exe, &roaming);
+        let default_root = AppPaths::resolve_root(&base);
+        assert_eq!(default_root, base.join("data"));
+
+        let paths = AppPaths {
+            root: default_root.clone(),
+        };
+        paths.ensure_dirs().unwrap();
+        let profile = ServerProfile::default();
+        paths.save_profile(&profile).unwrap();
+        let marker = paths.addons_dir(&profile.id).join("keep.txt");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, "addon data").unwrap();
+
+        let moved = paths
+            .relocate_data_root_with_base(&moved_root, &base)
+            .unwrap();
+        assert_eq!(moved.root, moved_root);
+        assert!(!default_root.exists(), "old data folder must be removed");
+        assert_eq!(moved.load_profile(&profile.id).unwrap().id, profile.id);
+        assert_eq!(
+            fs::read_to_string(moved.addons_dir(&profile.id).join("keep.txt")).unwrap(),
+            "addon data"
+        );
+        assert_eq!(
+            AppPaths::resolve_root(&base),
+            moved_root,
+            "the next start must resolve the selected folder"
+        );
+        assert!(base.join(DATA_LOCATION_FILE).exists());
+
+        let back = moved
+            .relocate_data_root_with_base(&default_root, &base)
+            .unwrap();
+        assert_eq!(back.root, default_root);
+        assert!(back.addons_dir(&profile.id).join("keep.txt").exists());
+        assert!(!base.join(DATA_LOCATION_FILE).exists());
+        assert_eq!(AppPaths::resolve_root(&base), default_root);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn data_relocation_refuses_a_non_empty_destination_and_keeps_data() {
+        let dir = temp_dir("data_relocate_non_empty");
+        let exe = dir.join("exe");
+        let roaming = dir.join("roaming");
+        let target = dir.join("existing");
+        fs::create_dir_all(&exe).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("unrelated.txt"), "keep").unwrap();
+        let base = AppPaths::base_root(&exe, &roaming);
+        let paths = AppPaths {
+            root: base.join("data"),
+        };
+        paths.ensure_dirs().unwrap();
+        let profile = ServerProfile::default();
+        paths.save_profile(&profile).unwrap();
+
+        let error = paths
+            .relocate_data_root_with_base(&target, &base)
+            .expect_err("a non-empty folder must not be merged with app data");
+        assert!(
+            error
+                .to_string()
+                .contains("the selected folder is not empty"),
+            "got: {error}"
+        );
+        assert!(paths.profiles_dir().join("default.toml").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("unrelated.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(AppPaths::resolve_root(&base), base.join("data"));
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn portable_mode_anchors_the_pointer_next_to_the_executable() {
+        let dir = temp_dir("data_portable");
+        let exe = dir.join("exe");
+        let roaming = dir.join("roaming");
+        fs::create_dir_all(&exe).unwrap();
+        fs::write(exe.join("portable"), "").unwrap();
+        assert_eq!(AppPaths::base_root(&exe, &roaming), exe);
         fs::remove_dir_all(dir).unwrap();
     }
 }

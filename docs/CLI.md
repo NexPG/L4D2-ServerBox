@@ -105,17 +105,32 @@ Config commands:
 | `config-set-image --image <ref>` | Server image used by `pull`, `create` and `image-check` |
 | `config-set-game-path --path <folder>` | Save the local L4D2 folder |
 | `config-set-game-path --clear` | Forget the saved local L4D2 folder |
+| `config-set-data-dir --path <empty folder>` | Move all app data (profiles, servers, addons, cfg, backups, logs, runtime files) to another folder/disk |
+| `config-set-data-dir --reset` | Move the data folder back to the default location |
+
+`config-set-data-dir` refuses to run while a managed server container is
+running, and the destination must be empty. The new location is stored in
+`location.toml` next to the stable base folder; the GUI offers the same action
+in the Info tab. The source container keeps its old MOTD image bind path, so
+the next start recreates it automatically.
 
 ## Tick preset and components
 
 | Command | Description |
 | --- | --- |
 | `preset --tickrate 30\|100` | Apply the casual 30 tick or competitive 100 tick preset |
-| `install-100-tick-components` | Install MetaMod 1.12, SourceMod 1.12, L4DToolZ 2.5.1 and CR v1.0.0 fixes |
+| `install-100-tick-components` | Install MetaMod 1.12, SourceMod 1.12, L4DToolZ 2.5.1, CR v1.0.0 fixes, the NPC manager and the CUtlRBTree crash fix |
 | `remove-100-tick-components` | Remove the components and reset the preset to 30 tick |
 
 The 100 tick preset writes `fps_max 199` and the NextBot fixes. Recreate or
 restart the container after changing the preset.
+
+The CUtlRBTree crash fix is a SourceMod extension that fixes level-transition
+string-pool corruption and resets the current map before the engine's 65536
+string limit is reached, preventing the `CUtlRBTree overflow!` crash while
+keeping addons installed. It is installed with the components and is also
+added automatically on server start/recreate when SourceMod is already present
+in the host addons folder.
 
 ## Maps, modes and difficulty
 

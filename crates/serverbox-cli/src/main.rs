@@ -577,6 +577,16 @@ enum Commands {
         #[arg(long)]
         clear: bool,
     },
+    /// Move all app data (profiles, servers, addons, logs) to another folder.
+    #[command(name = "config-set-data-dir", alias = "config-set-data-folder")]
+    ConfigSetDataDir {
+        /// Empty destination folder on any disk.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Move the data folder back to the default location.
+        #[arg(long)]
+        reset: bool,
+    },
     /// Read the engine console, including VScript printl output.
     Logs {
         #[command(subcommand)]
@@ -853,6 +863,7 @@ fn command_needs_profile(command: &Commands) -> bool {
             | Commands::ConfigShow
             | Commands::ConfigSetImage { .. }
             | Commands::ConfigSetGamePath { .. }
+            | Commands::ConfigSetDataDir { .. }
     )
 }
 
@@ -941,7 +952,10 @@ async fn recreate_if_stale(
     if !docker.exists(name).await {
         return Ok(false);
     }
-    if docker.container_command_matches(name, profile).await? {
+    if docker
+        .container_matches_profile(name, profile, paths)
+        .await?
+    {
         return Ok(false);
     }
     println!("saved settings changed: recreating the container");
@@ -2777,13 +2791,14 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await?;
             println!(
-                "installed: {}, {}, {}, {}, {}, {}",
+                "installed: {}, {}, {}, {}, {}, {}, {}",
                 report.metamod,
                 report.sourcemod,
                 report.l4dtoolz,
                 report.vomit_fix,
                 report.tickrate_fixes,
-                report.npc_manager
+                report.npc_manager,
+                report.crash_fix
             );
             if profile.tickrate == 100 {
                 config::apply_tick_preset(&paths, &mut profile, 100)?;
@@ -3113,6 +3128,39 @@ async fn run(cli: Cli) -> Result<()> {
                 paths.save_config(&config)?;
                 println!("local game folder = {}", path.display());
             }
+        }
+        Commands::ConfigSetDataDir { path, reset } => {
+            if reset && path.is_some() {
+                return Err(Error::InvalidInput(
+                    "use either --path or --reset, not both".into(),
+                ));
+            }
+            let target = if reset {
+                AppPaths::default_base_root()?.join("data")
+            } else {
+                let Some(path) = path else {
+                    return Err(Error::InvalidInput(
+                        "pass --path <empty folder> or --reset".into(),
+                    ));
+                };
+                path
+            };
+            if let Ok(docker) = docker_client()
+                && let Ok(containers) = docker.list_managed().await
+                && containers
+                    .iter()
+                    .any(|container| container.state == "running")
+            {
+                return Err(Error::InvalidInput(
+                    "stop the server before moving the data folder".into(),
+                ));
+            }
+            let new_paths = paths.relocate_data_root(&target)?;
+            println!("data folder = {}", new_paths.root.display());
+            println!(
+                "profiles, servers, addons, cfg and logs now live in {}",
+                new_paths.root.display()
+            );
         }
         Commands::DockerStart => {
             serverbox_core::docker::launch_desktop()?;
@@ -3568,6 +3616,13 @@ mod tests {
                 "--path",
                 "C:\\L4D2",
             ],
+            vec![
+                "serverbox-cli",
+                "config-set-data-dir",
+                "--path",
+                "D:\\L4D2ServerBox",
+            ],
+            vec!["serverbox-cli", "config-set-data-dir", "--reset"],
             vec!["serverbox-cli", "docker-start"],
             vec!["serverbox-cli", "image-check"],
             vec!["serverbox-cli", "recreate"],
@@ -3627,6 +3682,10 @@ mod tests {
             hostname: None
         }));
         assert!(!command_needs_profile(&Commands::ConfigShow));
+        assert!(!command_needs_profile(&Commands::ConfigSetDataDir {
+            path: None,
+            reset: true,
+        }));
         assert!(!command_needs_profile(&Commands::ServerDelete {
             id: "old".into()
         }));

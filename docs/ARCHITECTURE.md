@@ -57,7 +57,10 @@ data/
   logs/               # rotating app log
 ```
 
-Without the `portable` marker, data goes to `%APPDATA%\L4D2ServerBox`.
+Without the `portable` marker, data goes to `%APPDATA%\L4D2ServerBox\data`.
+Moving the data folder to another disk writes a `location.toml` pointer next to
+the stable base folder (`%APPDATA%\L4D2ServerBox` or the exe folder in portable
+mode), so the next start resolves the selected folder.
 
 ## Key flows
 
