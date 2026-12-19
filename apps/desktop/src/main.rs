@@ -334,7 +334,7 @@ impl ServerBoxApp {
         config::ensure_default_cfg(&paths, &profile)?;
         config::ensure_managed_cfg_lines(&paths, &profile)?;
         let tick = profile.tickrate;
-        config::apply_tick_preset(&paths, &mut profile, tick)?;
+        config::ensure_tick_preset(&paths, &mut profile, tick)?;
         config::ensure_default_motd(&paths, &profile)?;
         let profile = match config::apply_cfg_to_profile(&paths, &profile) {
             Ok(profile) => profile,
@@ -910,7 +910,12 @@ impl ServerBoxApp {
                     {
                         note = format!(" ({report}, initialization failed: {error})");
                     }
-                    if report.online && playit::should_start(&profile) {
+                    let game_running = docker
+                        .state(&name)
+                        .await
+                        .map(|state| state == "running")
+                        .unwrap_or(false);
+                    if playit::should_start_for_container(&profile, game_running) {
                         match docker.ensure_playit(&profile).await {
                             Ok(()) => note.push_str(", internet tunnel online"),
                             Err(error) => {
@@ -975,7 +980,12 @@ impl ServerBoxApp {
                 })
                 .await?;
             let mut tunnel = String::new();
-            if report.online && playit::should_start(&profile) {
+            let game_running = docker
+                .state(&profile.container_name)
+                .await
+                .map(|state| state == "running")
+                .unwrap_or(false);
+            if playit::should_start_for_container(&profile, game_running) {
                 match docker.ensure_playit(&profile).await {
                     Ok(()) => tunnel.push_str(", internet tunnel online"),
                     Err(error) => tunnel.push_str(&format!(", internet tunnel failed: {error}")),
@@ -1363,7 +1373,12 @@ impl ServerBoxApp {
             let id = create_result?;
             docker.start(&profile.container_name).await?;
             let mut tunnel = String::new();
-            if playit::should_start(&profile) {
+            let game_running = docker
+                .state(&profile.container_name)
+                .await
+                .map(|state| state == "running")
+                .unwrap_or(false);
+            if playit::should_start_for_container(&profile, game_running) {
                 match docker.ensure_playit(&profile).await {
                     Ok(()) => tunnel.push_str(", internet tunnel online"),
                     Err(error) => tunnel.push_str(&format!(", internet tunnel failed: {error}")),
@@ -1454,8 +1469,8 @@ impl ServerBoxApp {
             self.report_error("cannot restore server.cfg settings", error);
         }
         let tick = profile.tickrate;
-        if let Err(error) = config::apply_tick_preset(&self.paths, &mut profile, tick) {
-            self.report_error("cannot apply tick preset", error);
+        if let Err(error) = config::ensure_tick_preset(&self.paths, &mut profile, tick) {
+            self.report_error("cannot ensure tick preset", error);
         }
         let profile = match config::apply_cfg_to_profile(&self.paths, &profile) {
             Ok(profile) => profile,
@@ -2331,8 +2346,8 @@ impl ServerBoxApp {
             self.report_error("cannot restore server.cfg settings", error);
         }
         let tick = self.profile.tickrate;
-        if let Err(error) = config::apply_tick_preset(&self.paths, &mut self.profile, tick) {
-            self.report_error("cannot apply tick preset", error);
+        if let Err(error) = config::ensure_tick_preset(&self.paths, &mut self.profile, tick) {
+            self.report_error("cannot ensure tick preset", error);
         }
         match self.paths.cfg_files(&self.profile.id) {
             Ok(files) => self.config_files = files,
@@ -2649,7 +2664,10 @@ impl ServerBoxApp {
         for path in paths {
             let target = target.clone();
             self.dispatch("install", async move {
-                let name = addons::install_addon(&path, &target)?;
+                let name =
+                    tokio::task::spawn_blocking(move || addons::install_addon(&path, &target))
+                        .await
+                        .map_err(|error| Error::Other(format!("install task failed: {error}")))??;
                 Ok(format!("installed {name}"))
             });
         }
@@ -4343,10 +4361,15 @@ impl ServerBoxApp {
                             self.sync_done = 0;
                             self.sync_total = 0;
                             self.dispatch("sync", async move {
-                                let report =
+                                let report = tokio::task::spawn_blocking(move || {
                                     addons::sync_all(&game, &server, &backups, move |done, total| {
                                         let _ = ptx.send((done, total));
-                                    })?;
+                                    })
+                                })
+                                .await
+                                .map_err(|error| {
+                                    Error::Other(format!("sync task failed: {error}"))
+                                })??;
                                 Ok(report.to_string())
                             });
                             self.addons_restart_notice = true;
@@ -4638,14 +4661,18 @@ impl ServerBoxApp {
                     let server = server_dir_for_actions.clone();
                     let ptx = self.ptx.clone();
                     self.dispatch("copy", async move {
-                        let count = addons::copy_selected_to_server_with_progress(
-                            &game,
-                            &server,
-                            &selected_game_vec,
-                            |done, total| {
-                                let _ = ptx.send((done, total));
-                            },
-                        )?;
+                        let count = tokio::task::spawn_blocking(move || {
+                            addons::copy_selected_to_server_with_progress(
+                                &game,
+                                &server,
+                                &selected_game_vec,
+                                |done, total| {
+                                    let _ = ptx.send((done, total));
+                                },
+                            )
+                        })
+                        .await
+                        .map_err(|error| Error::Other(format!("copy task failed: {error}")))??;
                         Ok(format!("Copied {count} addons"))
                     });
                     self.addons_restart_notice = true;

@@ -853,6 +853,69 @@ pub fn apply_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8
     write_text(&path, &format!("{}\n", lines.join("\n")))
 }
 
+/// Apply the tick preset only when the profile has no matching block yet.
+///
+/// Startup and Config-tab refreshes call this instead of `apply_tick_preset`:
+/// once the 100 tick block exists, user edits inside it (for example a custom
+/// `fps_max` or `sv_maxrate`) must survive. Missing component helper lines are
+/// appended without rewriting existing cvars.
+pub fn ensure_tick_preset(paths: &AppPaths, profile: &mut ServerProfile, tick: u8) -> Result<()> {
+    profile.tickrate = tick;
+    profile.extra_args = set_tickrate_arg(&profile.extra_args, tick);
+    let path = paths.cfg_dir(&profile.id).join("server.cfg");
+    let text = if path.exists() {
+        read_text(&path)?
+    } else {
+        default_server_cfg(profile)
+    };
+    let has_marker = text
+        .lines()
+        .any(|line| line.trim_start().starts_with("// 100 tick preset"));
+    if tick == 100 {
+        if !has_marker {
+            return apply_tick_preset(paths, profile, 100);
+        }
+        let installed = crate::tickrate::is_100tick_installed(paths, &profile.id);
+        if !installed {
+            return Ok(());
+        }
+        crate::tickrate::ensure_npc_manager_config(paths, &profile.id)?;
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let mut changed = false;
+        let mut push_if_missing = |line: String| {
+            if !lines
+                .iter()
+                .any(|existing| existing.trim().eq_ignore_ascii_case(line.trim()))
+            {
+                lines.push(line);
+                changed = true;
+            }
+        };
+        for (key, value) in [
+            ("z_resolve_collision", "1"),
+            ("z_resolve_zombie_climb_up_ledge", "1"),
+            ("z_resolve_zombie_collision", "1"),
+            ("z_resolve_zombie_collision_multiplier", "1.0"),
+            ("tick_door_speed", "1.3"),
+        ] {
+            push_if_missing(format!("sm_cvar {key} {value}"));
+        }
+        push_if_missing("exec generalfixes.cfg".to_string());
+        if changed {
+            write_text(&path, &format!("{}\n", lines.join("\n")))?;
+        }
+        Ok(())
+    } else if has_marker {
+        // Switching to 30 tick removes the generated 100 tick block.
+        apply_tick_preset(paths, profile, tick)
+    } else {
+        if crate::tickrate::is_100tick_installed(paths, &profile.id) {
+            let _ = crate::tickrate::disable_npc_manager_config(paths, &profile.id);
+        }
+        Ok(())
+    }
+}
+
 /// Copy an image into the server's MOTD image folder under a safe file name.
 /// Returns the stored file name.
 pub fn add_motd_image(paths: &AppPaths, id: &str, source: &Path) -> Result<String> {
@@ -1337,6 +1400,40 @@ mod tests {
         assert!(!text.contains("sv_tickrate"));
         assert!(!text.contains("fps_max 199"));
         assert!(!text.contains("sm_cvar sv_maxupdaterate"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ensure_tick_preset_preserves_user_tick_edits() {
+        let dir = temp_dir("tick_ensure_edits");
+        let paths = AppPaths { root: dir.clone() };
+        let mut profile = ServerProfile::default();
+        paths.ensure_dirs().unwrap();
+        ensure_default_cfg(&paths, &profile).unwrap();
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        let path = paths.cfg_dir(&profile.id).join("server.cfg");
+        let text = read_text(&path).unwrap();
+        let edited = text
+            .replace("fps_max 199", "fps_max 150")
+            .replace("sv_maxrate 100000", "sv_maxrate 50000");
+        write_text(&path, &edited).unwrap();
+
+        ensure_tick_preset(&paths, &mut profile, 100).unwrap();
+        let after = read_text(&path).unwrap();
+        assert!(
+            after.contains("fps_max 150") && after.contains("sm_cvar fps_max 150"),
+            "a user-edited tick cvar must survive app startup and config refreshes"
+        );
+        assert!(after.contains("sv_maxrate 50000"));
+        assert!(after.contains("sm_cvar sv_maxrate 50000"));
+        assert!(!after.contains("fps_max 199"));
+        assert!(!after.contains("sv_maxrate 100000"));
+
+        // Choosing the preset explicitly still writes the defaults.
+        apply_tick_preset(&paths, &mut profile, 100).unwrap();
+        let reset = read_text(&path).unwrap();
+        assert!(reset.contains("fps_max 199"));
+        assert!(!reset.contains("fps_max 150"));
         fs::remove_dir_all(dir).unwrap();
     }
 

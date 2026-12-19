@@ -1028,6 +1028,14 @@ async fn start_playit_if_enabled(docker: &DockerClient, profile: &ServerProfile)
     if !playit::should_start(profile) {
         return;
     }
+    let running = docker
+        .state(&profile.container_name)
+        .await
+        .map(|state| state == "running")
+        .unwrap_or(false);
+    if !playit::should_start_for_container(profile, running) {
+        return;
+    }
     if let Err(error) = docker.ensure_playit(profile).await {
         eprintln!("Warning: the playit tunnel did not start: {error}");
         return;
@@ -2177,6 +2185,8 @@ async fn run(cli: Cli) -> Result<()> {
     if command_needs_profile(&cli.command) {
         config::ensure_default_cfg(&paths, &profile)?;
         config::ensure_managed_cfg_lines(&paths, &profile)?;
+        let tick = profile.tickrate;
+        config::ensure_tick_preset(&paths, &mut profile, tick)?;
         config::ensure_default_motd(&paths, &profile)?;
         if let Ok(from_cfg) = config::apply_cfg_to_profile(&paths, &profile) {
             profile = from_cfg;
@@ -2240,9 +2250,9 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("Warning: server initialization failed: {error}");
             }
+            start_playit_if_enabled(&docker, &profile).await;
             if report.online {
                 println!("server ready");
-                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -2279,9 +2289,9 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("Warning: server initialization failed: {error}");
             }
+            start_playit_if_enabled(&docker, &profile).await;
             if report.online {
                 println!("server ready");
-                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -2313,9 +2323,9 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("Warning: server started but initialization failed: {error}");
             }
+            start_playit_if_enabled(&docker, &profile).await;
             if report.online {
                 println!("started {}", profile.container_name);
-                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -2357,9 +2367,9 @@ async fn run(cli: Cli) -> Result<()> {
             {
                 eprintln!("Warning: server restart initialization failed: {error}");
             }
+            start_playit_if_enabled(&docker, &profile).await;
             if report.online {
                 println!("restarted {}", profile.container_name);
-                start_playit_if_enabled(&docker, &profile).await;
             } else {
                 eprintln!(
                     "Server did not start. Check that Steam is reachable, then start it again."
@@ -2477,9 +2487,7 @@ async fn run(cli: Cli) -> Result<()> {
                 {
                     eprintln!("Warning: addon restart initialization failed: {error}");
                 }
-                if report.online {
-                    start_playit_if_enabled(&docker, &profile).await;
-                }
+                start_playit_if_enabled(&docker, &profile).await;
                 println!("server restarted");
             }
         }

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -307,6 +309,127 @@ fn safe_target(base: &Path, relative: &str) -> Result<PathBuf> {
     Ok(base.join(relative))
 }
 
+#[cfg(windows)]
+mod background_io {
+    use core::ffi::c_void;
+
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
+    }
+
+    const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+    const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+
+    pub struct BackgroundIoGuard {
+        active: bool,
+    }
+
+    impl BackgroundIoGuard {
+        pub fn begin() -> Self {
+            // Lowers CPU and disk I/O priority for this worker so copying a
+            // multi-gigabyte addon library does not freeze other desktop apps.
+            let active =
+                unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0 };
+            Self { active }
+        }
+    }
+
+    impl Drop for BackgroundIoGuard {
+        fn drop(&mut self) {
+            if self.active {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod background_io {
+    pub struct BackgroundIoGuard;
+
+    impl BackgroundIoGuard {
+        pub fn begin() -> Self {
+            Self
+        }
+    }
+}
+
+use background_io::BackgroundIoGuard;
+
+/// Chunk size for addon copies. Small enough to yield between chunks and keep
+/// Explorer/browsers responsive during a multi-gigabyte sync.
+const COPY_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+/// Pause between chunks. With a 2 MiB chunk this caps copying near 250-500
+/// MiB/s on fast SSDs and leaves disk queue slots for other applications.
+const COPY_PAUSE: Duration = Duration::from_millis(4);
+
+fn file_is_current(source: &Path, target: &Path) -> bool {
+    let (Ok(source_meta), Ok(target_meta)) = (fs::metadata(source), fs::metadata(target)) else {
+        return false;
+    };
+    if source_meta.len() != target_meta.len() {
+        return false;
+    }
+    match (source_meta.modified(), target_meta.modified()) {
+        (Ok(source_time), Ok(target_time)) => source_time <= target_time,
+        _ => false,
+    }
+}
+
+/// Copy a file in throttled chunks. Returns `false` when the destination is
+/// already up to date (same size and not older than the source).
+#[allow(clippy::permissions_set_readonly_false)] // Windows read-only attribute
+fn copy_file_throttled(source: &Path, target: &Path) -> Result<bool> {
+    if file_is_current(source, target) {
+        return Ok(false);
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if target.exists() {
+        #[cfg(windows)]
+        if let Ok(meta) = fs::metadata(target) {
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = fs::set_permissions(target, permissions);
+            }
+        }
+        let _ = fs::remove_file(target);
+    }
+    let total = fs::metadata(source)?.len();
+    let result = (|| -> Result<()> {
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::File::create(target)?;
+        let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
+        let mut copied = 0u64;
+        loop {
+            let read = input.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buffer[..read])?;
+            copied += read as u64;
+            if copied < total {
+                std::thread::sleep(COPY_PAUSE);
+            }
+        }
+        output.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(target);
+        return Err(error);
+    }
+    if let Ok(meta) = fs::metadata(source) {
+        let _ = fs::set_permissions(target, meta.permissions());
+    }
+    Ok(true)
+}
+
 /// Copy enabled VPKs from the local game into the server bind mount and write
 /// `addonlist.txt`. Existing `addonlist.txt` is backed up first.
 pub fn sync_to_server(
@@ -327,6 +450,7 @@ pub fn sync_to_server_with_progress<F>(
 where
     F: Fn(usize, usize),
 {
+    let _background = BackgroundIoGuard::begin();
     let game_dir = normalize_game_root(game_root);
     let source_addons = game_dir.join("addons");
     let entries = local_addons(game_root)?;
@@ -358,17 +482,12 @@ where
         if opposite.is_file() {
             fs::remove_file(opposite)?;
         }
-        let unchanged = fs::metadata(&source)
-            .ok()
-            .zip(fs::metadata(&desired).ok())
-            .is_some_and(|(a, b)| a.len() == b.len());
-        if unchanged {
-            report.skipped.push(entry.path.clone());
-        } else {
-            fs::copy(&source, &desired)?;
-            copy_preview(&source, server_addons, &entry.path)?;
+        if copy_file_throttled(&source, &desired)? {
             report.copied.push(entry.path.clone());
+        } else {
+            report.skipped.push(entry.path.clone());
         }
+        copy_preview(&source, server_addons, &entry.path)?;
         progress(done, total);
     }
 
@@ -415,10 +534,7 @@ fn copy_preview(source_vpk: &Path, target_addons: &Path, relative: &str) -> Resu
     if let Some(image) = image_next_to(source_vpk) {
         let extension = image.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
         let destination = safe_target(target_addons, relative)?.with_extension(extension);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(image, destination)?;
+        copy_file_throttled(&image, &destination)?;
     }
     Ok(())
 }
@@ -699,13 +815,14 @@ pub fn install_addon(source: &Path, server_addons: &Path) -> Result<String> {
     {
         return Err(Error::InvalidInput("only .vpk files are supported".into()));
     }
+    let _background = BackgroundIoGuard::begin();
     let name = relative_for_source(source);
     fs::create_dir_all(server_addons)?;
     let target = safe_target(server_addons, &name)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::copy(source, &target)?;
+    copy_file_throttled(source, &target)?;
     copy_preview(source, server_addons, &name)?;
     let disabled = PathBuf::from(format!("{}.disabled", target.display()));
     if disabled.is_file() {
@@ -723,6 +840,7 @@ pub fn copy_selected_to_server_with_progress(
     names: &[String],
     mut progress: impl FnMut(usize, usize),
 ) -> Result<usize> {
+    let _background = BackgroundIoGuard::begin();
     let source = normalize_game_root(game_root).join("addons");
     let local = local_addons(game_root)?;
     fs::create_dir_all(server_addons)?;
@@ -758,7 +876,7 @@ pub fn copy_selected_to_server_with_progress(
         if let Some(parent) = desired.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&source_file, &desired)?;
+        copy_file_throttled(&source_file, &desired)?;
         copy_preview(&source_file, server_addons, name)?;
         copied += 1;
         progress(index + 1, total);
@@ -1349,6 +1467,38 @@ mod tests {
         assert!(server.join("camp.vpk").is_file());
         assert!(!server.join("camp.vpk.disabled").exists());
         assert_eq!(mounted_vpk_paths(&server), vec![server.join("camp.vpk")]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn throttled_copy_copies_large_files_and_skips_current_destinations() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("serverbox-throttle-{stamp}"));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("large.vpk");
+        let target = dir.join("copy.vpk");
+        let mut data = vec![0u8; COPY_CHUNK_BYTES + 257];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        fs::write(&source, &data).unwrap();
+
+        assert!(copy_file_throttled(&source, &target).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), data);
+        assert!(
+            !copy_file_throttled(&source, &target).unwrap(),
+            "an already current destination must be skipped instead of copied again"
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        let mut changed = data.clone();
+        changed[0] ^= 0xFF;
+        fs::write(&source, &changed).unwrap();
+        assert!(copy_file_throttled(&source, &target).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), changed);
         fs::remove_dir_all(dir).unwrap();
     }
 }

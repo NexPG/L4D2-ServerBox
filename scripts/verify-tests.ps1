@@ -162,6 +162,27 @@ $cases = @(
         Why = 'wiping the cfg volume deletes valve.rc and srcds never starts the map'
     },
     @{
+        File = 'crates/serverbox-core/src/config.rs'
+        Find = 'if !has_marker {'
+        Replace = 'if true {'
+        Test = 'config::tests::ensure_tick_preset_preserves_user_tick_edits'
+        Why = 'app startup and config refreshes must not overwrite user-edited tick cvars'
+    },
+    @{
+        File = 'crates/serverbox-core/src/addons.rs'
+        Find = 'if file_is_current(source, target) {'
+        Replace = 'if false {'
+        Test = 'addons::tests::throttled_copy_copies_large_files_and_skips_current_destinations'
+        Why = 'an unchanged addon must not be copied again on every sync'
+    },
+    @{
+        File = 'crates/serverbox-core/src/playit.rs'
+        Find = 'container_running && should_start(profile)'
+        Replace = 'should_start(profile)'
+        Test = 'playit::tests::a_server_starts_the_tunnel_only_when_enabled_and_configured'
+        Why = 'the relay must only start when the game container is actually running'
+    },
+    @{
         File = 'crates/serverbox-core/src/rcon.rs'
         Find = 'let value = rest.strip_prefix('':'')?.trim();'
         Replace = 'let value = rest.trim();'

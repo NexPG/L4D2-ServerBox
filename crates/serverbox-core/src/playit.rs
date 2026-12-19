@@ -514,6 +514,13 @@ pub fn should_start(profile: &ServerProfile) -> bool {
     profile.playit_enabled && secret_looks_valid(&profile.playit_secret)
 }
 
+/// True when a server start action should bring the relay online. The game
+/// container must actually be running, even if the map is still loading and
+/// A2S is not answering yet.
+pub fn should_start_for_container(profile: &ServerProfile, container_running: bool) -> bool {
+    container_running && should_start(profile)
+}
+
 /// Container spec for the playit agent.
 ///
 /// The agent shares the game container's network namespace, so the default
@@ -863,6 +870,14 @@ mod tests {
             ..ServerProfile::default()
         };
         assert!(should_start(&configured));
+        assert!(
+            should_start_for_container(&configured, true),
+            "a running game container must bring the enabled relay online"
+        );
+        assert!(
+            !should_start_for_container(&configured, false),
+            "a stopped game container has no network namespace to share"
+        );
 
         let disabled = ServerProfile {
             playit_enabled: false,
