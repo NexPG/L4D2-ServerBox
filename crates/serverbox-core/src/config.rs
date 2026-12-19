@@ -343,6 +343,10 @@ impl AppPaths {
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir().join("logs")
     }
+    /// Crash reports saved by the container entrypoint for one profile.
+    pub fn crashes_dir(&self, id: &str) -> PathBuf {
+        self.logs_dir().join("crashes").join(id)
+    }
     pub fn runtime_dir(&self) -> PathBuf {
         self.data_dir().join("runtime")
     }

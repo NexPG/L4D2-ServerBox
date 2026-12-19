@@ -182,6 +182,7 @@ container and mirror it to `<data>/logs/console-<profile>.log` on the host.
 | `logs follow` | Follow the console and the VScript runtime mirror until Ctrl+C |
 | `logs grep --pattern <text> [--tail N] [--ignore-case]` | Print matching console lines |
 | `logs capture` | Install a VScript `printl` mirror for the current map |
+| `logs crashes [--list] [--name <file>]` | Print the newest saved crash report, or list/select saved reports |
 | `script-run --file probe.nut [--cheats] [--return expr]` | Execute a `.nut` file |
 | `script-run --code 'printl("ok")' [--cheats]` | Execute inline code with quotes preserved |
 | `script-run --code-base64 <base64> [--cheats]` | Quote-safe inline code for shells that strip quotes |
@@ -229,6 +230,16 @@ for the whole command/script/timeline and restores the previous value, so
 console. The shim lasts until the map changes. A script compiled before the
 shim was installed may keep the native `printl` binding; call `SBLog(text)` or
 reload the map after `logs capture` to capture those calls.
+
+When `srcds` exits unexpectedly, the container entrypoint automatically saves
+`<data>/logs/crashes/<profile>/crash-YYYYMMDD-HHMMSS.log` on the host before
+auto-restarting it. The report records the UTC time, server name, launch map,
+exit reason (signal or exit code) and the last 400 lines of the engine
+`console.log`, so the crash cause survives the restart. The newest 20 reports
+are kept per profile. `logs crashes` prints the newest report;
+`logs crashes --list` lists all saved names and `logs crashes --name <file>`
+prints one of them. The GUI shows the count and an `Open folder` button in
+Info > Storage. Normal stops do not create a report.
 
 `rcon` exits non-zero when the engine answers with `Unknown command`, `Can't`
 or another error phrase. `rcon-script` and `rcon-at` use the same strict path.

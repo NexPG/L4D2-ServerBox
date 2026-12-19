@@ -43,9 +43,9 @@ fn quiet(command: tokio::process::Command) -> tokio::process::Command {
 /// Steam. MetaMod/SourceMod run fine with the libs shipped in the base image.
 pub const RUNTIME_IMAGE_PREFIX: &str = "l4d2-serverbox:runtime";
 
-/// Bumped whenever `runtime_dockerfile` changes so existing installs rebuild
-/// the derived image instead of silently reusing a stale one.
-const RUNTIME_IMAGE_VERSION: u32 = 5;
+/// Bumped whenever `runtime_dockerfile` or the entrypoint changes so existing
+/// installs rebuild the derived image instead of silently reusing a stale one.
+const RUNTIME_IMAGE_VERSION: u32 = 6;
 
 /// Stable per-base tag so switching the base image never reuses a stale runtime.
 pub fn runtime_image_tag(base: &str) -> String {
@@ -54,6 +54,135 @@ pub fn runtime_image_tag(base: &str) -> String {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     format!("{RUNTIME_IMAGE_PREFIX}-{hash:016x}")
+}
+
+/// Container entrypoint: starts the MOTD image server, supervises `srcds` and
+/// writes a host-visible crash report whenever the engine dies unexpectedly.
+/// It keeps the original auto-restart loop (10 seconds) so a crash still
+/// recovers automatically, while copying the end of `console.log` before the
+/// next start overwrites it.
+pub fn runtime_entrypoint_script() -> &'static str {
+    r#"#!/bin/sh
+# L4D2 ServerBox container entrypoint: serves MOTD images and records crash reports.
+
+LOG_DIR=/var/log/serverbox
+CONSOLE_LOG=/home/louis/l4d2/left4dead2/console.log
+MAX_REPORTS=20
+MAX_LINES=400
+
+START_MAP=""
+previous=""
+for arg in "$@"; do
+  if [ "$previous" = "+map" ]; then
+    START_MAP="$arg"
+  fi
+  previous="$arg"
+done
+
+mkdir -p /home/louis/l4d2/left4dead2/motd_images 2>/dev/null || true
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+/bin/busybox httpd -f -p 27080 -h /home/louis/l4d2/left4dead2/motd_images >/dev/null 2>&1 &
+
+stopping=0
+child=""
+sleeper=""
+
+stop_server() {
+  stopping=1
+  if [ -n "$sleeper" ]; then
+    kill "$sleeper" 2>/dev/null
+  fi
+  if [ -n "$child" ]; then
+    kill -TERM "$child" 2>/dev/null
+  fi
+}
+trap stop_server TERM INT
+
+describe_status() {
+  code=$1
+  if [ "$code" -gt 128 ]; then
+    signal=$((code - 128))
+    case "$signal" in
+      4) label="SIGILL (illegal instruction)" ;;
+      6) label="SIGABRT (abort)" ;;
+      7) label="SIGBUS (bus error)" ;;
+      8) label="SIGFPE (arithmetic exception)" ;;
+      9) label="SIGKILL (killed, possibly out of memory)" ;;
+      11) label="SIGSEGV (segmentation fault)" ;;
+      *) label="signal $signal" ;;
+    esac
+    printf 'signal %s: %s' "$signal" "$label"
+  else
+    printf 'exit code %s' "$code"
+  fi
+}
+
+write_report() {
+  code=$1
+  stamp=$(date -u '+%Y%m%d-%H%M%S')
+  report="$LOG_DIR/crash-$stamp.log"
+  suffix=1
+  while [ -e "$report" ]; do
+    report="$LOG_DIR/crash-$stamp-$suffix.log"
+    suffix=$((suffix + 1))
+  done
+  {
+    echo "=== L4D2 ServerBox crash report ==="
+    echo "Time: $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+    echo "Server: ${HOSTNAME:-unknown}"
+    echo "Map at launch: ${START_MAP:-unknown}"
+    echo "Reason: $(describe_status "$code")"
+    echo
+    echo "--- Engine console.log (last $MAX_LINES lines) ---"
+    if [ -f "$CONSOLE_LOG" ]; then
+      tail -n "$MAX_LINES" "$CONSOLE_LOG" 2>/dev/null
+    else
+      echo "(console.log was not created)"
+    fi
+    echo "--- End of console.log ---"
+  } > "$report" 2>/dev/null || true
+  if [ -s "$report" ]; then
+    echo "Crash report saved: $report"
+  else
+    echo "Warning: could not write crash report to $report"
+  fi
+}
+
+prune_reports() {
+  count=$(find "$LOG_DIR" -maxdepth 1 -type f -name 'crash-*.log' 2>/dev/null | wc -l)
+  while [ "$count" -gt "$MAX_REPORTS" ]; do
+    oldest=$(ls -1t "$LOG_DIR"/crash-*.log 2>/dev/null | tail -n 1)
+    [ -n "$oldest" ] || break
+    rm -f "$oldest" || break
+    count=$((count - 1))
+  done
+}
+
+while :; do
+  if [ "$stopping" -ne 0 ]; then
+    exit 0
+  fi
+  echo "Server will auto-restart if there is a crash."
+  ./srcds_run -norestart "$@" &
+  child=$!
+  wait "$child"
+  code=$?
+  child=""
+  if [ "$stopping" -ne 0 ]; then
+    exit 0
+  fi
+  if [ "$code" -eq 0 ]; then
+    exit 0
+  fi
+  write_report "$code"
+  prune_reports
+  echo "$(date -u): Server crash recorded ($(describe_status "$code")); restart in 10 seconds"
+  sleep 10 &
+  sleeper=$!
+  wait "$sleeper" 2>/dev/null
+  sleeper=""
+done
+"#
 }
 
 pub fn runtime_dockerfile(base: &str) -> String {
@@ -65,7 +194,8 @@ pub fn runtime_dockerfile(base: &str) -> String {
          && chown louis:louis /home/louis/l4d2/left4dead2/ems \\\n\
          && ln -sfn cfg/motd.txt /home/louis/l4d2/left4dead2/motd.txt\n\
          COPY --from=busybox:1.36-musl /bin/busybox /bin/busybox\n\
-         RUN printf '#!/bin/sh\\nmkdir -p /home/louis/l4d2/left4dead2/motd_images 2>/dev/null || true\\n/bin/busybox httpd -f -p 27080 -h /home/louis/l4d2/left4dead2/motd_images >/dev/null 2>&1 &\\nexec ./srcds_run \"$@\"\\n' > /usr/local/bin/serverbox-entrypoint.sh && chmod +x /usr/local/bin/serverbox-entrypoint.sh && chown louis:louis /usr/local/bin/serverbox-entrypoint.sh\n\
+         COPY serverbox-entrypoint.sh /usr/local/bin/serverbox-entrypoint.sh\n\
+         RUN chmod +x /usr/local/bin/serverbox-entrypoint.sh && chown louis:louis /usr/local/bin/serverbox-entrypoint.sh\n\
          EXPOSE 27080\n\
          USER louis\n"
     )
@@ -100,6 +230,9 @@ pub const GAME_ROOT: &str = "/home/louis/l4d2";
 /// Engine console log produced by `-condebug`. VScript `printl` output lands
 /// here even when Docker's stdout is silent.
 pub const CONSOLE_LOG_PATH: &str = "/home/louis/l4d2/left4dead2/console.log";
+
+/// Mount point for the profile's host crash-log folder inside the container.
+pub const CONTAINER_CRASH_DIR: &str = "/var/log/serverbox";
 
 /// VScript directory used by `script run` and `script_execute`.
 pub const VSCRIPT_DIR: &str = "/home/louis/l4d2/left4dead2/scripts/vscripts";
@@ -166,9 +299,20 @@ fn motd_images_bind_matches(bind: &str, profile_id: &str, paths: &AppPaths) -> b
         ))
 }
 
-/// A stopped container keeps its original motd_images bind path. After the
-/// user moves the data folder, starting the old container would mount the stale
-/// path, so it must be recreated just like a stale launch command.
+fn crash_logs_bind_matches(bind: &str, profile_id: &str, paths: &AppPaths) -> bool {
+    let Some(source) = bind.strip_suffix(&format!(":{CONTAINER_CRASH_DIR}")) else {
+        return false;
+    };
+    normalize_docker_bind_source(source)
+        == normalize_docker_bind_source(&crate::config::docker_host_path(
+            &paths.crashes_dir(profile_id),
+        ))
+}
+
+/// A stopped container keeps its original motd_images and crash-log bind
+/// paths. After the user moves the data folder, starting the old container
+/// would mount stale paths, so it must be recreated just like a stale launch
+/// command. Older containers without the crash-log mount also need a recreate.
 fn container_config_matches(
     cmd: &[String],
     binds: &[String],
@@ -179,6 +323,9 @@ fn container_config_matches(
         && binds
             .iter()
             .any(|bind| motd_images_bind_matches(bind, &profile.id, paths))
+        && binds
+            .iter()
+            .any(|bind| crash_logs_bind_matches(bind, &profile.id, paths))
 }
 
 /// Memory actually used by the container, excluding reclaimable page cache.
@@ -388,6 +535,12 @@ impl DockerClient {
         tokio::fs::create_dir_all(&context).await?;
         let dockerfile = context.join("Dockerfile");
         tokio::fs::write(&dockerfile, runtime_dockerfile(base)).await?;
+        let entrypoint = context.join("serverbox-entrypoint.sh");
+        tokio::fs::write(
+            &entrypoint,
+            runtime_entrypoint_script().replace("\r\n", "\n"),
+        )
+        .await?;
         let output = quiet(tokio::process::Command::new("docker"))
             .arg("build")
             .arg("-t")
@@ -866,6 +1019,7 @@ impl DockerClient {
             paths.motd_images_dir(&profile.id),
             paths.workshop_dir(&profile.id),
             paths.backups_dir(&profile.id),
+            paths.crashes_dir(&profile.id),
         ] {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -965,6 +1119,10 @@ impl DockerClient {
                     format!(
                         "{}:/home/louis/l4d2/left4dead2/motd_images:ro",
                         crate::config::docker_host_path(&paths.motd_images_dir(&profile.id))
+                    ),
+                    format!(
+                        "{}:{CONTAINER_CRASH_DIR}",
+                        crate::config::docker_host_path(&paths.crashes_dir(&profile.id))
                     ),
                 ]),
                 port_bindings: Some(port_bindings),
@@ -1885,21 +2043,43 @@ mod tests {
             "/run/desktop/mnt/host/c/Users/user/AppData/Roaming/L4D2ServerBox/data/servers/default/motd_images:{}",
             target
         );
+        let old_crash = format!(
+            "/run/desktop/mnt/host/c/Users/user/AppData/Roaming/L4D2ServerBox/data/logs/crashes/default:{}",
+            CONTAINER_CRASH_DIR
+        );
         assert!(
-            container_config_matches(&cmd, std::slice::from_ref(&old_bind), &profile, &old_paths),
+            container_config_matches(
+                &cmd,
+                &[old_bind.clone(), old_crash.clone()],
+                &profile,
+                &old_paths
+            ),
             "Docker Desktop's /run/desktop/mnt/host path must compare equal to C:/"
         );
+        let new_bind = format!("D:/ServerBoxData/servers/default/motd_images:{}", target);
         assert!(
-            !container_config_matches(&cmd, &[old_bind], &profile, &new_paths),
+            !container_config_matches(
+                &cmd,
+                &[old_bind.clone(), old_crash.clone()],
+                &profile,
+                &new_paths
+            ),
             "a moved data folder must recreate the container instead of mounting the old path"
         );
-        let new_bind = format!("D:/ServerBoxData/servers/default/motd_images:{}", target);
+        let new_crash = format!(
+            "D:/ServerBoxData/logs/crashes/default:{}",
+            CONTAINER_CRASH_DIR
+        );
         assert!(container_config_matches(
             &cmd,
-            &[new_bind],
+            &[new_bind.clone(), new_crash.clone()],
             &profile,
             &new_paths
         ));
+        assert!(
+            !container_config_matches(&cmd, &[new_bind], &profile, &new_paths),
+            "an old container without the crash-log mount must be recreated"
+        );
     }
 
     #[test]
@@ -2215,11 +2395,39 @@ mod tests {
             dockerfile.contains("COPY --from=busybox:1.36-musl /bin/busybox /bin/busybox"),
             "the runtime image needs a static HTTP server for MOTD images"
         );
-        assert!(dockerfile.contains("busybox httpd"));
-        assert!(dockerfile.contains("/home/louis/l4d2/left4dead2/motd_images"));
+        assert!(
+            dockerfile
+                .contains("COPY serverbox-entrypoint.sh /usr/local/bin/serverbox-entrypoint.sh"),
+            "the crash-log supervisor must be copied into the runtime image"
+        );
+        assert!(dockerfile.contains("chmod +x /usr/local/bin/serverbox-entrypoint.sh"));
+        let script = runtime_entrypoint_script();
+        assert!(script.contains("busybox httpd"));
+        assert!(script.contains("/home/louis/l4d2/left4dead2/motd_images"));
         let expose = format!("EXPOSE {MOTD_HTTP_PORT}");
         assert!(dockerfile.contains(&expose));
         assert!(dockerfile.contains("/usr/local/bin/serverbox-entrypoint.sh"));
+    }
+
+    #[test]
+    fn runtime_entrypoint_records_crash_reports_and_keeps_auto_restart() {
+        let script = runtime_entrypoint_script();
+        assert!(
+            script.contains("./srcds_run -norestart \"$@\""),
+            "the supervisor must observe the engine's exit status"
+        );
+        assert!(script.contains("tail -n \"$MAX_LINES\" \"$CONSOLE_LOG\""));
+        assert!(script.contains("crash-$stamp.log"));
+        assert!(script.contains("SIGSEGV (segmentation fault)"));
+        assert!(script.contains("Reason: $(describe_status \"$code\")"));
+        assert!(script.contains("MAX_REPORTS=20"));
+        assert!(script.contains("Server will auto-restart if there is a crash."));
+        assert!(script.contains("sleep 10"));
+        assert!(script.contains("trap stop_server TERM INT"));
+        assert!(
+            !script.contains("sv_setsteamaccount") && !script.contains("netconpassword"),
+            "crash reports must not copy secret launch arguments"
+        );
     }
 
     #[test]

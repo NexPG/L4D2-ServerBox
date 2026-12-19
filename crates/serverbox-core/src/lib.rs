@@ -8,6 +8,7 @@ pub mod addons;
 pub mod catalog;
 pub mod config;
 pub mod cpu;
+pub mod crash;
 pub mod docker;
 pub mod error;
 pub mod jobs;

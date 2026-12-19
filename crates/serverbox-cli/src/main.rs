@@ -17,7 +17,7 @@ use serverbox_core::docker::{
 };
 use serverbox_core::status::QueryStatus;
 use serverbox_core::{
-    Error, Result, addons, catalog, cpu, net, playit, rcon, status, steam, tickrate,
+    Error, Result, addons, catalog, cpu, crash, net, playit, rcon, status, steam, tickrate,
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -717,6 +717,15 @@ enum LogsCommand {
         tail: usize,
         #[arg(long)]
         ignore_case: bool,
+    },
+    /// List saved crash reports or print the latest/requested crash report.
+    Crashes {
+        /// List saved report file names instead of printing a report.
+        #[arg(long)]
+        list: bool,
+        /// Print this saved report (file name from `logs crashes --list`).
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -1716,6 +1725,51 @@ async fn logs_tail(
         for line in tail_lines(&text, lines) {
             println!("{line}");
         }
+    }
+    Ok(())
+}
+
+fn logs_crashes(
+    profile: &ServerProfile,
+    paths: &AppPaths,
+    list: bool,
+    name: Option<&str>,
+) -> Result<()> {
+    let dir = paths.crashes_dir(&profile.id);
+    let reports = crash::list_crash_reports(&dir);
+    if list {
+        if name.is_some() {
+            return Err(Error::InvalidInput(
+                "use either --list or --name, not both".into(),
+            ));
+        }
+        if reports.is_empty() {
+            eprintln!("No crash reports saved in {}", dir.display());
+            return Ok(());
+        }
+        for path in reports {
+            if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+                println!("{name}");
+            }
+        }
+        return Ok(());
+    }
+    let report = if let Some(name) = name {
+        crash::find_crash_report(&dir, name)
+            .ok_or_else(|| Error::NotFound(format!("crash report not found: {name}")))?
+    } else {
+        match reports.into_iter().next() {
+            Some(path) => path,
+            None => {
+                eprintln!("No crash reports saved in {}", dir.display());
+                return Ok(());
+            }
+        }
+    };
+    let text = std::fs::read_to_string(report)?;
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
     }
     Ok(())
 }
@@ -3232,6 +3286,9 @@ async fn run(cli: Cli) -> Result<()> {
                 tail,
                 ignore_case,
             } => logs_grep(&profile, &paths, &pattern, tail, ignore_case).await?,
+            LogsCommand::Crashes { list, name } => {
+                logs_crashes(&profile, &paths, list, name.as_deref())?
+            }
         },
         Commands::Fs { command } => match command {
             FsCommand::Read { path, tail } => fs_read(&profile, &path, tail).await?,
@@ -3456,7 +3513,7 @@ async fn run(cli: Cli) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cli, Commands, command_needs_profile, container_delete_path, container_path,
+        Cli, Commands, LogsCommand, command_needs_profile, container_delete_path, container_path,
         decode_script_base64, diff_manifests, fs_delete_flags, hash_bytes, image_update_label,
         normalize_cpuset_for_profile, normalize_inline_code, parse_cheats, parse_tasklist_pid,
         parse_timeline, runtime_capture_code, script_result, script_source, tail_lines,
@@ -3471,6 +3528,41 @@ mod tests {
         let cli = Cli::try_parse_from(["serverbox-cli", "--profile", "p1", "status"]).unwrap();
         assert_eq!(cli.profile, "p1");
         assert!(matches!(cli.command, Commands::Status { pings: false, .. }));
+    }
+
+    #[test]
+    fn parses_logs_crashes_command() {
+        let cli = Cli::try_parse_from(["serverbox-cli", "logs", "crashes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Logs {
+                command: LogsCommand::Crashes {
+                    list: false,
+                    name: None
+                }
+            }
+        ));
+        let cli = Cli::try_parse_from(["serverbox-cli", "logs", "crashes", "--list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Logs {
+                command: LogsCommand::Crashes { list: true, .. }
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "serverbox-cli",
+            "logs",
+            "crashes",
+            "--name",
+            "crash-20261219-173707.log",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Logs {
+                command: LogsCommand::Crashes { name: Some(name), .. }
+            } if name == "crash-20261219-173707.log"
+        ));
     }
 
     #[test]

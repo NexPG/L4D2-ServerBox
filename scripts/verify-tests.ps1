@@ -976,6 +976,27 @@ $cases = @(
         Replace = 'ADDON_LIST_MAX_HEIGHT'
         Test = 'tests::addon_lists_shrink_before_notices_or_progress_overflow_the_page'
         Why = 'addon notices and progress bars must shrink the inner lists instead of overflowing the one-page layout'
+    },
+    @{
+        File = 'crates/serverbox-core/src/crash.rs'
+        Find = 'right.cmp(left)'
+        Replace = 'left.cmp(right)'
+        Test = 'crash::tests::lists_crash_reports_newest_first_and_ignores_other_logs'
+        Why = 'the newest crash report must be first so logs crashes prints the latest crash'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = 'tail -n "$MAX_LINES" "$CONSOLE_LOG"'
+        Replace = 'true'
+        Test = 'docker::tests::runtime_entrypoint_records_crash_reports_and_keeps_auto_restart'
+        Why = 'a crash report must include the end of the engine console.log explaining the crash'
+    },
+    @{
+        File = 'crates/serverbox-core/src/docker.rs'
+        Find = '.any(|bind| crash_logs_bind_matches(bind, &profile.id, paths))'
+        Replace = '.any(|_| false)'
+        Test = 'docker::tests::moved_data_folder_marks_the_motd_bind_stale'
+        Why = 'moving data must recreate the container so crash reports keep reaching the selected folder'
     }
 )
 

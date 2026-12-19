@@ -54,7 +54,8 @@ data/
     workshop/         # downloaded workshop content / cache
     backups/          # before destructive syncs
   jobs/               # job history
-  logs/               # rotating app log
+  logs/               # mirrored console/runtime logs
+    crashes/<id>/     # crash reports written by the container entrypoint
 ```
 
 Without the `portable` marker, data goes to `%APPDATA%\L4D2ServerBox\data`.

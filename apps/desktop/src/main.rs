@@ -805,6 +805,21 @@ impl ServerBoxApp {
         });
     }
 
+    fn open_crash_folder(&mut self) {
+        let dir = self.paths.crashes_dir(&self.profile.id);
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.report_error("cannot create crash log folder", error);
+            return;
+        }
+        #[cfg(windows)]
+        let opened = std::process::Command::new("explorer").arg(&dir).spawn();
+        #[cfg(not(windows))]
+        let opened = std::process::Command::new("xdg-open").arg(&dir).spawn();
+        if let Err(error) = opened {
+            self.report_error("cannot open crash log folder", error);
+        }
+    }
+
     /// Move every file owned by the app (profiles, addons, cfg, logs, runtime,
     /// backups) to a folder chosen by the user, usually on another disk. The
     /// move runs off the UI thread; the server must be stopped first.
@@ -4507,7 +4522,7 @@ impl ServerBoxApp {
                     DANGER,
                     "The server stopped unexpectedly",
                     &format!(
-                        "Last map: {}. The CUtlRBTree crash fix resets the map before the engine string pool overflows; check the Console tab for the last error, then start the server again.",
+                        "Last map: {}. The crash report is saved under logs/crashes (Info > Storage, or the CLI `logs crashes`); check it for the last engine error, then start the server again.",
                         self.snapshot
                             .query
                             .map
@@ -5379,6 +5394,29 @@ impl ServerBoxApp {
                     )
                     .wrap(),
                 );
+                ui.add_space(4.0);
+                let crashes_dir = self.paths.crashes_dir(&self.profile.id);
+                let reports = serverbox_core::crash::list_crash_reports(&crashes_dir);
+                let summary = match reports.first().and_then(|path| path.file_name()) {
+                    Some(name) => format!(
+                        "{} saved - latest {}",
+                        reports.len(),
+                        name.to_string_lossy()
+                    ),
+                    None => "None saved yet".to_string(),
+                };
+                let crashes_path = crashes_dir.display().to_string();
+                ui.horizontal(|ui| {
+                    key_label(ui, "Crash reports");
+                    let label = ui.add(
+                        egui::Label::new(egui::RichText::new(&summary).size(11.0).color(MUTED))
+                            .truncate(),
+                    );
+                    let _ = label.on_hover_text(&crashes_path);
+                    if ui.button("Open folder").clicked() {
+                        self.open_crash_folder();
+                    }
+                });
             });
 
             card(ui, |ui| {
